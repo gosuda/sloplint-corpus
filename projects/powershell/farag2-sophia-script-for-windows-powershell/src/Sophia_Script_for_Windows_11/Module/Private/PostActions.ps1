@@ -1,0 +1,168 @@
+﻿<#
+	.SYNOPSIS
+	Post actions
+
+	.VERSION
+	8.1.0
+
+	.DATE
+	31.10.2026
+
+	.COPYRIGHT
+	(c) 2014—2026 Team Sophia
+
+	.LINK
+	https://github.com/farag2/Sophia-Script-for-Windows
+#>
+function Global:PostActions
+{
+	# Simulate pressing F5 to refresh the desktop
+	[WinAPI.UpdateEnvironment]::PostMessage()
+
+	# Refresh desktop icons, environment variables, taskbar
+	[WinAPI.UpdateEnvironment]::Refresh()
+
+	# Restart Start menu
+	Stop-Process -Name StartMenuExperienceHost -Force -ErrorAction Ignore
+
+	# Kill all explorer instances in case "launch folder windows in a separate process" enabled
+	Get-Process -Name explorer | Stop-Process -Force
+	Start-Sleep -Seconds 3
+
+	# Start File Explorer if it was not restarted automatically
+	if (-not (Get-Process -Name explorer -ErrorAction Ignore))
+	{
+		Start-Process -FilePath "$env:SystemRoot\explorer.exe"
+		Start-Sleep -Seconds 3
+	}
+
+	# Restoring closed folders
+	if (Get-Variable -Name OpenedFolders -Scope Global -ErrorAction Ignore)
+	{
+		foreach ($OpenedFolder in $Global:OpenedFolders)
+		{
+			if ($OpenedFolder -and (Test-Path -Path $OpenedFolder))
+			{
+				Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList $OpenedFolder
+			}
+		}
+	}
+
+	# Check whether any of scheduled tasks were created
+	if ($Global:ScheduledTasks)
+	{
+		# Find and close taskschd.msc by its argument
+		$TaskschdProcessID = (Get-CimInstance -Namespace root/CIMV2 -ClassName CIM_Process | Where-Object -FilterScript {($_.Name -eq "mmc.exe") -and ($_.CommandLine -match "taskschd.msc")}).Handle
+		if ($TaskschdProcessID)
+		{
+			Get-Process -Id $TaskschdProcessID | Stop-Process -Force
+		}
+
+		# Open Task Scheduler
+		Start-Process -FilePath taskschd.msc
+
+		Get-ScheduledTask -TaskPath "\Sophia\" -TaskName SoftwareDistribution, Temp, "Windows Cleanup Notification" -ErrorAction Ignore | Start-ScheduledTask
+
+		$Global:ScheduledTasks = $false
+	}
+
+	# Check whether Event Viewer custom view was created
+	if ($Global:EventViewerCustomView)
+	{
+		# Find and close eventvwr.msc by its argument
+		$EventvwrProcessID = (Get-CimInstance -Namespace root/CIMV2 -ClassName CIM_Process | Where-Object -FilterScript {($_.Name -eq "mmc.exe") -and ($_.CommandLine -match "eventvwr.msc")}).Handle
+		if ($EventvwrProcessID)
+		{
+			Get-Process -Id $EventvwrProcessID | Stop-Process -Force
+		}
+
+		# Open Event Viewer
+		Start-Process -FilePath eventvwr.msc
+
+		$Global:EventViewerCustomView = $false
+	}
+
+	# Write policies back to Registry.pol because gpedit.msc relies on this file, not on the registry
+	if ($Global:RegistryPolicies -and ($Global:RegistryPolicies.Count -gt 0))
+	{
+		# Find and close gpedit.msc by its argument
+		$gpeditProcessID = (Get-CimInstance -Namespace root/CIMV2 -ClassName CIM_Process | Where-Object -FilterScript {
+			($_.Name -eq "mmc.exe") -and ($_.CommandLine -match "gpedit.msc")
+		}).Handle
+		if ($gpeditProcessID)
+		{
+			Get-Process -Id $gpeditProcessID | Stop-Process -Force
+		}
+
+		try
+		{
+			# Registry.pol is recreated from scratch, so it has the policies from the list only. If the list is empty, the file is removed
+			# Write returns true if the file was changed
+			$MachineChanged = [WinAPI.RegistryPolicy]::Write("$env:SystemRoot\System32\GroupPolicy\Machine\Registry.pol", $Global:RegistryPolicies.Computer)
+			$UserChanged    = [WinAPI.RegistryPolicy]::Write("$env:SystemRoot\System32\GroupPolicy\User\Registry.pol", $Global:RegistryPolicies.User)
+
+			# Increase the gpt.ini version and register the Administrative Templates extension, as LGPO.exe /t did
+			if ($MachineChanged -or $UserChanged)
+			{
+				[WinAPI.RegistryPolicy]::UpdateGptIni("$env:SystemRoot\System32\GroupPolicy\gpt.ini", $MachineChanged, $UserChanged)
+			}
+		}
+		catch
+		{
+			Write-Information -MessageData "" -InformationAction Continue
+			Write-Warning -Message ($Localization.WindowsComponentStabilityDisrupted -f "Registry.pol")
+			Write-Error -Message $_.Exception.Message -ErrorAction SilentlyContinue
+		}
+	}
+
+	# Policies will be read again if any function is called after
+	$Global:RegistryPolicies = $null
+
+	Write-Information -MessageData "" -InformationAction Continue
+	Show-SupportLinks
+
+	Write-Information -MessageData "" -InformationAction Continue
+	Write-Verbose -Message $Localization.DonateToastTitle -Verbose
+	Write-Verbose -Message "https://ko-fi.com/farag" -Verbose
+
+	Write-Information -MessageData "" -InformationAction Continue
+	Write-Warning -Message $Localization.RestartWarning
+
+	Write-Information -MessageData "" -InformationAction Continue
+	# Get how much space shadow copies on the system drive take up in GB
+	# The shadow storage is shared by all shadow copies of the volume: restore points, system images, and snapshots of backup software
+	# The size of restore points alone isn't available
+	$DeviceID = (Get-CimInstance -Namespace root/CIMV2 -ClassName Win32_Volume | Where-Object -FilterScript {$_.BootVolume}).DeviceID
+	$ShadowStorage = Get-CimInstance -Namespace root/CIMV2 -ClassName Win32_ShadowStorage | Where-Object -FilterScript {$_.Volume.DeviceID -eq $DeviceID}
+	# There's no shadow storage, if System Protection has never been enabled
+	if ($ShadowStorage)
+	{
+		$RestorePointVolume = [math]::Round($ShadowStorage.UsedSpace/1GB, 2)
+		if ($RestorePointVolume -ge 1)
+		{
+			Write-Warning -Message ($Localization.RestorePointVolume -f $RestorePointVolume)
+			Write-Information -MessageData "" -InformationAction Continue
+
+			# Open System Protection settings
+			& "$env:SystemRoot\System32\SystemPropertiesProtection.exe"
+		}
+	}
+
+	if ($Global:Error)
+	{
+		($Global:Error | ForEach-Object -Process {
+			# Some errors may have the Windows nature and don't have a path to any of the module's files
+			$ErrorInFile = if ($_.InvocationInfo.PSCommandPath)
+			{
+				Split-Path -Path $_.InvocationInfo.PSCommandPath -Leaf
+			}
+
+			[PSCustomObject]@{
+				$Localization.ErrorsLine                  = $_.InvocationInfo.ScriptLineNumber
+				# Extract localized "File" string from %SystemRoot%\System32\shell32.dll
+				"$([WinAPI.GetStrings]::GetString(4130))" = $ErrorInFile
+				$Localization.ErrorsMessage               = $_.Exception.Message
+			}
+		} | Sort-Object -Property $Localization.ErrorsLine | Format-Table -AutoSize -Wrap | Out-String).Trim()
+	}
+}

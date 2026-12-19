@@ -1,0 +1,303 @@
+package objects_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/MontFerret/ferret/v2/pkg/runtime"
+	"github.com/MontFerret/ferret/v2/pkg/stdlib/objects"
+
+	. "github.com/smartystreets/goconvey/convey"
+)
+
+func TestMergeDeep(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("Wrong arguments", t, func() {
+		Convey("It should error when 0 arguments", func() {
+			actual, err := objects.MergeDeep(callCtx)
+
+			So(err, ShouldBeError)
+			So(compareValues(actual, runtime.None), ShouldEqual, 0)
+		})
+
+		Convey("It should error when there is not object arguments", func() {
+			actual, err := objects.MergeDeep(callCtx, runtime.NewInt(0))
+
+			So(err, ShouldBeError)
+			So(compareValues(actual, runtime.None), ShouldEqual, 0)
+
+			actual, err = objects.MergeDeep(callCtx,
+				runtime.NewInt(0), runtime.NewObject(),
+			)
+
+			So(err, ShouldBeError)
+			So(compareValues(actual, runtime.None), ShouldEqual, 0)
+		})
+	})
+
+	Convey("Merge single object", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(0),
+			},
+		)
+		expected := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(0),
+			},
+		)
+
+		actual, err := objects.MergeDeep(callCtx, obj)
+
+		So(err, ShouldBeNil)
+		So(compareValues(actual, expected), ShouldEqual, 0)
+	})
+
+	Convey("Merge two objects", t, func() {
+		Convey("When there are no common keys", func() {
+			obj1 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"a": runtime.NewInt(0),
+					"b": runtime.NewInt(1),
+				},
+			)
+			obj2 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"c": runtime.NewInt(2),
+					"d": runtime.NewInt(3),
+				},
+			)
+			expected := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"a": runtime.NewInt(0),
+					"b": runtime.NewInt(1),
+					"c": runtime.NewInt(2),
+					"d": runtime.NewInt(3),
+				},
+			)
+
+			actual, err := objects.MergeDeep(callCtx, obj1, obj2)
+
+			So(err, ShouldBeNil)
+			So(compareValues(actual, expected), ShouldEqual, 0)
+		})
+
+		Convey("When objects with the same key", func() {
+			obj1 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"a": runtime.NewInt(0),
+					"b": runtime.NewInt(1),
+				},
+			)
+			obj2 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"a": runtime.NewInt(2), // Same key, different value
+					"c": runtime.NewInt(3),
+				},
+			)
+			expected := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"a": runtime.NewInt(2), // Second object's value should win
+					"b": runtime.NewInt(1),
+					"c": runtime.NewInt(3),
+				},
+			)
+
+			actual, err := objects.MergeDeep(callCtx, obj1, obj2)
+
+			So(err, ShouldBeNil)
+			So(compareValues(actual, expected), ShouldEqual, 0)
+		})
+
+		Convey("Merge two objects with the same keys and nested objects", func() {
+			nestedObj1 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"x": runtime.NewInt(1),
+				},
+			)
+			nestedObj2 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"y": runtime.NewInt(2),
+				},
+			)
+
+			obj1 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"nested": nestedObj1,
+					"simple": runtime.NewString("value1"),
+				},
+			)
+			obj2 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"nested": nestedObj2,                  // Should merge recursively
+					"simple": runtime.NewString("value2"), // Should overwrite
+				},
+			)
+
+			actual, err := objects.MergeDeep(callCtx, obj1, obj2)
+			actualObj := actual.(*runtime.Object)
+
+			So(err, ShouldBeNil)
+
+			// Check simple property - should be overwritten by later value
+			simpleVal, _ := actualObj.Get(context.Background(), runtime.NewString("simple"))
+			So(compareValues(simpleVal, runtime.NewString("value2")), ShouldEqual, 0)
+
+			// Check nested object was merged recursively
+			nestedVal, _ := actualObj.Get(context.Background(), runtime.NewString("nested"))
+			nestedObj := nestedVal.(*runtime.Object)
+
+			// Should have both x and y
+			xVal, _ := nestedObj.Get(context.Background(), runtime.NewString("x"))
+			So(compareValues(xVal, runtime.NewInt(1)), ShouldEqual, 0)
+
+			yVal, _ := nestedObj.Get(context.Background(), runtime.NewString("y"))
+			So(compareValues(yVal, runtime.NewInt(2)), ShouldEqual, 0)
+		})
+
+		Convey("When there are nested arrays", func() {
+			arr1 := runtime.NewArrayWith(runtime.NewInt(1), runtime.NewInt(2))
+			arr2 := runtime.NewArrayWith(runtime.NewInt(3), runtime.NewInt(4))
+
+			obj1 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"arr": arr1,
+				},
+			)
+			obj2 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"arr": arr2,
+				},
+			)
+
+			actual, err := objects.MergeDeep(callCtx, obj1, obj2)
+			actualObj := actual.(*runtime.Object)
+
+			So(err, ShouldBeNil)
+
+			// Arrays should not be merged recursively, second one should win
+			arrVal, _ := actualObj.Get(context.Background(), runtime.NewString("arr"))
+			arrResult := arrVal.(*runtime.Array)
+			arrLength, _ := arrResult.Length(context.Background())
+			So(arrLength, ShouldEqual, 2)
+
+			val0, _ := arrResult.At(context.Background(), runtime.NewInt(0))
+			val1, _ := arrResult.At(context.Background(), runtime.NewInt(1))
+			So(compareValues(val0, runtime.NewInt(3)), ShouldEqual, 0)
+			So(compareValues(val1, runtime.NewInt(4)), ShouldEqual, 0)
+		})
+
+		Convey("When there are nested objects (example from ArangoDB doc)", func() {
+			// { "user-1": { "name": "Jane", "livesIn": { "city": "LA" } } }
+			obj1 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"user-1": runtime.NewObjectWith(
+						map[string]runtime.Value{
+							"name": runtime.NewString("Jane"),
+							"livesIn": runtime.NewObjectWith(
+								map[string]runtime.Value{
+									"city": runtime.NewString("LA"),
+								},
+							),
+						},
+					),
+				},
+			)
+			// { "user-1": { "age": 42, "livesIn": { "state": "CA" } } }
+			obj2 := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"user-1": runtime.NewObjectWith(
+						map[string]runtime.Value{
+							"age": runtime.NewInt(42),
+							"livesIn": runtime.NewObjectWith(
+								map[string]runtime.Value{
+									"state": runtime.NewString("CA"),
+								},
+							),
+						},
+					),
+				},
+			)
+
+			actual, err := objects.MergeDeep(callCtx, obj1, obj2)
+			actualObj := actual.(*runtime.Object)
+
+			So(err, ShouldBeNil)
+
+			// At the merged user object
+			userVal, _ := actualObj.Get(context.Background(), runtime.NewString("user-1"))
+			userObj := userVal.(*runtime.Object)
+
+			// Should have name from obj1
+			nameVal, _ := userObj.Get(context.Background(), runtime.NewString("name"))
+			So(compareValues(nameVal, runtime.NewString("Jane")), ShouldEqual, 0)
+
+			// Should have age from obj2
+			ageVal, _ := userObj.Get(context.Background(), runtime.NewString("age"))
+			So(compareValues(ageVal, runtime.NewInt(42)), ShouldEqual, 0)
+
+			// Should have nested livesIn object with both city and state
+			livesInVal, _ := userObj.Get(context.Background(), runtime.NewString("livesIn"))
+			livesInObj := livesInVal.(*runtime.Object)
+
+			cityVal, _ := livesInObj.Get(context.Background(), runtime.NewString("city"))
+			So(compareValues(cityVal, runtime.NewString("LA")), ShouldEqual, 0)
+
+			stateVal, _ := livesInObj.Get(context.Background(), runtime.NewString("state"))
+			So(compareValues(stateVal, runtime.NewString("CA")), ShouldEqual, 0)
+		})
+	})
+
+	Convey("Merged object should be independent of source objects", t, func() {
+		Convey("When array", func() {
+			arr := runtime.NewArrayWith(runtime.NewInt(1), runtime.NewInt(2))
+			obj := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"arr": arr,
+				})
+
+			actual, err := objects.MergeDeep(callCtx, obj)
+
+			So(err, ShouldBeNil)
+
+			// Modify original array
+			arr.Append(context.Background(), runtime.NewInt(3))
+
+			// At result array and check it's unchanged
+			actualObj := actual.(*runtime.Object)
+			resultArrVal, _ := actualObj.Get(context.Background(), runtime.NewString("arr"))
+			resultArr := resultArrVal.(*runtime.Array)
+			resultLength, _ := resultArr.Length(context.Background())
+			So(resultLength, ShouldEqual, 2)
+		})
+
+		Convey("When object", func() {
+			nested := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"nested": runtime.NewInt(0),
+				})
+			obj := runtime.NewObjectWith(
+				map[string]runtime.Value{
+					"obj": nested,
+				})
+
+			actual, err := objects.MergeDeep(callCtx, obj)
+
+			So(err, ShouldBeNil)
+
+			// Modify original nested object
+			nested.Set(context.Background(), runtime.NewString("str"), runtime.NewInt(0))
+
+			// At result object and check it's unchanged
+			actualObj := actual.(*runtime.Object)
+			resultObjVal, _ := actualObj.Get(context.Background(), runtime.NewString("obj"))
+			resultObj := resultObjVal.(*runtime.Object)
+			resultLength, _ := resultObj.Length(context.Background())
+			So(resultLength, ShouldEqual, 1)
+
+			// Should not have the new property
+			hasNewKey, _ := resultObj.ContainsKey(context.Background(), runtime.NewString("str"))
+			So(hasNewKey, ShouldEqual, runtime.False)
+		})
+	})
+}

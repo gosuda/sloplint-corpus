@@ -1,0 +1,1573 @@
+package session
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/Gaurav-Gosain/tuios/internal/jsonx"
+	"github.com/Gaurav-Gosain/tuios/internal/sortx"
+)
+
+// Error codes of the file verbs.
+const (
+	// ErrVerbNoFile is a path that does not exist.
+	ErrVerbNoFile = "no_file"
+	// ErrVerbFileExists is a destination that exists, for a call that was
+	// told not to replace it.
+	ErrVerbFileExists = "file_exists"
+	// ErrVerbNoPermission is a path this machine's user may not read or
+	// change.
+	ErrVerbNoPermission = "no_permission"
+	// ErrVerbHashMismatch is a part file whose bytes are not the bytes the
+	// sender hashed. The part is removed and the copy starts again.
+	ErrVerbHashMismatch = "hash_mismatch"
+	// ErrVerbCrossDevice is a rename between two file systems, which only a
+	// copy can do.
+	ErrVerbCrossDevice = "cross_device"
+	// ErrVerbDiskFull is a write the disk had no room for.
+	ErrVerbDiskFull = "disk_full"
+)
+
+const partSuffix = ".tuios-part"
+
+const partIDMax = 32
+
+func checkPartID(id string) *verbError {
+	if len(id) > partIDMax {
+		return invalidParam("part_id", "a part id is at most 32 hex digits")
+	}
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return invalidParam("part_id", "a part id is hex digits, 0-9 and a-f")
+		}
+	}
+	return nil
+}
+
+func isPartName(name string) bool {
+	return strings.HasPrefix(name, ".") && (strings.HasSuffix(name, partSuffix) || strings.Contains(name, partSuffix+"-"))
+}
+
+const (
+	fileListDefault = 500
+	fileListMax     = 5000
+	fileScanMax     = 50000
+)
+
+const fileReadMax = 4 << 20
+
+// FileInfo is one file as the file verbs describe it.
+type FileInfo struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	// Kind is file, dir, symlink or other. A link's target kind is in
+	// LinkKind, so a link to a folder can be opened as one.
+	Kind     string `json:"kind"`
+	LinkKind string `json:"link_kind,omitempty"`
+	Link     string `json:"link,omitempty"`
+	Size     int64  `json:"size"`
+	// MTime is the modification time in Unix milliseconds.
+	MTime int64 `json:"mtime"`
+	// Mode is the permission string ls prints: drwxr-xr-x. Perm is the
+	// permission bits as a number, for a copy to keep.
+	Mode   string `json:"mode"`
+	Perm   uint32 `json:"perm"`
+	Hidden bool   `json:"hidden,omitempty"`
+}
+
+func kindOf(m fs.FileMode) string {
+	switch {
+	case m.IsDir():
+		return "dir"
+	case m&fs.ModeSymlink != 0:
+		return "symlink"
+	case m.IsRegular():
+		return "file"
+	default:
+		return "other"
+	}
+}
+
+func describe(path string, fi fs.FileInfo) FileInfo {
+	out := FileInfo{
+		Name:   fi.Name(),
+		Path:   path,
+		Kind:   kindOf(fi.Mode()),
+		Size:   fi.Size(),
+		MTime:  fi.ModTime().UnixMilli(),
+		Mode:   fi.Mode().String(),
+		Perm:   uint32(fi.Mode().Perm()),
+		Hidden: strings.HasPrefix(fi.Name(), "."),
+	}
+	if out.Kind == "symlink" {
+		if target, err := os.Readlink(path); err == nil {
+			out.Link = target
+		}
+		if ti, err := os.Stat(path); err == nil {
+			out.LinkKind = kindOf(ti.Mode())
+			if ti.Mode().IsRegular() {
+				out.Size = ti.Size()
+			}
+		}
+	}
+	return out
+}
+
+func expandPath(p string) (string, *verbError) {
+	if p == "" || p == "~" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", newVerbError(ErrVerbInternal, "this machine has no home folder")
+		}
+		return home, nil
+	}
+	if strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", newVerbError(ErrVerbInternal, "this machine has no home folder")
+		}
+		p = filepath.Join(home, p[2:])
+	}
+	if strings.ContainsRune(p, 0) {
+		return "", invalidParam("path", "a path cannot hold a NUL byte")
+	}
+	if !filepath.IsAbs(p) {
+		return "", invalidParam("path", "give an absolute path, or one that starts with ~: "+echoName(p))
+	}
+	return filepath.Clean(p), nil
+}
+
+var errNotRegular = errors.New("not a regular file")
+
+func openRegular(path string) (*os.File, fs.FileInfo, error) {
+	return openRegularIn(fileFS{}, path)
+}
+
+func openRegularIn(fsys fileFS, path string) (*os.File, fs.FileInfo, error) {
+	f, err := fsys.OpenFile(path, os.O_RDONLY|oNonBlock, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		if fi.IsDir() {
+			return nil, fi, &fs.PathError{Op: "read", Path: path, Err: syscall.EISDIR}
+		}
+		return nil, fi, &fs.PathError{Op: "read", Path: path, Err: errNotRegular}
+	}
+	return f, fi, nil
+}
+
+func fileError(what, path string, err error) *verbError {
+	switch {
+	case errors.Is(err, errNotRegular):
+		return newVerbError(ErrVerbInvalidParams, what+": "+echoName(path)+" is not a regular file, so tuios does not read or write it")
+	case errors.Is(err, errHardLinked):
+		return newVerbError(ErrVerbForbidden, what+": "+echoName(path)+" has other names (hard links), so tuios does not write it. Remove it, then copy again")
+	case errors.Is(err, syscall.EISDIR):
+		return newVerbError(ErrVerbInvalidParams, what+": "+echoName(path)+" is a folder")
+	case errors.Is(err, fs.ErrNotExist):
+		return newVerbError(ErrVerbNoFile, what+": "+echoName(path)+" does not exist")
+	case errors.Is(err, fs.ErrPermission):
+		return newVerbError(ErrVerbNoPermission, what+": no permission for "+echoName(path))
+	case errors.Is(err, fs.ErrExist):
+		return newVerbError(ErrVerbFileExists, what+": "+echoName(path)+" already exists")
+	case errors.Is(err, syscall.EXDEV):
+		return newVerbError(ErrVerbCrossDevice, what+": "+echoName(path)+" is on another disk")
+	case errors.Is(err, syscall.ENOSPC):
+		return newVerbError(ErrVerbDiskFull, what+": the disk is full")
+	default:
+		return newVerbError(ErrVerbInternal, what+": "+err.Error())
+	}
+}
+
+func openPart(fsys fileFS, part string) (*os.File, error) {
+	notRegular := &fs.PathError{Op: "write", Path: part, Err: errNotRegular}
+	f, err := fsys.OpenFile(part, os.O_CREATE|os.O_WRONLY|oNoFollow|oNonBlock, 0o600)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, notRegular
+		}
+		if li, lerr := fsys.Lstat(part); lerr == nil && !li.Mode().IsRegular() {
+			return nil, notRegular
+		}
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	li, err := fsys.Lstat(part)
+	if err != nil || !fi.Mode().IsRegular() || !li.Mode().IsRegular() || !os.SameFile(fi, li) {
+		_ = f.Close()
+		return nil, notRegular
+	}
+	if n, err := fileLinks(f); err != nil || n > 1 {
+		_ = f.Close()
+		return nil, &fs.PathError{Op: "write", Path: part, Err: errHardLinked}
+	}
+	return f, nil
+}
+
+var errHardLinked = errors.New("the file has other names (hard links), so tuios does not write it")
+
+func partPath(dst, id string) string {
+	name := "." + filepath.Base(dst) + partSuffix
+	if id != "" {
+		name += "-" + id
+	}
+	return filepath.Join(filepath.Dir(dst), name)
+}
+
+func (d *Daemon) verbFileStat(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path       string   `json:"path"`
+		Part       bool     `json:"part"`
+		PartID     string   `json:"part_id"`
+		RelationTo string   `json:"relation_to"`
+		Names      []string `json:"names"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if verr := checkPartID(p.PartID); verr != nil {
+		return nil, verr
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	if verr := d.checkLinkRead(cs, path); verr != nil {
+		return nil, verr
+	}
+	if p.Names != nil {
+		return d.fileStatNames(cs, path, p.Names)
+	}
+	out := map[string]any{"path": path}
+	if p.RelationTo != "" {
+		src, verr := expandPath(p.RelationTo)
+		if verr != nil {
+			return nil, verr
+		}
+		if verr := d.checkLinkRead(cs, src); verr != nil {
+			return nil, verr
+		}
+		rel, err := pathRelation(src, path)
+		if err != nil {
+			return nil, fileError("stat", src, err)
+		}
+		out["relation"] = rel
+	}
+	target := path
+	if p.Part {
+		target = partPath(path, p.PartID)
+	}
+	fi, err := os.Lstat(target)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			out["exists"] = false
+			if p.Part {
+				out["size"] = 0
+			}
+			return out, nil
+		}
+		return nil, fileError("stat", path, err)
+	}
+	info := describe(target, fi)
+	out["exists"], out["info"], out["size"] = true, info, info.Size
+	return out, nil
+}
+
+const fileStatNamesMax = 256
+
+func (d *Daemon) fileStatNames(cs *connState, dir string, names []string) (any, *verbError) {
+	if len(names) > fileStatNamesMax {
+		return nil, newVerbError(ErrVerbInvalidParams, "names holds more than 256 names.")
+	}
+	infos := StatNames(dir, names, func(full string) bool { return d.checkLinkRead(cs, full) == nil })
+	return map[string]any{"path": dir, "infos": infos}, nil
+}
+
+// StatNames describes names in the folder dir, as file-stat with names does.
+// A name that is not there, is not one name, or that allow refuses is left
+// out. Quick look calls it for a folder on this machine.
+func StatNames(dir string, names []string, allow func(full string) bool) []FileInfo {
+	infos := make([]FileInfo, 0, len(names))
+	for _, name := range names {
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if allow != nil && !allow(full) {
+			continue
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			continue
+		}
+		infos = append(infos, describe(full, fi))
+	}
+	return infos
+}
+
+func (d *Daemon) verbFileList(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Dir    string `json:"dir"`
+		Offset int    `json:"offset"`
+		Limit  int    `json:"limit"`
+		Hidden *bool  `json:"hidden"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	dir, verr := expandPath(p.Dir)
+	if verr != nil {
+		return nil, verr
+	}
+	if verr := d.checkLinkRead(cs, dir); verr != nil {
+		return nil, verr
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = fileListDefault
+	}
+	limit = min(limit, fileListMax)
+	showHidden := p.Hidden == nil || *p.Hidden
+
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, fileError("list", dir, err)
+	}
+	defer func() { _ = f.Close() }()
+	names, err := f.Readdirnames(fileScanMax + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fileError("list", dir, err)
+	}
+	capped := len(names) > fileScanMax
+	if capped {
+		names = names[:fileScanMax]
+	}
+	entries := make([]FileInfo, 0, len(names))
+	viaLink := cs != nil && cs.viaLink
+	var home string
+	var lp linkPrivate
+	if viaLink {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = realPath(filepath.Clean(h))
+		}
+		lp = d.linkPrivateDirs()
+	}
+	denied := 0
+	for _, name := range names {
+		if !showHidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		if isPartName(name) {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if viaLink && linkReadDenied(realPath(full), home, lp) {
+			denied++
+			continue
+		}
+		fi, err := os.Lstat(full)
+		if err != nil {
+			continue
+		}
+		entries = append(entries, describe(full, fi))
+	}
+	sortx.SortFunc(entries, func(a, b FileInfo) int {
+		da, db := a.isDirLike(), b.isDirLike()
+		switch {
+		case da != db && da:
+			return -1
+		case da != db:
+			return 1
+		case a.Name == b.Name:
+			return 0
+		case naturalLess(a.Name, b.Name):
+			return -1
+		}
+		return 1
+	})
+	total := len(entries)
+	start := min(max(p.Offset, 0), total)
+	end := min(start+limit, total)
+	out := map[string]any{
+		"dir":     dir,
+		"entries": entries[start:end],
+		"total":   total,
+		"capped":  capped,
+	}
+	if parent := filepath.Dir(dir); parent != dir {
+		out["parent"] = parent
+	}
+	if end < total {
+		out["next"] = end
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		out["home"] = home
+	}
+	if viaLink {
+		out["access"] = d.linkAccessOf(cs, dir)
+		out["denied"] = denied
+	}
+	return out, nil
+}
+
+func (f FileInfo) isDirLike() bool {
+	return f.Kind == "dir" || (f.Kind == "symlink" && f.LinkKind == "dir")
+}
+
+func naturalLess(a, b string) bool {
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		ca, wa := utf8.DecodeRuneInString(a[i:])
+		cb, wb := utf8.DecodeRuneInString(b[j:])
+		if unicode.IsDigit(ca) && unicode.IsDigit(cb) {
+			si := i
+			for i < len(a) {
+				r, w := utf8.DecodeRuneInString(a[i:])
+				if !unicode.IsDigit(r) {
+					break
+				}
+				i += w
+			}
+			sj := j
+			for j < len(b) {
+				r, w := utf8.DecodeRuneInString(b[j:])
+				if !unicode.IsDigit(r) {
+					break
+				}
+				j += w
+			}
+			na := strings.TrimLeft(a[si:i], "0")
+			nb := strings.TrimLeft(b[sj:j], "0")
+			if len(na) != len(nb) {
+				return len(na) < len(nb)
+			}
+			if na != nb {
+				return na < nb
+			}
+			continue
+		}
+		la, lb := unicode.ToLower(ca), unicode.ToLower(cb)
+		if la != lb {
+			return la < lb
+		}
+		i += wa
+		j += wb
+	}
+	ra, rb := utf8.RuneCountInString(a[i:]), utf8.RuneCountInString(b[j:])
+	if ra != rb {
+		return ra < rb
+	}
+	return a < b
+}
+
+func (d *Daemon) verbFileRead(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path   string `json:"path"`
+		Offset int64  `json:"offset"`
+		Length int64  `json:"length"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	length := p.Length
+	if length <= 0 || length > fileReadMax {
+		length = fileReadMax
+	}
+	f, fi, verr, err := d.openLinkRead(cs, path)
+	if verr != nil {
+		return nil, verr
+	}
+	if errors.Is(err, syscall.EISDIR) {
+		return nil, invalidParam("path", echoName(path)+" is a folder: list it with file-list")
+	}
+	if err != nil {
+		return nil, fileError("read", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, length)
+	n, err := f.ReadAt(buf, max(p.Offset, 0))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, fileError("read", path, err)
+	}
+	return map[string]any{
+		"path":    path,
+		"offset":  p.Offset,
+		"size":    fi.Size(),
+		"eof":     p.Offset+int64(n) >= fi.Size(),
+		"content": base64.StdEncoding.EncodeToString(buf[:n]),
+	}, nil
+}
+
+func (d *Daemon) verbFileMkdir(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path    string `json:"path"`
+		Receive bool   `json:"receive"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if p.Receive {
+		dir, verr := d.receiveFolder(cs)
+		if verr != nil {
+			return nil, verr
+		}
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			return map[string]any{"path": dir}, nil
+		}
+		p.Path = dir
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	if verr := d.checkLinkRead(cs, path); verr == nil {
+		if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+			return map[string]any{"path": path}, nil
+		}
+	}
+	fsys, verr := d.linkWriteFS(cs, path)
+	if verr != nil {
+		return nil, verr
+	}
+	defer fsys.Close()
+	if verr := d.claimLinkDirs(cs, fsys, fsys.confineDir(path)); verr != nil {
+		return nil, verr
+	}
+	if err := fsys.MkdirAll(fsys.confineDir(path), 0o755); err != nil {
+		return nil, fileError("make the folder", path, err)
+	}
+	return map[string]any{"path": path}, nil
+}
+
+func (d *Daemon) verbFileRename(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		From    string `json:"from"`
+		To      string `json:"to"`
+		Replace bool   `json:"replace"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	from, verr := expandPath(p.From)
+	if verr != nil {
+		return nil, verr
+	}
+	to, verr := expandPath(p.To)
+	if verr != nil {
+		return nil, verr
+	}
+	if from == to {
+		return map[string]any{"from": from, "to": to}, nil
+	}
+	if strings.HasPrefix(to+string(filepath.Separator), from+string(filepath.Separator)) {
+		return nil, invalidParam("to", "a folder cannot move into itself")
+	}
+	if cs != nil && cs.viaLink && (isPartName(filepath.Base(from)) || isPartName(filepath.Base(to))) {
+		return nil, newVerbError(ErrVerbForbidden, "move: "+echoName(filepath.Base(from))+" or "+echoName(filepath.Base(to))+" is a copy's part file, which a linked machine does not move")
+	}
+	fsys, verr := d.linkWriteFS(cs, from, to)
+	if verr != nil {
+		return nil, verr
+	}
+	defer fsys.Close()
+	if !p.Replace {
+		if _, err := fsys.Lstat(fsys.confine(to)); err == nil {
+			return nil, newVerbError(ErrVerbFileExists, "move: "+echoName(to)+" already exists")
+		}
+	}
+	if err := fsys.Rename(fsys.confine(from), fsys.confine(to)); err != nil {
+		return nil, fileError("move", from, err)
+	}
+	return map[string]any{"from": from, "to": to}, nil
+}
+
+func (d *Daemon) verbFileRemove(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path      string `json:"path"`
+		Recursive bool   `json:"recursive"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	if home, err := os.UserHomeDir(); err == nil && (path == home || path == "/") {
+		return nil, invalidParam("path", "tuios does not remove "+echoName(path))
+	}
+	fsys, verr := d.linkWriteFS(cs, path)
+	if verr != nil {
+		return nil, verr
+	}
+	defer fsys.Close()
+	var err error
+	if p.Recursive {
+		err = fsys.RemoveAll(fsys.confine(path))
+	} else {
+		err = fsys.Remove(fsys.confine(path))
+	}
+	if err != nil {
+		return nil, fileError("remove", path, err)
+	}
+	return map[string]any{"path": path}, nil
+}
+
+func hashRange(ctx context.Context, path string, offset, length int64) (string, int64, error) {
+	return hashRangeIn(ctx, fileFS{}, path, offset, length)
+}
+
+func hashRangeIn(ctx context.Context, fsys fileFS, path string, offset, length int64) (string, int64, error) {
+	f, _, err := openRegularIn(fsys, path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = f.Close() }()
+	return hashOpen(ctx, f, offset, length)
+}
+
+func hashOpen(ctx context.Context, f *os.File, offset, length int64) (string, int64, error) {
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return "", 0, err
+	}
+	h := sha256.New()
+	var r io.Reader = ctxReader{ctx: ctx, r: f}
+	if length >= 0 {
+		r = io.LimitReader(r, length)
+	}
+	n, err := io.CopyBuffer(h, r, make([]byte, 1<<20))
+	if err != nil {
+		return "", n, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
+func (d *Daemon) verbFileHash(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path   string `json:"path"`
+		Offset int64  `json:"offset"`
+		Length *int64 `json:"length"`
+		Part   bool   `json:"part"`
+		PartID string `json:"part_id"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if verr := checkPartID(p.PartID); verr != nil {
+		return nil, verr
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	if verr := d.checkLinkRead(cs, path); verr != nil {
+		return nil, verr
+	}
+	target := path
+	if p.Part {
+		target = partPath(path, p.PartID)
+	}
+	length := int64(-1)
+	if p.Length != nil {
+		length = *p.Length
+	}
+	f, _, verr, err := d.openLinkRead(cs, target)
+	if verr != nil {
+		return nil, verr
+	}
+	if err != nil {
+		return nil, fileError("hash", target, err)
+	}
+	defer func() { _ = f.Close() }()
+	sum, n, err := hashOpen(d.ctx, f, max(p.Offset, 0), length)
+	if err != nil {
+		return nil, fileError("hash", target, err)
+	}
+	return map[string]any{"path": path, "sha256": sum, "bytes": n}, nil
+}
+
+func (d *Daemon) verbOpenFileStream(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path     string          `json:"path"`
+		Mode     string          `json:"mode"`
+		Offset   int64           `json:"offset"`
+		Length   int64           `json:"length"`
+		PartID   string          `json:"part_id"`
+		Compress json.RawMessage `json:"compress"`
+		Sum      bool            `json:"sum"`
+		Progress bool            `json:"progress"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if verr := checkPartID(p.PartID); verr != nil {
+		return nil, verr
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	if p.Offset < 0 || p.Length < 0 {
+		return nil, invalidParam("offset", "offset and length cannot be negative")
+	}
+	compress := ""
+	switch c := strings.TrimSpace(string(p.Compress)); c {
+	case "", "false", "null":
+	case "true":
+		compress = "on"
+	case `"auto"`:
+		compress = "auto"
+	default:
+		return nil, invalidParam("compress", "compress is true, false or \"auto\"")
+	}
+	switch p.Mode {
+	case "read", "":
+		f, fi, verr, err := d.openLinkRead(cs, path)
+		if verr != nil {
+			return nil, verr
+		}
+		if err != nil {
+			return nil, fileError("read", path, err)
+		}
+		size := fi.Size()
+		if p.Offset > size {
+			_ = f.Close()
+			return nil, invalidParam("offset", "offset is past the end of the file")
+		}
+		z := compress == "on" || compress == "auto" && compressibleFile(f, path, size-p.Offset, p.Offset)
+		if _, err := f.Seek(p.Offset, io.SeekStart); err != nil {
+			_ = f.Close()
+			return nil, fileError("read", path, err)
+		}
+		cs.takeover = func(_ *bufio.Reader) {
+			defer func() { _ = f.Close() }()
+			_ = cs.conn.SetWriteDeadline(time.Time{})
+			h := sha256.New()
+			body := io.TeeReader(io.LimitReader(f, size-p.Offset), h)
+			bw := bufio.NewWriterSize(cs.conn, 256<<10)
+			var n int64
+			var err error
+			if z {
+				fw := getFlateWriter(bw)
+				n, err = io.CopyBuffer(fw, body, make([]byte, 256<<10))
+				if err == nil {
+					err = fw.Close()
+				}
+				putFlateWriter(fw)
+			} else {
+				n, err = io.CopyBuffer(bw, body, make([]byte, 256<<10))
+			}
+			if err == nil && p.Sum {
+				t := map[string]any{"sha256": hex.EncodeToString(h.Sum(nil))}
+				if now, serr := f.Stat(); n < size-p.Offset || serr != nil || now.Size() != size || !now.ModTime().Equal(fi.ModTime()) {
+					t = map[string]any{"error": echoName(path) + " changed while it was copied. Copy it again when it is not being written."}
+				}
+				line, _ := jsonx.Marshal(t)
+				_, _ = bw.Write(append(line, '\n'))
+			}
+			_ = bw.Flush()
+			_ = cs.conn.Close()
+		}
+		out := map[string]any{"path": path, "mode": "read", "size": size, "offset": p.Offset, "mtime": fi.ModTime().UnixMilli()}
+		if z {
+			out["compressed"] = true
+		}
+		if p.Sum {
+			out["sum"] = true
+		}
+		return out, nil
+	case "write":
+		if compress == "auto" {
+			return nil, invalidParam("compress", "a write says whether its bytes are compressed: true or false")
+		}
+		fsys, verr := d.linkWriteFS(cs, path, partPath(path, p.PartID))
+		if verr != nil {
+			return nil, verr
+		}
+		defer fsys.Close()
+		dir := filepath.Dir(path)
+		if fi, err := fsys.Stat(fsys.confineDir(dir)); err != nil || !fi.IsDir() {
+			if err == nil {
+				err = fs.ErrNotExist
+			}
+			return nil, fileError("write", dir, err)
+		}
+		part := partPath(path, p.PartID)
+		confined := fsys.confine(part)
+		release, verr := d.claimLinkWrite(cs, fsys.confine(path), confined, p.Offset, p.Length)
+		if verr != nil {
+			return nil, verr
+		}
+		f, err := openPart(fsys, confined)
+		if err != nil {
+			release()
+			return nil, fileError("write", part, err)
+		}
+		d.transfers.parts.note(filepath.Dir(confined))
+		fi, err := f.Stat()
+		if err != nil {
+			release()
+			_ = f.Close()
+			return nil, fileError("write", part, err)
+		}
+		if p.Offset > fi.Size() {
+			release()
+			_ = f.Close()
+			return nil, invalidParam("offset", "offset "+strconv.FormatInt(p.Offset, 10)+" is past the part's "+strconv.FormatInt(fi.Size(), 10)+" bytes")
+		}
+		if err := f.Truncate(p.Offset); err != nil {
+			release()
+			_ = f.Close()
+			return nil, fileError("write", part, err)
+		}
+		if _, err := f.Seek(p.Offset, io.SeekStart); err != nil {
+			release()
+			_ = f.Close()
+			return nil, fileError("write", part, err)
+		}
+		cs.takeover = func(br *bufio.Reader) {
+			defer release()
+			defer func() { _ = f.Close() }()
+			_ = cs.conn.SetReadDeadline(time.Time{})
+			var src io.Reader = br
+			var fr io.ReadCloser
+			if compress == "on" {
+				fr = getFlateReader(br)
+				src = fr
+			}
+			h := sha256.New()
+			var dst io.Writer = f
+			if p.Offset == 0 {
+				dst = io.MultiWriter(f, h)
+			}
+			var tell *writeProgress
+			if p.Progress {
+				tell = startWriteProgress(cs.conn)
+				dst = &landedWriter{w: dst, n: &tell.written}
+			}
+			n, cerr := io.CopyBuffer(dst, io.LimitReader(src, p.Length), make([]byte, 256<<10))
+			tell.stop()
+			if fr != nil {
+				if cerr == nil && n == p.Length {
+					cerr = flateEnd(fr)
+				}
+				putFlateReader(fr)
+			}
+			syncErr := syncData(f)
+			reply := map[string]any{"part_size": p.Offset + n, "written": n}
+			switch {
+			case cerr != nil:
+				ve := fileError("write", path, cerr)
+				reply["error"], reply["code"] = ve.Message, ve.Code
+			case syncErr != nil:
+				ve := fileError("write", path, syncErr)
+				reply["error"], reply["code"] = ve.Message, ve.Code
+			case n < p.Length:
+				reply["error"] = "the sender stopped after " + strconv.FormatInt(n, 10) + " of " + strconv.FormatInt(p.Length, 10) + " bytes"
+			default:
+				if p.Offset == 0 {
+					d.transfers.sums.put(confined, f, hex.EncodeToString(h.Sum(nil)))
+				}
+			}
+			line, _ := jsonx.Marshal(reply)
+			_ = cs.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			_, _ = cs.conn.Write(append(line, '\n'))
+			_ = cs.conn.Close()
+		}
+		return map[string]any{"path": path, "mode": "write", "part_size": fi.Size(), "offset": p.Offset}, nil
+	default:
+		return nil, invalidParam("mode", "mode is read or write", "read", "write")
+	}
+}
+
+const writeProgressEvery = 250 * time.Millisecond
+
+type writeProgress struct {
+	written atomic.Int64
+	done    chan struct{}
+	ended   chan struct{}
+}
+
+func startWriteProgress(conn net.Conn) *writeProgress {
+	p := &writeProgress{done: make(chan struct{}), ended: make(chan struct{})}
+	go func() {
+		defer close(p.ended)
+		t := time.NewTicker(writeProgressEvery)
+		defer t.Stop()
+		var told int64
+		for {
+			select {
+			case <-p.done:
+				return
+			case <-t.C:
+			}
+			n := p.written.Load()
+			if n == told {
+				continue
+			}
+			line, _ := jsonx.Marshal(map[string]any{"written": n})
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if _, err := conn.Write(append(line, '\n')); err != nil {
+				return
+			}
+			told = n
+		}
+	}()
+	return p
+}
+
+type landedWriter struct {
+	w io.Writer
+	n *atomic.Int64
+}
+
+func (l *landedWriter) Write(b []byte) (int, error) {
+	n, err := l.w.Write(b)
+	l.n.Add(int64(n))
+	return n, err
+}
+
+func (p *writeProgress) stop() {
+	if p == nil {
+		return
+	}
+	close(p.done)
+	<-p.ended
+}
+
+type commitOpts struct {
+	known     string
+	label     string
+	noDirSync bool
+}
+
+func commitPart(ctx context.Context, fsys fileFS, path, partID, want, conflict string, perm uint32, mtime int64, o commitOpts) (final, sum string, skipped bool, verr *verbError) {
+	part := partPath(path, partID)
+	if fi, err := fsys.Lstat(part); err != nil {
+		return "", "", false, fileError("check", part, err)
+	} else if !fi.Mode().IsRegular() {
+		return "", "", false, fileError("check", part, &fs.PathError{Op: "check", Path: part, Err: errNotRegular})
+	}
+	if pf, err := fsys.OpenFile(part, os.O_RDONLY|oNoFollow|oNonBlock, 0); err == nil {
+		n, lerr := fileLinks(pf)
+		_ = pf.Close()
+		if lerr != nil || n > 1 {
+			return "", "", false, fileError("check", part, &fs.PathError{Op: "check", Path: part, Err: errHardLinked})
+		}
+	}
+	got := o.known
+	if got == "" {
+		var err error
+		got, _, err = hashRangeIn(ctx, fsys, part, 0, -1)
+		if err != nil {
+			return "", "", false, fileError("check", part, err)
+		}
+	}
+	if want != "" && !strings.EqualFold(got, want) {
+		_ = fsys.Remove(part)
+		return "", got, false, newVerbError(ErrVerbHashMismatch, "the copy of "+echoName(filepath.Base(path))+" does not match the original, so it was removed")
+	}
+	final = path
+	if fi, err := fsys.Lstat(path); err == nil {
+		if fi.IsDir() {
+			_ = fsys.Remove(part)
+			return "", got, false, newVerbError(ErrVerbFileExists, echoName(path)+" is a folder, so a file cannot go there")
+		}
+		switch conflict {
+		case "replace":
+		case "keep-both":
+			final = freeNameIn(fsys, path, o.label)
+		case "skip":
+			_ = fsys.Remove(part)
+			return path, got, true, nil
+		default:
+			return "", got, false, newVerbError(ErrVerbFileExists, echoName(path)+" already exists")
+		}
+	}
+	if perm != 0 {
+		_ = fsys.Chmod(part, fsys.commitMode(perm))
+	}
+	if mtime > 0 {
+		t := time.UnixMilli(mtime)
+		_ = fsys.Chtimes(part, t, t)
+	}
+	if err := fsys.Rename(part, final); err != nil {
+		return "", got, false, fileError("finish", final, err)
+	}
+	if !o.noDirSync {
+		syncDir(fsys, filepath.Dir(final))
+	}
+	return final, got, false, nil
+}
+
+func syncDir(fsys fileFS, dir string) {
+	if f, err := fsys.OpenFile(dir, os.O_RDONLY, 0); err == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
+}
+
+const keepLabelMax = 64
+
+func checkKeepLabel(label string) *verbError {
+	if len(label) > keepLabelMax {
+		return invalidParam("label", "a label is at most 64 bytes")
+	}
+	for _, r := range label {
+		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
+			return invalidParam("label", "a label cannot hold a slash or a control character")
+		}
+	}
+	return nil
+}
+
+func freeNameIn(fsys fileFS, path, label string) string {
+	dir, base := filepath.Split(path)
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if ext == base {
+		stem, ext = base, ""
+	}
+	free := func(cand string) bool {
+		_, err := fsys.Lstat(cand)
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	if label != "" {
+		stem += " (" + label + ")"
+		if cand := filepath.Join(dir, stem+ext); free(cand) {
+			return cand
+		}
+	}
+	for i := 2; ; i++ {
+		cand := filepath.Join(dir, fmt.Sprintf("%s %d%s", stem, i, ext))
+		if free(cand) {
+			return cand
+		}
+	}
+}
+
+func (d *Daemon) verbFileCommit(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path     string `json:"path"`
+		SHA256   string `json:"sha256"`
+		Conflict string `json:"conflict"`
+		Perm     uint32 `json:"perm"`
+		MTime    int64  `json:"mtime"`
+		PartID   string `json:"part_id"`
+		Label    string `json:"label"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if verr := checkPartID(p.PartID); verr != nil {
+		return nil, verr
+	}
+	if verr := checkKeepLabel(p.Label); verr != nil {
+		return nil, verr
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	switch p.Conflict {
+	case "", "fail", "replace", "keep-both", "skip":
+	default:
+		return nil, invalidParam("conflict", "conflict is replace, keep-both, skip or fail", "replace", "keep-both", "skip", "fail")
+	}
+	fsys, verr := d.linkWriteFS(cs, path, partPath(path, p.PartID))
+	if verr != nil {
+		return nil, verr
+	}
+	defer fsys.Close()
+	target := fsys.confine(path)
+	known := d.transfers.sums.take(fsys, partPath(target, p.PartID))
+	final, sum, skipped, verr := commitPart(d.ctx, fsys, target, p.PartID, p.SHA256, p.Conflict, p.Perm, p.MTime, commitOpts{known: known, label: p.Label})
+	if _, err := os.Lstat(partPath(target, p.PartID)); err != nil {
+		d.linkFiles.partDone(cs, partPath(target, p.PartID))
+	}
+	if verr != nil {
+		return nil, verr
+	}
+	out := map[string]any{"path": final, "sha256": sum}
+	if skipped {
+		out["skipped"] = true
+	}
+	return out, nil
+}
+
+func (d *Daemon) verbFileAbort(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path   string `json:"path"`
+		PartID string `json:"part_id"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if verr := checkPartID(p.PartID); verr != nil {
+		return nil, verr
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	part := partPath(path, p.PartID)
+	fsys, verr := d.linkWriteFS(cs, part)
+	if verr != nil {
+		return nil, verr
+	}
+	defer fsys.Close()
+	err := fsys.Remove(fsys.confine(part))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fileError("remove the part of", path, err)
+	}
+	d.linkFiles.partDone(cs, fsys.confine(part))
+	return map[string]any{"path": path}, nil
+}
+
+const fileWalkMax = 1_000_000
+
+// FileWalkReplyMax bounds the entries of a walk answered in one JSON reply,
+// which a reader takes as one line.
+const FileWalkReplyMax = 20000
+
+const fileWalkSkippedMax = 200
+
+// WalkEntry is one file of a folder being copied, relative to the folder.
+type WalkEntry struct {
+	Rel  string `json:"rel"`
+	Size int64  `json:"size"`
+	Dir  bool   `json:"dir,omitempty"`
+	Perm uint32 `json:"perm,omitempty"`
+	// MTime is the file's modification time in Unix ms, for the copy to
+	// keep.
+	MTime int64 `json:"mtime,omitempty"`
+}
+
+// SkippedItem is something in a folder that a copy does not carry: a link,
+// a named pipe, a socket or a device.
+type SkippedItem struct {
+	Rel  string `json:"rel"`
+	Kind string `json:"kind"`
+}
+
+type walkResult struct {
+	entries      []WalkEntry
+	total        int64
+	skipped      []SkippedItem
+	skippedCount int
+	denied       int
+}
+
+func skippedKind(m fs.FileMode) string {
+	switch {
+	case m&fs.ModeSymlink != 0:
+		return "symlink"
+	case m&fs.ModeNamedPipe != 0:
+		return "pipe"
+	case m&fs.ModeSocket != 0:
+		return "socket"
+	case m&fs.ModeDevice != 0:
+		return "device"
+	}
+	return "other"
+}
+
+func walkTree(root string, limit int, denied func(string) bool) (walkResult, error) {
+	var out walkResult
+	err := walkTreeTo(root, limit, countDenied(denied, &out.denied), func(e WalkEntry) error {
+		out.entries = append(out.entries, e)
+		out.total += e.Size
+		return nil
+	}, func(s SkippedItem) {
+		out.skippedCount++
+		if len(out.skipped) < fileWalkSkippedMax {
+			out.skipped = append(out.skipped, s)
+		}
+	})
+	return out, err
+}
+
+func countDenied(denied func(string) bool, n *int) func(string) bool {
+	if denied == nil {
+		return nil
+	}
+	return func(p string) bool {
+		if denied(p) {
+			*n++
+			return true
+		}
+		return false
+	}
+}
+
+func walkTreeTo(root string, limit int, denied func(string) bool, emit func(WalkEntry) error, skip func(SkippedItem)) error {
+	n := 0
+	return filepath.WalkDir(root, func(p string, de fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == root {
+			return nil
+		}
+		if denied != nil && denied(p) {
+			if de.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		if n >= limit {
+			return errWalkTooLarge(limit)
+		}
+		switch {
+		case de.IsDir():
+			n++
+			return emit(WalkEntry{Rel: rel, Dir: true})
+		case de.Type().IsRegular():
+			if isPartName(de.Name()) {
+				return nil
+			}
+			fi, err := de.Info()
+			if err != nil {
+				return err
+			}
+			n++
+			return emit(WalkEntry{Rel: rel, Size: fi.Size(), Perm: uint32(fi.Mode().Perm()), MTime: fi.ModTime().UnixMilli()})
+		default:
+			skip(SkippedItem{Rel: rel, Kind: skippedKind(de.Type())})
+		}
+		return nil
+	})
+}
+
+type walkTooLarge struct{ limit int }
+
+func (e walkTooLarge) Error() string {
+	return "the folder holds more than " + strconv.Itoa(e.limit) + " files and folders"
+}
+
+func errWalkTooLarge(limit int) error { return walkTooLarge{limit} }
+
+func isWalkTooLarge(err error) bool {
+	var w walkTooLarge
+	return errors.As(err, &w)
+}
+
+func (d *Daemon) verbFileWalk(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Path   string `json:"path"`
+		Stream bool   `json:"stream"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	path, verr := expandPath(p.Path)
+	if verr != nil {
+		return nil, verr
+	}
+	root, verr := d.linkWalkRoot(cs, path)
+	if verr != nil {
+		return nil, verr
+	}
+	if p.Stream {
+		fi, err := os.Stat(root)
+		if err != nil {
+			return nil, fileError("list", path, err)
+		}
+		if !fi.IsDir() {
+			return nil, invalidParam("path", echoName(path)+" is not a folder")
+		}
+		cs.takeover = func(_ *bufio.Reader) {
+			_ = cs.conn.SetWriteDeadline(time.Time{})
+			bw := bufio.NewWriterSize(cs.conn, 64<<10)
+			enc := json.NewEncoder(bw)
+			var total int64
+			var skipped []SkippedItem
+			count, denied := 0, 0
+			err := walkTreeTo(root, fileWalkMax, countDenied(d.linkWalkDenied(cs), &denied), func(e WalkEntry) error {
+				total += e.Size
+				return enc.Encode(e)
+			}, func(s SkippedItem) {
+				count++
+				if len(skipped) < fileWalkSkippedMax {
+					skipped = append(skipped, s)
+				}
+			})
+			end := map[string]any{"end": true, "bytes": total, "skipped": skipped, "skipped_count": count, "denied": denied}
+			if err != nil {
+				v := fileError("list", path, err)
+				if isWalkTooLarge(err) {
+					v = newVerbError(ErrVerbInvalidParams, "copy: "+err.Error())
+				}
+				end = map[string]any{"end": true, "code": v.Code, "error": v.Message}
+			}
+			_ = enc.Encode(end)
+			_ = bw.Flush()
+			_ = cs.conn.Close()
+		}
+		return map[string]any{"path": path, "stream": true}, nil
+	}
+	w, err := walkTree(root, FileWalkReplyMax, d.linkWalkDenied(cs))
+	if isWalkTooLarge(err) {
+		return nil, newVerbError(ErrVerbInvalidParams, "copy: "+err.Error()+". Ask with stream for a larger folder")
+	}
+	if err != nil {
+		return nil, fileError("list", path, err)
+	}
+	skipped := w.skipped
+	if skipped == nil {
+		skipped = []SkippedItem{}
+	}
+	return map[string]any{"path": path, "entries": w.entries, "bytes": w.total, "skipped": skipped, "skipped_count": w.skippedCount, "denied": w.denied}, nil
+}
+
+func fileVerbs() map[string]verbEntry {
+	pathParam := func(what string) verbParam {
+		return verbParam{Name: "path", Type: "string", Required: true}
+	}
+	partIDParam := verbParam{Name: "part_id", Type: "string"}
+	infoReturn := verbParam{Name: "info", Type: "object"}
+	return map[string]verbEntry{
+		"file-stat": {
+			scope: scopeDeny,
+			link:  needList,
+			params: []verbParam{
+				pathParam("The path."),
+				{Name: "part", Type: "bool"},
+				partIDParam,
+				{Name: "relation_to", Type: "string"},
+				{Name: "names", Type: "[]string"},
+			},
+			returns: []verbParam{
+				{Name: "path", Type: "string"},
+				{Name: "exists", Type: "bool"},
+				{Name: "size", Type: "int"},
+				infoReturn,
+				{Name: "relation", Type: "string"},
+				{Name: "infos", Type: "[]object"},
+			},
+			handler: (*Daemon).verbFileStat,
+		},
+		"file-list": {
+			scope: scopeDeny,
+			link:  needList,
+			params: []verbParam{
+				{Name: "dir", Type: "string"},
+				{Name: "offset", Type: "int", Default: "0"},
+				{Name: "limit", Type: "int", Default: "500"},
+				{Name: "hidden", Type: "bool", Default: "true"},
+			},
+			returns: []verbParam{
+				{Name: "dir", Type: "string"},
+				{Name: "entries", Type: "[]object"},
+				{Name: "total", Type: "int"},
+				{Name: "next", Type: "int"},
+				{Name: "parent", Type: "string"},
+				{Name: "home", Type: "string"},
+				{Name: "capped", Type: "bool"},
+				{Name: "access", Type: "object"},
+				{Name: "denied", Type: "int"},
+			},
+			handler: (*Daemon).verbFileList,
+		},
+		"file-read": {
+			scope: scopeDeny,
+			link:  needFiles,
+			params: []verbParam{
+				pathParam("The file."),
+				{Name: "offset", Type: "int", Default: "0"},
+				{Name: "length", Type: "int", Default: "4194304"},
+			},
+			returns: []verbParam{
+				{Name: "content", Type: "string"},
+				{Name: "size", Type: "int"},
+				{Name: "eof", Type: "bool"},
+			},
+			handler: (*Daemon).verbFileRead,
+		},
+		"file-mkdir": {
+			scope: scopeDeny,
+			link:  needFiles,
+			params: []verbParam{
+				pathParam("The folder."),
+				{Name: "receive", Type: "bool"},
+			},
+			returns: []verbParam{{Name: "path", Type: "string"}},
+			handler: (*Daemon).verbFileMkdir,
+		},
+		"file-rename": {
+			scope: scopeDeny,
+			link:  needFiles,
+			params: []verbParam{
+				{Name: "from", Type: "string", Required: true},
+				{Name: "to", Type: "string", Required: true},
+				{Name: "replace", Type: "bool"},
+			},
+			returns: []verbParam{
+				{Name: "from", Type: "string"},
+				{Name: "to", Type: "string"},
+			},
+			handler: (*Daemon).verbFileRename,
+		},
+		"file-trash": {
+			scope: scopeDeny,
+			link:  needFiles,
+			params: []verbParam{
+				{Name: "paths", Type: "[]string", Required: true},
+			},
+			returns: []verbParam{
+				{Name: "trashed", Type: "[]object"},
+				{Name: "error", Type: "string"},
+			},
+			handler: (*Daemon).verbFileTrash,
+		},
+		"file-untrash": {
+			scope: scopeDeny,
+			link:  needFiles,
+			params: []verbParam{
+				{Name: "file", Type: "string", Required: true},
+				{Name: "to", Type: "string", Required: true},
+			},
+			returns: []verbParam{{Name: "path", Type: "string"}},
+			handler: (*Daemon).verbFileUntrash,
+		},
+		"file-remove": {
+			scope: scopeDeny,
+			link:  needFiles,
+			params: []verbParam{
+				pathParam("The path."),
+				{Name: "recursive", Type: "bool"},
+			},
+			returns: []verbParam{{Name: "path", Type: "string"}},
+			handler: (*Daemon).verbFileRemove,
+		},
+		"file-hash": {
+			scope: scopeDeny,
+			link:  needFiles,
+			params: []verbParam{
+				pathParam("The file."),
+				{Name: "offset", Type: "int", Default: "0"},
+				{Name: "length", Type: "int"},
+				{Name: "part", Type: "bool"},
+				partIDParam,
+			},
+			returns: []verbParam{
+				{Name: "sha256", Type: "string"},
+				{Name: "bytes", Type: "int"},
+			},
+			handler: (*Daemon).verbFileHash,
+		},
+		"file-walk": {
+			stream: &verbStream{Param: "stream", Values: []string{"true"}},
+			scope:  scopeDeny,
+			link:   needFiles,
+			params: []verbParam{
+				pathParam("The folder."),
+				{Name: "stream", Type: "bool"},
+			},
+			returns: []verbParam{
+				{Name: "entries", Type: "[]object"},
+				{Name: "bytes", Type: "int"},
+				{Name: "skipped", Type: "[]object"},
+				{Name: "skipped_count", Type: "int"},
+				{Name: "denied", Type: "int"},
+			},
+			handler: (*Daemon).verbFileWalk,
+		},
+		"open-file-stream": {
+			stream: &verbStream{},
+			scope:  scopeDeny,
+			link:   needFiles,
+			params: []verbParam{
+				pathParam("The file to read, or the file a write is for."),
+				{Name: "mode", Type: "string", Accepted: []string{"read", "write"}, Default: "read"},
+				{Name: "offset", Type: "int", Default: "0"},
+				{Name: "length", Type: "int"},
+				partIDParam,
+				{Name: "sum", Type: "bool"},
+				{Name: "progress", Type: "bool"},
+				{Name: "compress", Type: "any"},
+			},
+			returns: []verbParam{
+				{Name: "size", Type: "int"},
+				{Name: "mtime", Type: "int"},
+				{Name: "compressed", Type: "bool"},
+				{Name: "sum", Type: "bool"},
+				{Name: "part_size", Type: "int"},
+			},
+			handler: (*Daemon).verbOpenFileStream,
+		},
+		"file-commit": {
+			scope: scopeDeny,
+			link:  needFiles,
+			params: []verbParam{
+				pathParam("The file the copy is for."),
+				{Name: "sha256", Type: "string"},
+				{Name: "conflict", Type: "string", Accepted: []string{"replace", "keep-both", "skip", "fail"}, Default: "fail"},
+				{Name: "label", Type: "string"},
+				{Name: "perm", Type: "int"},
+				{Name: "mtime", Type: "int"},
+				partIDParam,
+			},
+			returns: []verbParam{
+				{Name: "path", Type: "string"},
+				{Name: "sha256", Type: "string"},
+				{Name: "skipped", Type: "bool"},
+			},
+			handler: (*Daemon).verbFileCommit,
+		},
+		"file-abort": {
+			scope:   scopeDeny,
+			link:    needFiles,
+			params:  []verbParam{pathParam("The file the copy was for."), partIDParam},
+			returns: []verbParam{{Name: "path", Type: "string"}},
+			handler: (*Daemon).verbFileAbort,
+		},
+	}
+}

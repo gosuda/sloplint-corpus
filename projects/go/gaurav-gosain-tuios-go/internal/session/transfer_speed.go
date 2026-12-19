@@ -1,0 +1,225 @@
+package session
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"io"
+	"slices"
+	"time"
+
+	"github.com/Gaurav-Gosain/tuios/internal/jsonx"
+)
+
+const (
+	speedTestDefault = 64 << 20
+	speedTestMax     = 1 << 30
+	speedTestPings   = 5
+)
+
+func (d *Daemon) verbSpeedTest(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Mode  string `json:"mode"`
+		Bytes int64  `json:"bytes"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if p.Bytes < 0 || p.Bytes > speedTestMax {
+		return nil, invalidParam("bytes", "bytes is 0 to 1073741824")
+	}
+	switch p.Mode {
+	case "ping":
+		return map[string]any{"mode": "ping"}, nil
+	case "sink":
+		cs.takeover = func(br *bufio.Reader) {
+			_ = cs.conn.SetDeadline(time.Time{})
+			start := time.Now()
+			n, err := io.CopyN(io.Discard, br, p.Bytes)
+			out := map[string]any{"bytes": n, "ms": time.Since(start).Milliseconds()}
+			if err != nil {
+				out["error"] = err.Error()
+			}
+			line, _ := jsonx.Marshal(out)
+			_ = cs.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			_, _ = cs.conn.Write(append(line, '\n'))
+			_ = cs.conn.Close()
+		}
+	case "source":
+		cs.takeover = func(_ *bufio.Reader) {
+			_ = cs.conn.SetDeadline(time.Time{})
+			block := make([]byte, 1<<20)
+			_, _ = rand.Read(block)
+			left := p.Bytes
+			for left > 0 {
+				k := min(left, int64(len(block)))
+				if _, err := cs.conn.Write(block[:k]); err != nil {
+					break
+				}
+				left -= k
+			}
+			_ = cs.conn.Close()
+		}
+	default:
+		return nil, invalidParam("mode", "mode is ping, sink or source", "ping", "sink", "source")
+	}
+	return map[string]any{"mode": p.Mode, "bytes": p.Bytes}, nil
+}
+
+func (d *Daemon) verbHostSpeedTest(_ *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Host  string `json:"host"`
+		Bytes int64  `json:"bytes"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if p.Host == "" {
+		return nil, invalidParam("host", "name the host to test")
+	}
+	if verr := d.checkHostParam(p.Host); verr != nil {
+		return nil, verr
+	}
+	if p.Bytes == 0 {
+		p.Bytes = speedTestDefault
+	}
+	if p.Bytes < 0 || p.Bytes > speedTestMax {
+		return nil, invalidParam("bytes", "bytes is 1 to 1073741824")
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, 10*time.Minute)
+	defer cancel()
+	fail := func(err error) *verbError {
+		if ve, ok := errors.AsType[*VerbCallError](err); ok {
+			return newVerbError(ve.Code, ve.Message)
+		}
+		return newVerbError(ErrVerbHostUnreachable, p.Host+": "+err.Error())
+	}
+
+	c, err := d.dialHostFiles(ctx, p.Host, false)
+	if err != nil {
+		return nil, fail(err)
+	}
+	var rtts []float64
+	for range speedTestPings {
+		start := time.Now()
+		if _, err := c.call(ctx, "speed-test", map[string]any{"mode": "ping"}, 30*time.Second); err != nil {
+			_ = c.Close()
+			return nil, fail(err)
+		}
+		rtts = append(rtts, float64(time.Since(start).Microseconds())/1000)
+	}
+	_ = c.Close()
+	slices.Sort(rtts)
+
+	up, err := d.speedUp(ctx, p.Host, p.Bytes)
+	if err != nil {
+		return nil, fail(err)
+	}
+	down, err := d.speedDown(ctx, p.Host, p.Bytes)
+	if err != nil {
+		return nil, fail(err)
+	}
+	return map[string]any{
+		"host":    p.Host,
+		"bytes":   p.Bytes,
+		"rtt_ms":  rtts[len(rtts)/2],
+		"up":      float64(p.Bytes) / up.Seconds(),
+		"down":    float64(p.Bytes) / down.Seconds(),
+		"up_ms":   up.Milliseconds(),
+		"down_ms": down.Milliseconds(),
+	}, nil
+}
+
+func (d *Daemon) speedUp(ctx context.Context, host string, n int64) (time.Duration, error) {
+	c, err := d.dialHostFiles(ctx, host, true)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+	if _, err := c.call(ctx, "speed-test", map[string]any{"mode": "sink", "bytes": n}, 30*time.Second); err != nil {
+		return 0, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	block := make([]byte, 1<<20)
+	_, _ = rand.Read(block)
+	start := time.Now()
+	for left := n; left > 0; {
+		k := min(left, int64(len(block)))
+		if _, err := c.Write(block[:k]); err != nil {
+			return 0, err
+		}
+		left -= k
+	}
+	line, err := readBoundedLine(c.br, 4<<10)
+	if err != nil {
+		return 0, err
+	}
+	var r struct {
+		Bytes int64  `json:"bytes"`
+		Error string `json:"error"`
+	}
+	if err := jsonx.Unmarshal(line, &r); err != nil {
+		return 0, err
+	}
+	if r.Error != "" || r.Bytes != n {
+		return 0, errors.New("the far side took " + r.Error)
+	}
+	return time.Since(start), nil
+}
+
+func (d *Daemon) speedDown(ctx context.Context, host string, n int64) (time.Duration, error) {
+	c, err := d.dialHostFiles(ctx, host, true)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = c.Close() }()
+	start := time.Now()
+	if _, err := c.call(ctx, "speed-test", map[string]any{"mode": "source", "bytes": n}, 30*time.Second); err != nil {
+		return 0, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer stop()
+	got, err := io.CopyN(io.Discard, c.br, n)
+	if err != nil {
+		return 0, err
+	}
+	if got != n {
+		return 0, io.ErrUnexpectedEOF
+	}
+	return time.Since(start), nil
+}
+
+func speedVerbs() map[string]verbEntry {
+	return map[string]verbEntry{
+		"speed-test": {
+			stream: &verbStream{Param: "mode", Values: []string{"sink", "source"}},
+			scope:  scopeDeny,
+			link:   needFiles,
+			params: []verbParam{
+				{Name: "mode", Type: "string", Required: true, Accepted: []string{"ping", "sink", "source"}},
+				{Name: "bytes", Type: "int"},
+			},
+			returns: []verbParam{{Name: "mode", Type: "string"}},
+			handler: (*Daemon).verbSpeedTest,
+		},
+		"host-speed-test": {
+			scope: scopeDeny,
+			link:  needRelay | needFiles,
+			params: []verbParam{
+				{Name: "host", Type: "string", Required: true},
+				{Name: "bytes", Type: "int", Default: "67108864"},
+			},
+			returns: []verbParam{
+				{Name: "rtt_ms", Type: "float"},
+				{Name: "up", Type: "float"},
+				{Name: "down", Type: "float"},
+				{Name: "up_ms", Type: "int"},
+				{Name: "down_ms", Type: "int"},
+			},
+			handler: (*Daemon).verbHostSpeedTest,
+		},
+	}
+}

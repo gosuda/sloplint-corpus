@@ -1,0 +1,160 @@
+package app
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"runtime"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/Gaurav-Gosain/tuios/internal/errfmt"
+	"github.com/anmitsu/go-shlex"
+)
+
+var errNoDesktop = errors.New("no desktop on this machine")
+
+const linkOpenWait = 3 * time.Second
+
+type linkOpenFailedMsg struct {
+	URL    string
+	Detail string
+}
+
+func linkOpenerArgv(setting, rawURL string) ([]string, error) {
+	if cmd := strings.TrimSpace(setting); cmd != "" {
+		return openerCommand(cmd, rawURL)
+	}
+	if browser := strings.TrimSpace(os.Getenv("BROWSER")); browser != "" {
+		first, _, _ := strings.Cut(browser, ":")
+		if strings.TrimSpace(first) != "" {
+			return openerCommand(first, rawURL)
+		}
+	}
+	return desktopOpenerArgv(rawURL)
+}
+
+func desktopOpenerArgv(target string) ([]string, error) {
+	if viewerIsRemote() {
+		return nil, errNoDesktop
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return []string{"open", target}, nil
+	case "windows":
+		return []string{"rundll32", "url.dll,FileProtocolHandler", target}, nil
+	}
+	if os.Getenv("WSL_DISTRO_NAME") != "" {
+		if _, err := exec.LookPath("wslview"); err == nil {
+			return []string{"wslview", target}, nil
+		}
+	}
+	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+		return nil, errNoDesktop
+	}
+	return []string{"xdg-open", target}, nil
+}
+
+func openerCommand(cmd, rawURL string) ([]string, error) {
+	argv, err := shlex.Split(cmd, true)
+	if err != nil {
+		return nil, errfmt.Errorf("read the link opener %q: %w", cmd, err)
+	}
+	if len(argv) == 0 {
+		return nil, errors.New("the link opener is empty")
+	}
+	placed := false
+	for i, a := range argv {
+		if strings.Contains(a, "%s") {
+			argv[i] = strings.ReplaceAll(a, "%s", rawURL)
+			placed = true
+		}
+	}
+	if !placed {
+		argv = append(argv, rawURL)
+	}
+	return argv, nil
+}
+
+func viewerIsRemote() bool {
+	for _, key := range []string{"SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"} {
+		if os.Getenv(key) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func startLinkOpener(argv []string, rawURL string) (tea.Cmd, error) {
+	cmd := exec.Command(argv[0], argv[1:]...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &limitedWriter{buf: &stderr, max: 512}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	return func() tea.Msg {
+		select {
+		case err := <-done:
+			if err == nil {
+				return nil
+			}
+			detail := strings.TrimSpace(stderr.String())
+			if detail == "" {
+				detail = err.Error()
+			}
+			return linkOpenFailedMsg{URL: rawURL, Detail: detail}
+		case <-time.After(linkOpenWait):
+			return nil
+		}
+	}, nil
+}
+
+type limitedWriter struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if room := w.max - w.buf.Len(); room > 0 {
+		w.buf.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
+}
+
+func (m *OS) handleLinkOpenFailed(msg linkOpenFailedMsg) tea.Cmd {
+	m.LogError("The link opener failed for %s: %s", msg.URL, msg.Detail)
+	m.ShowNotification("The link did not open. The address is on your clipboard.",
+		"error", m.Settings.NotificationDuration)
+	return tea.SetClipboard(msg.URL)
+}
+
+// ErrNoDesktop says this machine has no desktop to open a web link with: the
+// person reached it over ssh, or it has no display.
+var ErrNoDesktop = errNoDesktop
+
+// OpenWebLink opens a web link the way a click in tuios does, for a command
+// that runs outside the client: setting (appearance.link_opener), then
+// $BROWSER, then the desktop's own opener. It waits a moment for the opener to
+// fail and returns that failure. It returns ErrNoDesktop when there is no
+// desktop here, and refuses an address with a scheme a click would refuse.
+func OpenWebLink(setting, rawURL string) error {
+	if !linkTextClean(rawURL) || !linkOpenableScheme(rawURL) {
+		return errors.New("tuios does not open that kind of address")
+	}
+	argv, err := linkOpenerArgv(setting, rawURL)
+	if err != nil {
+		return err
+	}
+	watch, err := startLinkOpener(argv, rawURL)
+	if err != nil {
+		return err
+	}
+	if failed, ok := watch().(linkOpenFailedMsg); ok {
+		return errfmt.Errorf("%s failed: %s", argv[0], failed.Detail)
+	}
+	return nil
+}

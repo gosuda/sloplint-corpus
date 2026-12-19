@@ -1,0 +1,135 @@
+package api_server
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+
+	"github.com/emicklei/go-restful/v3"
+
+	"github.com/kumahq/kuma/v3/api/mesh/v1alpha1"
+	core_mesh "github.com/kumahq/kuma/v3/pkg/core/resources/apis/mesh"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/manager"
+	core_model "github.com/kumahq/kuma/v3/pkg/core/resources/model"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/store"
+	rest_errors "github.com/kumahq/kuma/v3/pkg/core/rest/errors"
+	"github.com/kumahq/kuma/v3/pkg/core/user"
+	"github.com/kumahq/kuma/v3/pkg/envoy/admin"
+	"github.com/kumahq/kuma/v3/pkg/envoy/admin/access"
+)
+
+const (
+	contentTypeText = "text/plain"
+)
+
+type inspectClient struct {
+	adminClient admin.EnvoyAdminClient
+	access      access.EnvoyAdminAccess
+	rm          manager.ResourceManager
+}
+
+func addInspectEnvoyAdminEndpoints(
+	ws *restful.WebService,
+	rm manager.ResourceManager,
+	adminAccess access.EnvoyAdminAccess,
+	envoyAdminClient admin.EnvoyAdminClient,
+) {
+	cl := inspectClient{
+		adminClient: envoyAdminClient,
+		access:      adminAccess,
+		rm:          rm,
+	}
+	ws.Route(
+		ws.GET("/meshes/{mesh}/dataplanes/{dataplane}/{type}").
+			To(handle(cl.inspectDataplaneAdmin())).
+			Doc("inspect dataplane configuration and stats").
+			Param(ws.PathParameter("mesh", "mesh name").DataType("string")).
+			Param(ws.PathParameter("dataplane", "dataplane name").DataType("string")).
+			Param(ws.PathParameter("type", "type of configuration to inspect").DataType("string")),
+	)
+}
+
+type adminType string
+
+const (
+	adminTypeConfigDump adminType = "xds"
+	adminTypeClusters   adminType = "clusters"
+	adminTypeStats      adminType = "stats"
+)
+
+func (cl *inspectClient) inspectDataplaneAdmin() handlerFunc {
+	return func(request *restful.Request) (any, error) {
+		ctx := request.Request.Context()
+		meshName := request.PathParameter("mesh")
+		dataplaneName := request.PathParameter("dataplane")
+		aType, err := cl.adminType(ctx, request.PathParameter("type"))
+		if err != nil {
+			return nil, withTitle(err, "Could not execute admin operation")
+		}
+
+		dp := core_mesh.NewDataplaneResource()
+		if err := cl.rm.Get(request.Request.Context(), dp, store.GetByKey(dataplaneName, meshName)); err != nil {
+			return nil, withTitle(err, "Could not get dataplane resource")
+		}
+		return cl.inspectProxy(request, aType, dp)
+	}
+}
+
+func (cl *inspectClient) adminType(ctx context.Context, adType string) (adminType, error) {
+	res := adminType(adType)
+	switch res {
+	case adminTypeConfigDump:
+		if err := cl.access.ValidateViewConfigDump(ctx, user.FromCtx(ctx)); err != nil {
+			return "", err
+		}
+	case adminTypeClusters:
+		if err := cl.access.ValidateViewClusters(ctx, user.FromCtx(ctx)); err != nil {
+			return "", err
+		}
+	case adminTypeStats:
+		if err := cl.access.ValidateViewStats(ctx, user.FromCtx(ctx)); err != nil {
+			return "", err
+		}
+	default:
+		return "", rest_errors.NewNotFoundError(fmt.Sprintf("invalid admin type: %s", adType))
+	}
+	return res, nil
+}
+
+func (cl *inspectClient) inspectProxy(request *restful.Request, adType adminType, proxy core_model.ResourceWithAddress) (any, error) {
+	ctx := request.Request.Context()
+	contentType := contentTypeText
+
+	var res []byte
+	var err error
+	format := v1alpha1.AdminOutputFormat_TEXT
+	switch adType {
+	case adminTypeConfigDump:
+		includeEds, _ := strconv.ParseBool(request.QueryParameter("include_eds"))
+		contentType = restful.MIME_JSON
+		res, err = cl.adminClient.ConfigDump(ctx, proxy, includeEds)
+	case adminTypeClusters:
+		if request.QueryParameter("format") == "json" {
+			contentType = restful.MIME_JSON
+			format = v1alpha1.AdminOutputFormat_JSON
+		}
+		res, err = cl.adminClient.Clusters(ctx, proxy, format)
+	case adminTypeStats:
+		if request.QueryParameter("format") == "json" {
+			contentType = restful.MIME_JSON
+			format = v1alpha1.AdminOutputFormat_JSON
+		}
+		usedOnly := true
+		if v := request.QueryParameter("usedonly"); v != "" {
+			if parsed, perr := strconv.ParseBool(v); perr == nil {
+				usedOnly = parsed
+			}
+		}
+		res, err = cl.adminClient.Stats(ctx, proxy, format, usedOnly)
+	}
+	if err != nil {
+		return nil, withTitle(err, "Could not execute admin operation")
+	}
+
+	return rawResponse{contentType: contentType, body: res}, nil
+}

@@ -1,0 +1,548 @@
+const std = @import("std");
+const interface_mod = @import("../interface.zig");
+const limits = @import("../../core/limits.zig");
+const shell = @import("shell.zig");
+const win32 = @import("win32.zig");
+
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+pub const PathPromptOptions = interface_mod.PathPromptOptions;
+pub const PathPromptResult = interface_mod.PathPromptResult;
+pub const SavePromptOptions = interface_mod.SavePromptOptions;
+
+pub const path_units_max: u32 = 32_767;
+
+pub const path_count_ceiling: u32 = limits.EventLimits.ceiling.dialog_path_count_max;
+
+pub const DialogError = error{
+    Cancelled,
+    ComFailed,
+    DialogPathTooLong,
+    OptionInvalid,
+    OptionTooLong,
+    PathTooLong,
+    SelectionEmpty,
+    TooManyPaths,
+};
+
+pub fn wideUnitCount(path_bytes_max: u32) u32 {
+    assert(path_bytes_max > 0);
+    assert(path_bytes_max <= limits.EventLimits.ceiling.dialog_path_bytes_max);
+    return path_bytes_max + 2;
+}
+
+const Apartment = enum { entered, foreign };
+
+comptime {
+    assert(@as(u64, path_units_max) * 3 < std.math.maxInt(u32));
+    assert(path_count_ceiling > 0);
+    assert(path_count_ceiling <= std.math.maxInt(u32) / @sizeOf([]const u8));
+}
+
+pub fn promptForPaths(
+    scratch: Allocator,
+    options: PathPromptOptions,
+) DialogError!?PathPromptResult {
+    assert(options.files or options.directories);
+
+    const apartment = comEnter();
+    defer comLeave(apartment);
+
+    const open = try dialogCreate(
+        shell.IFileOpenDialog,
+        &shell.CLSID_FileOpenDialog,
+        &shell.IID_IFileOpenDialog,
+    );
+    defer open.dialog().release();
+
+    const result = openRun(scratch, open, &options) catch |err| {
+        try dialogFailed("open", err);
+        return null;
+    };
+    assert(result.paths.len > 0);
+    assert(result.paths.len <= path_count_ceiling);
+    return result;
+}
+
+fn openRun(
+    scratch: Allocator,
+    open: *shell.IFileOpenDialog,
+    options: *const PathPromptOptions,
+) DialogError!PathPromptResult {
+    assert(options.files or options.directories);
+    try openConfigure(open.dialog(), options);
+    try dialogShow(open.dialog());
+    const result = try openResults(scratch, open);
+    if (!options.multiple) assert(result.paths.len == 1);
+    return result;
+}
+
+fn openConfigure(dialog: *shell.IFileDialog, options: *const PathPromptOptions) DialogError!void {
+    assert(options.files or options.directories);
+
+    var flags_default: u32 = 0;
+    try comChecked(dialog.vtable.GetOptions(dialog, &flags_default), "GetOptions");
+    const flags = openFlags(flags_default, options);
+    try comChecked(dialog.vtable.SetOptions(dialog, flags), "SetOptions");
+}
+
+fn openFlags(flags_default: u32, options: *const PathPromptOptions) u32 {
+    assert(options.files or options.directories);
+    var flags = flags_default | shell.FOS_FORCEFILESYSTEM | shell.FOS_NOCHANGEDIR |
+        shell.FOS_PATHMUSTEXIST;
+    if (options.directories) {
+        flags |= shell.FOS_PICKFOLDERS;
+    } else {
+        flags |= shell.FOS_FILEMUSTEXIST;
+    }
+    if (options.multiple) {
+        flags |= shell.FOS_ALLOWMULTISELECT;
+    } else {
+        flags &= ~shell.FOS_ALLOWMULTISELECT;
+    }
+    assert(flags & shell.FOS_FORCEFILESYSTEM != 0);
+    assert(flags & shell.FOS_NOCHANGEDIR != 0);
+    return flags;
+}
+
+fn openResults(scratch: Allocator, open: *shell.IFileOpenDialog) DialogError!PathPromptResult {
+    var items_result: ?*shell.IShellItemArray = null;
+    try comChecked(open.vtable.GetResults(open, &items_result), "GetResults");
+    assert(items_result != null);
+    const items = items_result.?;
+    defer items.release();
+
+    var count: u32 = 0;
+    try comChecked(items.vtable.GetCount(items, &count), "GetCount");
+    if (count == 0) return error.SelectionEmpty;
+    if (count <= path_count_ceiling) {} else {
+        std.log.err("windows: file dialog selected {d} paths, past the ceiling of " ++
+            "ResourceLimits.events.dialog_path_count_max ({d}).", .{
+            count,
+            path_count_ceiling,
+        });
+        return error.TooManyPaths;
+    }
+
+    const paths = scratch.alloc([]const u8, count) catch return scratchFull();
+    errdefer scratch.free(paths);
+
+    var filled: u32 = 0;
+    errdefer for (paths[0..filled]) |path| scratch.free(path);
+    while (filled < count) : (filled += 1) {
+        paths[filled] = try arrayItemPath(scratch, items, filled);
+    }
+    assert(filled == count);
+    return .{ .paths = paths, .allocator = scratch };
+}
+
+fn arrayItemPath(
+    scratch: Allocator,
+    items: *shell.IShellItemArray,
+    index: u32,
+) DialogError![]const u8 {
+    assert(index < path_count_ceiling);
+    var item_result: ?*shell.IShellItem = null;
+    try comChecked(items.vtable.GetItemAt(items, index, &item_result), "GetItemAt");
+    assert(item_result != null);
+    const item = item_result.?;
+    defer item.release();
+
+    return itemPath(scratch, item);
+}
+
+pub fn promptForNewPath(
+    scratch: Allocator,
+    wide: []u16,
+    options: SavePromptOptions,
+) DialogError!?[]const u8 {
+    if (options.suggested_name) |name| assert(name.len > 0);
+    if (options.directory) |directory| assert(directory.len > 0);
+
+    const apartment = comEnter();
+    defer comLeave(apartment);
+
+    const save = try dialogCreate(
+        shell.IFileSaveDialog,
+        &shell.CLSID_FileSaveDialog,
+        &shell.IID_IFileSaveDialog,
+    );
+    defer save.dialog().release();
+
+    const path = saveRun(scratch, wide, save.dialog(), &options) catch |err| {
+        try dialogFailed("save", err);
+        return null;
+    };
+    assert(std.unicode.wtf8ValidateSlice(path));
+    return path;
+}
+
+fn saveRun(
+    scratch: Allocator,
+    wide: []u16,
+    dialog: *shell.IFileDialog,
+    options: *const SavePromptOptions,
+) DialogError![]const u8 {
+    assert(wide.len >= 2);
+    try saveConfigure(dialog, options, wide);
+    try dialogShow(dialog);
+    return savePath(scratch, dialog);
+}
+
+fn saveConfigure(
+    dialog: *shell.IFileDialog,
+    options: *const SavePromptOptions,
+    wide: []u16,
+) DialogError!void {
+    assert(wide.len >= 2);
+    var flags_default: u32 = 0;
+    try comChecked(dialog.vtable.GetOptions(dialog, &flags_default), "GetOptions");
+    try comChecked(dialog.vtable.SetOptions(dialog, saveFlags(flags_default)), "SetOptions");
+
+    var used: usize = 0;
+    if (options.suggested_name) |name| {
+        assert(name.len > 0);
+        const file_name = try wideEncode(wide, name);
+        used = file_name.len + 1;
+        try comChecked(dialog.vtable.SetFileName(dialog, file_name), "SetFileName");
+    }
+    if (options.directory) |directory| {
+        assert(used < wide.len);
+        try dialogFolderSet(dialog, wide[used..], directory);
+    }
+}
+
+fn saveFlags(flags_default: u32) u32 {
+    const flags = flags_default | shell.FOS_FORCEFILESYSTEM | shell.FOS_NOCHANGEDIR |
+        shell.FOS_PATHMUSTEXIST | shell.FOS_OVERWRITEPROMPT;
+    assert(flags & shell.FOS_PICKFOLDERS == flags_default & shell.FOS_PICKFOLDERS);
+    assert(flags & shell.FOS_OVERWRITEPROMPT != 0);
+    return flags;
+}
+
+fn savePath(scratch: Allocator, dialog: *shell.IFileDialog) DialogError![]const u8 {
+    var item_result: ?*shell.IShellItem = null;
+    try comChecked(dialog.vtable.GetResult(dialog, &item_result), "GetResult");
+    assert(item_result != null);
+    const item = item_result.?;
+    defer item.release();
+
+    return itemPath(scratch, item);
+}
+
+fn comEnter() Apartment {
+    const result = shell.CoInitializeEx(
+        null,
+        shell.COINIT_APARTMENTTHREADED | shell.COINIT_DISABLE_OLE1DDE,
+    );
+    if (shell.succeeded(result)) {
+        assert(result == shell.S_OK or result == shell.S_FALSE);
+        return .entered;
+    }
+    if (result != shell.RPC_E_CHANGED_MODE) {
+        std.log.warn("windows: CoInitializeEx failed (HRESULT 0x{X:0>8})", .{
+            hresultBits(result),
+        });
+    }
+    return .foreign;
+}
+
+fn comLeave(apartment: Apartment) void {
+    if (apartment == .entered) shell.CoUninitialize();
+}
+
+fn dialogCreate(
+    comptime Dialog: type,
+    class: *const shell.GUID,
+    interface: *const shell.GUID,
+) DialogError!*Dialog {
+    comptime assert(@hasDecl(Dialog, "dialog"));
+    var object: ?*anyopaque = null;
+    const result = shell.CoCreateInstance(
+        class,
+        null,
+        shell.CLSCTX_INPROC_SERVER,
+        interface,
+        &object,
+    );
+    if (shell.succeeded(result)) {
+        assert(object != null);
+        return @ptrCast(@alignCast(object.?));
+    }
+    std.log.warn("windows: file dialog creation failed (HRESULT 0x{X:0>8})", .{
+        hresultBits(result),
+    });
+    return error.ComFailed;
+}
+
+fn dialogShow(dialog: *shell.IFileDialog) DialogError!void {
+    const owner = win32.GetActiveWindow();
+    const result = dialog.vtable.Show(dialog, owner);
+    if (result == shell.HRESULT_ERROR_CANCELLED) return error.Cancelled;
+    try comChecked(result, "Show");
+}
+
+fn dialogFolderSet(
+    dialog: *shell.IFileDialog,
+    wide: []u16,
+    directory: []const u8,
+) DialogError!void {
+    assert(wide.len > 0);
+    const path = try wideEncode(wide, directory);
+    assert(path.len <= directory.len);
+
+    var object: ?*anyopaque = null;
+    const result = shell.SHCreateItemFromParsingName(path, null, &shell.IID_IShellItem, &object);
+    if (shell.succeeded(result)) {
+        assert(object != null);
+        const folder: *shell.IShellItem = @ptrCast(@alignCast(object.?));
+        defer folder.release();
+        try comChecked(dialog.vtable.SetFolder(dialog, folder), "SetFolder");
+    } else {
+        std.log.warn("windows: file dialog folder unresolved (HRESULT 0x{X:0>8}); ignored", .{
+            hresultBits(result),
+        });
+    }
+}
+
+fn itemPath(scratch: Allocator, item: *shell.IShellItem) DialogError![]const u8 {
+    var name_result: ?[*:0]u16 = null;
+    const result = item.vtable.GetDisplayName(item, shell.SIGDN_FILESYSPATH, &name_result);
+    try comChecked(result, "GetDisplayName");
+    assert(name_result != null);
+    const name = name_result.?;
+    defer shell.CoTaskMemFree(name);
+
+    const units = unitsTerminated(name, path_units_max) orelse {
+        std.log.warn("windows: selected path exceeds {d} units; refused", .{path_units_max});
+        return error.PathTooLong;
+    };
+    return pathDecode(scratch, units) catch return scratchFull();
+}
+
+fn comChecked(result: shell.HRESULT, method: []const u8) DialogError!void {
+    assert(method.len > 0);
+    if (shell.succeeded(result)) return;
+    std.log.warn("windows: file dialog {s} failed (HRESULT 0x{X:0>8})", .{
+        method,
+        hresultBits(result),
+    });
+    return error.ComFailed;
+}
+
+fn dialogFailed(kind: []const u8, err: DialogError) DialogError!void {
+    assert(kind.len > 0);
+    if (err == error.Cancelled) return;
+    assert(err != error.Cancelled);
+    std.log.warn("windows: {s} dialog failed: {s}", .{ kind, @errorName(err) });
+    return err;
+}
+
+pub fn scratchFull() DialogError {
+    std.log.err("windows: file dialog selection does not fit the dialog scratch. " ++
+        "Raise ResourceLimits.events.dialog_path_bytes_max.", .{});
+    return error.DialogPathTooLong;
+}
+
+fn hresultBits(result: shell.HRESULT) u32 {
+    return @bitCast(result);
+}
+
+fn wideEncode(target: []u16, text: []const u8) DialogError![:0]const u16 {
+    assert(target.len > 0);
+    const count = try wideAppend(target, 0, text);
+    return wideTerminate(target, count);
+}
+
+fn wideAppend(target: []u16, count: usize, text: []const u8) DialogError!usize {
+    assert(count <= target.len);
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return error.OptionInvalid;
+    const unit_count = std.unicode.calcWtf16LeLen(text) catch return error.OptionInvalid;
+    if (unit_count <= target.len - count) {
+        const written = std.unicode.wtf8ToWtf16Le(target[count..][0..unit_count], text) catch
+            unreachable;
+        assert(written == unit_count);
+        return count + unit_count;
+    }
+    return error.OptionTooLong;
+}
+
+fn wideTerminate(target: []u16, count: usize) DialogError![:0]const u16 {
+    assert(count <= target.len);
+    if (count < target.len) {
+        target[count] = 0;
+        return target[0..count :0];
+    }
+    return error.OptionTooLong;
+}
+
+fn unitsTerminated(units: [*:0]const u16, unit_count_max: u32) ?[]const u16 {
+    var index: u32 = 0;
+    while (index <= unit_count_max) : (index += 1) {
+        if (units[index] == 0) return units[0..index];
+    }
+    assert(index == unit_count_max + 1);
+    return null;
+}
+
+fn pathDecode(allocator: Allocator, units: []const u16) Allocator.Error![]const u8 {
+    assert(units.len <= path_units_max);
+    const byte_count = std.unicode.calcWtf8Len(units);
+    assert(byte_count <= 3 * units.len);
+
+    const path = try allocator.alloc(u8, byte_count);
+    const written = std.unicode.wtf16LeToWtf8(path, units);
+    assert(written == byte_count);
+    assert(std.unicode.wtf8ValidateSlice(path));
+    return path;
+}
+
+const testing = std.testing;
+const L = std.unicode.utf8ToUtf16LeStringLiteral;
+
+test "wideEncode fills to capacity and refuses one unit more or invalid text" {
+    var buffer: [4]u16 = undefined;
+    try testing.expectEqualSlices(u16, L("abc"), try wideEncode(&buffer, "abc"));
+    try testing.expectEqual(@as(u16, 0), buffer[3]);
+    try testing.expectError(error.OptionTooLong, wideEncode(&buffer, "abcd"));
+    try testing.expectEqualSlices(u16, L(""), try wideEncode(&buffer, ""));
+
+    const mixed = "\u{1F389}\u{E9}";
+    try testing.expectEqualSlices(u16, L(mixed), try wideEncode(&buffer, mixed));
+    try testing.expectError(error.OptionTooLong, wideEncode(&buffer, "\u{1F389}\u{1F389}"));
+
+    try testing.expectError(error.OptionInvalid, wideEncode(&buffer, "\xFF"));
+    try testing.expectError(error.OptionInvalid, wideEncode(&buffer, "a\x00b"));
+}
+
+test "openFlags selects the kind and count and keeps the dialog defaults" {
+    const flags_default = shell.FOS_PATHMUSTEXIST | shell.FOS_FILEMUSTEXIST;
+    const files = openFlags(flags_default, &.{
+        .files = true,
+        .directories = false,
+        .multiple = true,
+    });
+    try testing.expect(files & shell.FOS_ALLOWMULTISELECT != 0);
+    try testing.expect(files & shell.FOS_PICKFOLDERS == 0);
+    try testing.expect(files & shell.FOS_FORCEFILESYSTEM != 0);
+    try testing.expect(files & shell.FOS_NOCHANGEDIR != 0);
+
+    const folders = openFlags(0, &.{ .files = false, .directories = true, .multiple = false });
+    try testing.expect(folders & shell.FOS_PICKFOLDERS != 0);
+    try testing.expect(folders & shell.FOS_FILEMUSTEXIST == 0);
+
+    const single = openFlags(shell.FOS_ALLOWMULTISELECT, &.{
+        .files = true,
+        .directories = false,
+        .multiple = false,
+    });
+    try testing.expect(single & shell.FOS_ALLOWMULTISELECT == 0);
+
+    const save = saveFlags(0);
+    try testing.expect(save & shell.FOS_OVERWRITEPROMPT != 0);
+    try testing.expect(save & shell.FOS_NOCHANGEDIR != 0);
+}
+
+test "unitsTerminated stops at the terminator and refuses one unit past the bound" {
+    const exact = L("abcd");
+    try testing.expectEqualSlices(u16, exact, unitsTerminated(exact, 4).?);
+    try testing.expect(unitsTerminated(exact, 3) == null);
+    try testing.expectEqual(@as(usize, 0), unitsTerminated(L(""), 0).?.len);
+}
+
+test "pathDecode yields WTF-8 that keeps an unpaired surrogate" {
+    const units = [_]u16{ 'C', ':', '\\', 0xD800, 'x', 0xD83C, 0xDF89 };
+    const path = try pathDecode(testing.allocator, &units);
+    defer testing.allocator.free(path);
+    try testing.expectEqualSlices(u8, "C:\\\xED\xA0\x80x\u{1F389}", path);
+
+    var round_trip: [units.len]u16 = undefined;
+    const written = try std.unicode.wtf8ToWtf16Le(&round_trip, path);
+    try testing.expectEqualSlices(u16, &units, round_trip[0..written]);
+}
+
+extern "kernel32" fn GetCurrentDirectoryW(
+    nBufferLength: u32,
+    lpBuffer: [*]u16,
+) callconv(.winapi) u32;
+
+fn testWorkingDirectory() ![]const u8 {
+    var buffer: [path_units_max + 1]u16 = undefined;
+    const count = GetCurrentDirectoryW(buffer.len, &buffer);
+    if (count == 0) return error.NoWorkingDirectory;
+    if (count >= buffer.len) return error.NoWorkingDirectory;
+    return pathDecode(testing.allocator, buffer[0..count]);
+}
+
+test "system shell item round-trips the working directory" {
+    const apartment = comEnter();
+    defer comLeave(apartment);
+
+    const directory = try testWorkingDirectory();
+    defer testing.allocator.free(directory);
+
+    var buffer: [path_units_max + 1]u16 = undefined;
+    const wide = try wideEncode(&buffer, directory);
+    var object: ?*anyopaque = null;
+    const result = shell.SHCreateItemFromParsingName(wide, null, &shell.IID_IShellItem, &object);
+    try testing.expect(shell.succeeded(result));
+    const item: *shell.IShellItem = @ptrCast(@alignCast(object.?));
+    defer item.release();
+
+    const path = try itemPath(testing.allocator, item);
+    defer testing.allocator.free(path);
+    try testing.expectEqualStrings(directory, path);
+}
+
+test "system open dialog accepts every option and fails cleanly before Show" {
+    const apartment = comEnter();
+    defer comLeave(apartment);
+
+    const open = try dialogCreate(
+        shell.IFileOpenDialog,
+        &shell.CLSID_FileOpenDialog,
+        &shell.IID_IFileOpenDialog,
+    );
+    defer open.dialog().release();
+
+    const options: PathPromptOptions = .{ .files = true, .directories = false, .multiple = true };
+    try openConfigure(open.dialog(), &options);
+
+    var flags: u32 = 0;
+    try comChecked(open.dialog().vtable.GetOptions(open.dialog(), &flags), "GetOptions");
+    try testing.expect(flags & shell.FOS_ALLOWMULTISELECT != 0);
+    try testing.expect(flags & shell.FOS_NOCHANGEDIR != 0);
+    try testing.expect(flags & shell.FOS_PICKFOLDERS == 0);
+
+    try testing.expectError(error.ComFailed, openResults(testing.allocator, open));
+}
+
+test "system save dialog accepts every option" {
+    const apartment = comEnter();
+    defer comLeave(apartment);
+
+    const save = try dialogCreate(
+        shell.IFileSaveDialog,
+        &shell.CLSID_FileSaveDialog,
+        &shell.IID_IFileSaveDialog,
+    );
+    defer save.dialog().release();
+
+    const options: SavePromptOptions = .{
+        .suggested_name = "untitled \u{1F389}.txt",
+        .directory = "Z:\\gooey\\no such folder",
+    };
+    const bytes = options.suggested_name.?.len + options.directory.?.len;
+    var wide: [wideUnitCount(bytes)]u16 = undefined;
+    try saveConfigure(save.dialog(), &options, &wide);
+    try testing.expectError(
+        error.OptionTooLong,
+        saveConfigure(save.dialog(), &options, wide[0 .. wide.len - 3]),
+    );
+
+    var flags: u32 = 0;
+    try comChecked(save.dialog().vtable.GetOptions(save.dialog(), &flags), "GetOptions");
+    try testing.expect(flags & shell.FOS_OVERWRITEPROMPT != 0);
+    try testing.expect(flags & shell.FOS_FORCEFILESYSTEM != 0);
+}

@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/quasarframework/quasar
+rev: 7e80e77f204375ef26bffd55ad102e9f914bb136
+retrieved: 2026-12-19
+spdx: MIT
+subset: check-lockfile-peer-variants.js, create-quasar/bin/create-quasar.js, create-quasar/lib/cli-pkg.js, create-quasar/lib/create-project-folder.js, create-quasar/lib/ensure-outside-project.js, create-quasar/lib/running-pm.js, create-quasar/lib/template.js, create-quasar/lib/utils.js, create-quasar/test/e2e/ae.test.js, create-quasar/test/e2e/app.test.js, create-quasar/test/e2e/e2e-utils.js, create-quasar/test/e2e/local-registry.js, create-quasar/test/unit/cli-package-contract.test.js, create-quasar/test/unit/cli.test.js, create-quasar/test/unit/ensure-outside-project.test.js, create-quasar/test/unit/running-pm.test.js, create-quasar/test/unit/scaffold-ae.test.js, create-quasar/test/unit/scaffold-app.test.js, create-quasar/test/unit/template.test.js, create-quasar/test/unit/utils.test.js, create-quasar/vitest-e2e.config.js, create-quasar/vitest.config.js, mcp/src/api.js, mcp/src/api.test.js, mcp/src/bin.js, mcp/src/docs.js, mcp/src/docs.test.js, mcp/src/index.js, mcp/src/project.js, mcp/src/project.test.js, mcp/src/server.js, mcp/src/server.test.js, mcp/src/test/fixture.js, mcp/src/updates.js, mcp/src/updates.test.js, mcp/src/version.js, mcp/test/e2e.test.js, mcp/vitest-e2e.config.js, mcp/vitest.config.js, utils/art/index.js, utils/art/index.test.js, utils/art/scripts/build.js, utils/art/vitest.config.js, utils/render-ssr-error/src-ui/src/main.js, utils/render-ssr-error/src-ui/vite.config.js, utils/render-ssr-error/src/env.js, utils/render-ssr-error/src/env.test.js, utils/render-ssr-error/src/error-details.js, utils/render-ssr-error/src/index.js, utils/render-ssr-error/src/index.test.js, utils/render-ssr-error/src/stack.js, utils/ssl-certificate/src/index.js, utils/ssl-certificate/src/index.test.js, utils/update-notifier/src/index.js, utils/update-notifier/src/index.test.js, utils/update-notifier/src/internal.js, vitest.config.js
+added_by: sloplint-corpus
+reason: quasarframework/quasar javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

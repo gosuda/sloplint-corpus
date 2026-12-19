@@ -1,0 +1,113 @@
+package proxy
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"weave-os/router/internal/dispatch"
+	"weave-os/router/internal/providers"
+	"weave-os/router/internal/router"
+	"weave-os/router/internal/router/sessionpin"
+	"weave-os/router/internal/routingpolicy"
+	"weave-os/router/internal/translate"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// stubGlobalExclusionStore serves a fixed list and counts reads so the cache's
+// TTL behavior is observable.
+type stubGlobalExclusionStore struct {
+	byModel map[string]string
+	err     error
+	calls   int
+}
+
+func (s *stubGlobalExclusionStore) ListGlobalAutomaticRoutingExclusions(context.Context) (map[string]string, error) {
+	s.calls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.byModel, nil
+}
+
+// The soft set must reach the router as its own field: folding it into
+// ExcludedModels would also reject explicit force-model pins.
+func TestWithPolicyRequestContext_CarriesAutomaticExclusionsSeparately(t *testing.T) {
+	store := &stubGlobalExclusionStore{byModel: map[string]string{"claude-opus-5": ""}}
+	svc := withHMMPorts(NewService(nil, dispatch.NewClients(nil), nil, nil, false,
+		providers.ProviderAnthropic, "claude-haiku-4-5", nil)).
+		WithGlobalAutomaticExclusions(store)
+
+	req := svc.withPolicyRequestContext(context.Background(), router.Request{})
+
+	assert.Equal(t, map[string]struct{}{"claude-opus-5": {}}, req.Candidates.AutomaticExcludedModels)
+	assert.Empty(t, req.Candidates.ExcludedModels)
+}
+
+// A session already pinned to a model must move off it once the model is
+// disabled — otherwise the setting only affects sessions that route fresh.
+func TestTurnLoop_DropsAutomaticPinOnDisabledModel(t *testing.T) {
+	fakeRouter := &tierProbeRouter{available: map[string]struct{}{"claude-haiku-4-5": {}}}
+	store := &overwritingPinStore{pin: sessionpin.Pin{
+		Provider:    providers.ProviderAnthropic,
+		Model:       "claude-opus-5",
+		Reason:      "postgres",
+		PinnedUntil: time.Now().Add(time.Hour),
+	}, found: true}
+	svc := withHMMPorts(NewService(fakeRouter, dispatch.NewClients(nil), nil, store, false,
+		providers.ProviderAnthropic, "claude-haiku-4-5", nil)).
+		WithDeploymentKeyedProviders(keyed(providers.ProviderAnthropic)).
+		WithGlobalAutomaticExclusions(&stubGlobalExclusionStore{
+			byModel: map[string]string{"claude-opus-5": "quality regression"},
+		})
+
+	env := forceCommandEnv(t)
+	feats := env.RoutingFeatures()
+	res, err := svc.runTurnLoop(context.Background(), env, feats, testTurnRequest(context.Background(), "key-1", uuid.New()), "", nil,
+		router.Request{
+			RequestedModel:   feats.Model,
+			EnabledProviders: keyed(providers.ProviderAnthropic),
+			Candidates: router.Candidates{
+				AutomaticExcludedModels: map[string]struct{}{"claude-opus-5": {}},
+			},
+		})
+
+	require.NoError(t, err)
+	assert.Equal(t, "claude-haiku-4-5", res.Decision.Model)
+	assert.False(t, res.StickyHit, "the disabled pin must not serve this turn")
+}
+
+// The same disable must leave an explicit /force-model pin serving.
+func TestTurnLoop_KeepsForcedPinOnDisabledModel(t *testing.T) {
+	fakeRouter := &tierProbeRouter{available: map[string]struct{}{"claude-haiku-4-5": {}}}
+	store := &overwritingPinStore{pin: sessionpin.Pin{
+		Provider:    providers.ProviderAnthropic,
+		Model:       "claude-opus-5",
+		Reason:      translate.ReasonUserForceModel,
+		PinnedUntil: routingpolicy.PinNeverExpires,
+	}, found: true}
+	svc := withHMMPorts(NewService(fakeRouter, dispatch.NewClients(nil), nil, store, false,
+		providers.ProviderAnthropic, "claude-haiku-4-5", nil)).
+		WithDeploymentKeyedProviders(keyed(providers.ProviderAnthropic)).
+		WithGlobalAutomaticExclusions(&stubGlobalExclusionStore{
+			byModel: map[string]string{"claude-opus-5": "quality regression"},
+		})
+
+	env := forceCommandEnv(t)
+	feats := env.RoutingFeatures()
+	res, err := svc.runTurnLoop(context.Background(), env, feats, testTurnRequest(context.Background(), "key-1", uuid.New()), "", nil,
+		router.Request{
+			RequestedModel:   feats.Model,
+			EnabledProviders: keyed(providers.ProviderAnthropic),
+			Candidates: router.Candidates{
+				AutomaticExcludedModels: map[string]struct{}{"claude-opus-5": {}},
+			},
+		})
+
+	require.NoError(t, err)
+	assert.Equal(t, "claude-opus-5", res.Decision.Model)
+	assert.True(t, res.StickyHit)
+}

@@ -1,0 +1,74 @@
+package main
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/Gaurav-Gosain/tuios/internal/shquote"
+
+	"github.com/Gaurav-Gosain/tuios/internal/errfmt"
+	"github.com/spf13/cobra"
+)
+
+func newDisplayEnvCmd() *cobra.Command {
+	var (
+		sessionName string
+		jsonOut     bool
+	)
+	cmd := &cobra.Command{
+		Use:   "display-env",
+		Short: "Print the display of a session as export lines",
+		Long: `Print the display of a session as export lines.
+
+A daemon that started without a display, for example over ssh, gives new
+panes the display of the local client that attached or used the session last.
+This is display = "follow" in [daemon], the default. A shell that started
+before that client attached has no display. Run this line in the shell, or
+put it in your shell rc:
+
+  eval "$(tuios display-env 2>/dev/null)"
+
+The command prints export lines for WAYLAND_DISPLAY, DISPLAY and XAUTHORITY.
+WAYLAND_DISPLAY names the link of the session, also before a client attaches.
+The command prints nothing when the follow is off.
+
+In a pane, the session is the session of the pane. Outside a pane, give it
+with -s.`,
+		Example: `  eval "$(tuios display-env)"
+  tuios display-env -s work
+  tuios display-env -s work --json`,
+		Args: cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			name := paneSessionOr(sessionName)
+			if name == "" {
+				return errfmt.Errorf("name the session with -s. Outside a pane there is no session to use")
+			}
+			return runDisplayEnv(name, jsonOut)
+		},
+	}
+	addSessionFlag(cmd, &sessionName, "Session whose display to print (default: the pane's session)")
+	addJSONFlag(cmd, &jsonOut, "Output as JSON, with the link and the socket it points at")
+	return cmd
+}
+
+func runDisplayEnv(name string, jsonOut bool) error {
+	var res struct {
+		Session string            `json:"session"`
+		Follow  bool              `json:"follow"`
+		Own     bool              `json:"own"`
+		Link    string            `json:"link"`
+		Target  string            `json:"target,omitempty"`
+		Env     map[string]string `json:"env"`
+	}
+	if err := localVerbInto("display-env", map[string]any{"session": name}, 0, false, &res); err != nil {
+		return err
+	}
+	if jsonOut {
+		return printJSON(res)
+	}
+	for _, k := range slices.Sorted(maps.Keys(res.Env)) {
+		fmt.Printf("export %s=%s\n", k, shquote.Quote(res.Env[k]))
+	}
+	return nil
+}

@@ -1,0 +1,253 @@
+package windowmanager
+
+import (
+	"fmt"
+	"math"
+)
+
+// NewWindowPolicy controls how newly opened windows enter a desktop.
+type NewWindowPolicy string
+
+// SmallViewportPolicy controls layout behavior when the viewport cannot fit a tiled arrangement.
+type SmallViewportPolicy string
+
+// FocusPolicy controls how pointer and directional focus interact.
+type FocusPolicy string
+
+// DragAwayPolicy controls whether dragging detaches one window or its tiled group.
+type DragAwayPolicy string
+
+// DesktopTransition controls the client presentation used when switching desktops.
+type DesktopTransition string
+
+const (
+	NewWindowInsert            NewWindowPolicy     = "beside_focus"
+	NewWindowTab               NewWindowPolicy     = "tab"
+	SmallViewportStack         SmallViewportPolicy = "stack"
+	SmallViewportReject        SmallViewportPolicy = "reject"
+	FocusClickDirectional      FocusPolicy         = "click_directional"
+	FocusDirectional           FocusPolicy         = "directional"
+	DragAwayWindow             DragAwayPolicy      = "window"
+	DragAwayGroup              DragAwayPolicy      = "group"
+	DesktopTransitionSlide     DesktopTransition   = "slide"
+	DesktopTransitionCrossfade DesktopTransition   = "crossfade"
+	DesktopTransitionInstant   DesktopTransition   = "instant"
+	dragModifierMeta                               = "meta"
+	dragModifierControl                            = "control"
+	dragModifierAlt                                = "alt"
+	dragModifierShift                              = "shift"
+	configValueNone                                = "none"
+)
+
+// GapsConfig defines the inner and outer layout gaps in CSS pixels.
+type GapsConfig struct {
+	Inner  float64 `json:"inner"`
+	Top    float64 `json:"top"`
+	Right  float64 `json:"right"`
+	Bottom float64 `json:"bottom"`
+	Left   float64 `json:"left"`
+}
+
+// SnapConfig defines pointer thresholds and repeated edge-snap ratios.
+type SnapConfig struct {
+	EdgeBand     float64   `json:"edge_band"`
+	CornerReach  float64   `json:"corner_reach"`
+	ExitSlack    float64   `json:"exit_slack"`
+	RepeatRatios []float64 `json:"repeat_ratios"`
+}
+
+// BindingsConfig maps special snap regions to window-manager actions.
+type BindingsConfig struct {
+	TopCenter    string `json:"top_center"`
+	BottomCenter string `json:"bottom_center"`
+}
+
+// Config is the effective global window-manager configuration.
+type Config struct {
+	NewWindowPolicy     NewWindowPolicy            `json:"new_window_policy"`
+	SmallViewportPolicy SmallViewportPolicy        `json:"small_viewport_policy"`
+	FocusPolicy         FocusPolicy                `json:"focus_policy"`
+	FocusWrap           bool                       `json:"focus_wrap"`
+	FocusFollowsPointer bool                       `json:"focus_follows_pointer"`
+	SwapModifier        string                     `json:"swap_modifier"`
+	HistoryLimit        int                        `json:"history_limit"`
+	NavStackLimit       int                        `json:"nav_stack_limit"`
+	ClosedEntryLimit    int                        `json:"closed_entry_limit"`
+	DesktopTransition   DesktopTransition          `json:"desktop_transition"`
+	Gaps                GapsConfig                 `json:"gaps"`
+	Shortcuts           map[string]ShortcutBinding `json:"shortcuts,omitempty"`
+}
+
+// WorkspaceConfig contains optional workspace overrides.
+type WorkspaceConfig struct {
+	NewWindowPolicy     *NewWindowPolicy           `json:"new_window_policy,omitzero"`
+	SmallViewportPolicy *SmallViewportPolicy       `json:"small_viewport_policy,omitzero"`
+	FocusPolicy         *FocusPolicy               `json:"focus_policy,omitzero"`
+	FocusWrap           *bool                      `json:"focus_wrap,omitzero"`
+	FocusFollowsPointer *bool                      `json:"focus_follows_pointer,omitzero"`
+	RaiseOnFocus        *bool                      `json:"raise_on_focus,omitzero"`
+	DragAwayPolicy      *DragAwayPolicy            `json:"drag_away_policy,omitzero"`
+	GroupMoveModifier   *string                    `json:"group_move_modifier,omitzero"`
+	SwapModifier        *string                    `json:"swap_modifier,omitzero"`
+	HistoryLimit        *int                       `json:"history_limit,omitzero"`
+	NavStackLimit       *int                       `json:"nav_stack_limit,omitzero"`
+	ClosedEntryLimit    *int                       `json:"closed_entry_limit,omitzero"`
+	DesktopTransition   *DesktopTransition         `json:"desktop_transition,omitzero"`
+	Gaps                *GapsConfig                `json:"gaps,omitzero"`
+	Snap                *SnapConfig                `json:"snap,omitzero"`
+	Bindings            *BindingsConfig            `json:"bindings,omitzero"`
+	Shortcuts           map[string]ShortcutBinding `json:"shortcuts,omitempty"`
+}
+
+// DefaultConfig returns production defaults from the accepted contract.
+func DefaultConfig() Config {
+	return Config{
+		NewWindowPolicy:     NewWindowTab,
+		SmallViewportPolicy: SmallViewportStack,
+		FocusPolicy:         FocusClickDirectional,
+		SwapModifier:        dragModifierShift,
+		HistoryLimit:        50,
+		NavStackLimit:       50,
+		ClosedEntryLimit:    20,
+		DesktopTransition:   DesktopTransitionSlide,
+		Gaps:                GapsConfig{},
+		Shortcuts:           map[string]ShortcutBinding{},
+	}
+}
+
+func validateConfig(config Config) error {
+	if err := validateBehaviorConfig(config); err != nil {
+		return err
+	}
+	if err := validateGeometryConfig(config); err != nil {
+		return err
+	}
+	return validateBindingsConfig(config)
+}
+
+func validateBehaviorConfig(config Config) error {
+	switch config.NewWindowPolicy {
+	case NewWindowInsert, NewWindowTab:
+	default:
+		return fmt.Errorf("new window policy %q: %w", config.NewWindowPolicy, ErrInvalidCommand)
+	}
+	if config.SmallViewportPolicy != SmallViewportStack && config.SmallViewportPolicy != SmallViewportReject {
+		return fmt.Errorf("small viewport policy %q: %w", config.SmallViewportPolicy, ErrInvalidCommand)
+	}
+	if config.FocusPolicy != FocusClickDirectional && config.FocusPolicy != FocusDirectional {
+		return fmt.Errorf("focus policy %q: %w", config.FocusPolicy, ErrInvalidCommand)
+	}
+	if config.HistoryLimit <= 0 || config.HistoryLimit > 500 {
+		return fmt.Errorf("history limit %d must be between 1 and 500: %w", config.HistoryLimit, ErrInvalidCommand)
+	}
+	if config.NavStackLimit <= 0 || config.NavStackLimit > absoluteNavStackLimit {
+		return fmt.Errorf(
+			"nav stack limit %d must be between 1 and %d: %w",
+			config.NavStackLimit,
+			absoluteNavStackLimit,
+			ErrInvalidCommand,
+		)
+	}
+	if config.ClosedEntryLimit <= 0 || config.ClosedEntryLimit > absoluteClosedEntryLimit {
+		return fmt.Errorf(
+			"closed entry limit %d must be between 1 and %d: %w",
+			config.ClosedEntryLimit,
+			absoluteClosedEntryLimit,
+			ErrInvalidCommand,
+		)
+	}
+	if config.DesktopTransition != DesktopTransitionSlide && config.DesktopTransition != DesktopTransitionCrossfade &&
+		config.DesktopTransition != DesktopTransitionInstant {
+		return fmt.Errorf("desktop transition %q: %w", config.DesktopTransition, ErrInvalidCommand)
+	}
+	return validateDragModifier("swap modifier", config.SwapModifier)
+}
+
+func validateDragModifier(label, modifier string) error {
+	switch modifier {
+	case dragModifierAlt, dragModifierControl, dragModifierMeta, dragModifierShift, configValueNone:
+		return nil
+	default:
+		return fmt.Errorf("%s %q: %w", label, modifier, ErrInvalidCommand)
+	}
+}
+
+func validateGeometryConfig(config Config) error {
+	gaps := []float64{
+		config.Gaps.Inner,
+		config.Gaps.Top,
+		config.Gaps.Right,
+		config.Gaps.Bottom,
+		config.Gaps.Left,
+	}
+	for _, gap := range gaps {
+		if !finite(gap) || gap < 0 {
+			return fmt.Errorf("gaps must be finite and non-negative: %w", ErrInvalidCommand)
+		}
+	}
+
+	return nil
+}
+
+func validateBindingsConfig(config Config) error {
+	_, err := CanonicalStoredShortcutsV2(config.Shortcuts)
+	return err
+}
+
+func canonicalConfig(config Config) (Config, error) {
+	result := cloneConfig(config)
+	shortcuts, err := CanonicalStoredShortcutsV2(result.Shortcuts)
+	if err != nil {
+		return Config{}, err
+	}
+	result.Shortcuts = shortcuts
+	if err := validateConfig(result); err != nil {
+		return Config{}, err
+	}
+	return result, nil
+}
+
+func effectiveConfig(defaults Config, overrides WorkspaceConfig) (Config, error) {
+	result := cloneConfig(defaults)
+	if overrides.NewWindowPolicy != nil {
+		result.NewWindowPolicy = *overrides.NewWindowPolicy
+	}
+	if overrides.SmallViewportPolicy != nil {
+		result.SmallViewportPolicy = *overrides.SmallViewportPolicy
+	}
+	if overrides.FocusPolicy != nil {
+		result.FocusPolicy = *overrides.FocusPolicy
+	}
+	if overrides.FocusWrap != nil {
+		result.FocusWrap = *overrides.FocusWrap
+	}
+	if overrides.FocusFollowsPointer != nil {
+		result.FocusFollowsPointer = *overrides.FocusFollowsPointer
+	}
+
+	if overrides.SwapModifier != nil {
+		result.SwapModifier = *overrides.SwapModifier
+	}
+	if overrides.HistoryLimit != nil {
+		result.HistoryLimit = *overrides.HistoryLimit
+	}
+	if overrides.NavStackLimit != nil {
+		result.NavStackLimit = *overrides.NavStackLimit
+	}
+	if overrides.ClosedEntryLimit != nil {
+		result.ClosedEntryLimit = *overrides.ClosedEntryLimit
+	}
+	if overrides.DesktopTransition != nil {
+		result.DesktopTransition = *overrides.DesktopTransition
+	}
+	if overrides.Gaps != nil {
+		result.Gaps = *overrides.Gaps
+	}
+
+	if overrides.Shortcuts != nil {
+		result.Shortcuts = CloneShortcutMap(overrides.Shortcuts)
+	}
+	return canonicalConfig(result)
+}
+
+func finite(value float64) bool { return !math.IsNaN(value) && !math.IsInf(value, 0) }

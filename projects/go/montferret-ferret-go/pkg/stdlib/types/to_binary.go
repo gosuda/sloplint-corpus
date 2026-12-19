@@ -1,0 +1,14 @@
+package types
+
+import (
+	"github.com/MontFerret/ferret/v2/pkg/runtime"
+)
+
+// ToBinary takes an input value of any type and converts it into a binary value.
+// @param value {Any} Input value of arbitrary type.
+// @return {Binary} A binary value.
+func ToBinary(_ runtime.CallContext, arg runtime.Value) (runtime.Value, error) {
+	val := arg.String()
+
+	return runtime.NewBinary([]byte(val)), nil
+}

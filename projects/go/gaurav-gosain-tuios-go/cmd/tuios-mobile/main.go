@@ -1,0 +1,222 @@
+// Command tuios-mobile is the tuios app for phones, foldables and tablets,
+// on MyGo. It pairs with computers by the QR code of tuios pair, reaches
+// each one's daemon over tuios:// (TRP) when the computer runs tuios server
+// --listen and over the tuios host link (SSH) otherwise, and shows the
+// agents that wait for the person, their sessions and their panes.
+//
+//	mygo dev -platform android ./cmd/tuios-mobile
+//
+// See README.md beside this file. The screens are in package phone.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Gaurav-Gosain/mygo"
+	"github.com/Gaurav-Gosain/mygo/plugins/camera"
+	"github.com/Gaurav-Gosain/mygo/plugins/permissionflow"
+	"github.com/Gaurav-Gosain/mygo/ui"
+
+	"github.com/Gaurav-Gosain/tuios/cmd/tuios-mobile/fold"
+	"github.com/Gaurav-Gosain/tuios/cmd/tuios-mobile/hwinput"
+	"github.com/Gaurav-Gosain/tuios/cmd/tuios-mobile/phone"
+	"github.com/Gaurav-Gosain/tuios/internal/appui"
+	"github.com/Gaurav-Gosain/tuios/internal/pairclient"
+)
+
+const appVersion = "tuios-mobile 0.1.0"
+
+var started = time.Now()
+
+func main() {
+	log.SetPrefix("tuios-mobile: ")
+	mygo.App.WhenReady(start)
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func start() {
+	log.Printf("ready after %d ms", time.Since(started).Milliseconds())
+	if err := phone.RegisterFonts(); err != nil {
+		log.Printf("fonts: %v", err)
+	}
+	dir, err := mygo.App.Path(mygo.PathUserData)
+	if err != nil {
+		dir = os.TempDir()
+	}
+	set := loadSettings(dir)
+	themeSource(set)
+
+	var win *mygo.Window
+	var once sync.Once
+	var note *notifier
+	var push *pusher
+	var app *phone.App
+	redraw := func() {
+		if app != nil {
+			app.Redraw()
+		}
+		if note != nil {
+			go note.sync()
+		}
+		if push != nil {
+			push.kick()
+		}
+	}
+	b, err := newBackend(dir, redraw)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("public key: %s", b.PublicKey())
+
+	var allowed atomic.Bool
+	checkNotify := func() {
+		st, err := permissionflow.Check(permissionflow.Notifications)
+		allowed.Store(st == permissionflow.Granted || errors.Is(err, errors.ErrUnsupported))
+		if app != nil {
+			app.Redraw()
+		}
+	}
+	go checkNotify()
+	mygo.App.OnDidBecomeActive(func() { go checkNotify() })
+
+	var cam *camera.Camera
+	hooks := phone.Hooks{
+		AskNotify: func() {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+				defer cancel()
+				if _, err := permissionflow.Request(ctx, permissionflow.Notifications); err != nil {
+					log.Printf("notify: ask: %v", err)
+				}
+				checkNotify()
+			}()
+		},
+		NotifyBlocked: func() bool { return !allowed.Load() },
+		NotifySettings: func() {
+			if err := permissionflow.OpenSettings(permissionflow.Notifications); err != nil {
+				log.Printf("notify: settings: %v", err)
+			}
+		},
+		LoadHolds: func() []byte {
+			data, _ := os.ReadFile(filepath.Join(dir, "holds.json"))
+			return data
+		},
+		SaveHolds: func(data []byte) {
+			if err := os.WriteFile(filepath.Join(dir, "holds.json"), data, 0o600); err != nil {
+				log.Printf("save holds: %v", err)
+			}
+		},
+		Version: appVersion,
+		Copy:    func(s string) { mygo.Clipboard.WriteText(s) },
+		SaveSettings: func(s phone.Settings) {
+			saveSettings(dir, s)
+			themeSource(s)
+			go note.sync()
+			if push != nil {
+				go push.sync()
+			}
+		},
+		PushStatus: func() string {
+			if push == nil {
+				return ""
+			}
+			return push.Status()
+		},
+		Scan: func(c *ui.Context, found func(string)) ui.Element {
+			if cam == nil {
+				cam, err = camera.New(win, camera.Options{OnCode: func(code camera.Code) {
+					found(code.Text)
+					app.Redraw()
+				}})
+				if err != nil {
+					log.Printf("camera: %v", err)
+				}
+			}
+			if cam == nil {
+				return ui.Box(c)
+			}
+			return ui.WebView(c, cam)
+		},
+		ScanDone: func() {
+			if cam != nil {
+				cam.Destroy()
+				cam = nil
+			}
+		},
+	}
+	app = phone.New(b, hooks, set)
+	mygo.App.OnOpenURL(func(url string) {
+		log.Printf("open %s", strings.SplitN(url, "?", 2)[0])
+		if pairclient.IsLink(url) {
+			app.OpenLink(url)
+		}
+	})
+	note = newNotifier(b, dir, func() bool { return app.Settings().Notifications && allowed.Load() })
+	push = newPusher(b, note, dir, func() bool { return app.Settings().PushClosed })
+	go push.sync()
+	mygo.App.OnDidResignActive(func() { b.SetAway(true) })
+	mygo.App.OnDidBecomeActive(func() { b.SetAway(false) })
+
+	win = mygo.NewWindow(mygo.WindowOptions{
+		Title:   "tuios",
+		Width:   420,
+		Height:  860,
+		Content: ui.View(app.View),
+	})
+	hwinput.Watch(func(f hwinput.Facts) {
+		log.Printf("input: keyboard %v, pointer %v, multi-window %v", f.Keyboard, f.Pointer, f.MultiWindow)
+		b.setFacts(func(s *phone.Snapshot) { s.Keyboard, s.Pointer = f.Keyboard, f.Pointer })
+	})
+	fold.Watch(func(st fold.State) {
+		log.Printf("fold: %s, hinge %v,%v %vx%v, separating %v", st.Posture, st.X, st.Y, st.W, st.H, st.Separating)
+		b.setFacts(func(s *phone.Snapshot) {
+			s.Fold = phone.Fold{Hinge: appui.Rect{X: st.X, Y: st.Y, W: st.W, H: st.H}, Separating: st.Separating}
+			switch st.Posture {
+			case fold.Book:
+				s.Fold.Posture = appui.Book
+			case fold.Tabletop:
+				s.Fold.Posture = appui.Tabletop
+			default:
+				s.Fold.Posture = appui.Flat
+			}
+		})
+	})
+	once.Do(func() { log.Printf("first window after %d ms", time.Since(started).Milliseconds()) })
+}
+
+func loadSettings(dir string) phone.Settings {
+	s := phone.Settings{Notifications: true}
+	if data, err := os.ReadFile(filepath.Join(dir, "settings.json")); err == nil {
+		_ = json.Unmarshal(data, &s)
+	}
+	return s
+}
+
+func saveSettings(dir string, s phone.Settings) {
+	data, _ := json.MarshalIndent(s, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), data, 0o600); err != nil {
+		log.Printf("save settings: %v", err)
+	}
+}
+
+func themeSource(s phone.Settings) {
+	switch s.Appearance {
+	case phone.AppearanceDark:
+		mygo.Theme.SetSource(mygo.ThemeDark)
+	case phone.AppearanceLight:
+		mygo.Theme.SetSource(mygo.ThemeLight)
+	default:
+		mygo.Theme.SetSource(mygo.ThemeSystem)
+	}
+}

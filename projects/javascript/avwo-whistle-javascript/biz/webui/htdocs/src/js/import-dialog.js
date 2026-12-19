@@ -1,0 +1,192 @@
+require('../css/import-dialog.css');
+var React = require('react');
+var Dialog = require('./dialog');
+var dataCenter = require('./data-center');
+var util = require('./util');
+var EditorDialog = require('./editor-dialog');
+var parseCurl = require('./parse-curl');
+var Icon = require('./icon');
+var ModalHeader = require('./modal-header');
+var ModalFooter = require('./modal-footer');
+var UploadForm = require('./upload-form');
+var showError = require('./message').error;
+
+var trigger = util.trigger;
+var SUFFIX = '.txt,.json';
+
+function getAccept(name) {
+  if (name === 'network') {
+    return SUFFIX + ',.saz,.har';
+  }
+  if (name === 'console' || name === 'server') {
+    return '.log';
+  }
+  if (name === 'composer') {
+    return SUFFIX + ',.har';
+  }
+  return SUFFIX;
+}
+
+function parseJson(text) {
+  if (text[0] !== '{' && text[0] !== '[') {
+    return;
+  }
+  try {
+    return JSON.parse(text);
+  } catch(e) {}
+}
+
+var ImportDialog = React.createClass({
+  getInitialState: function () {
+    return {};
+  },
+  show: function (name) {
+    var self = this;
+    self.refs.dialog.show();
+    setTimeout(function () {
+      util.focus(self.refs.input);
+    }, 500);
+    name = name || 'network';
+    self.setState({
+      name: name,
+      accept: getAccept(name),
+      importCURL: name === 'composer',
+      title: util.getDialogTitle(name)
+    });
+  },
+  hide: function () {
+    this.refs.dialog.hide();
+  },
+  showService: function () {
+    util.showService(this.state.name + '/history');
+  },
+  importRemoteUrl: function (e) {
+    if (util.checkSubmit(e)) {
+      return;
+    }
+    var self = this;
+    var input = self.refs.input;
+    var url = input.value.trim();
+    if (!url) {
+      showError('The url or file path is required');
+      input.value = '';
+      input.focus();
+      return;
+    }
+    dataCenter.getRemoteData(url, function (_, data) {
+      if (data) {
+        self.hide();
+        trigger(self.state.name + 'ImportData', [data]);
+      }
+    });
+  },
+  handleFile: function(file) {
+    if (file) {
+      this.hide();
+      trigger(this.state.name + 'ImportFile', [file]);
+    }
+  },
+  componentDidMount: function () {
+    var self = this;
+    util.on('importFile', function (_, file) {
+      self.handleFile(file);
+    });
+  },
+  shouldComponentUpdate: util.scuDlg,
+  uploadFile: function() {
+    var self = this;
+    var fileInput = self.refs.uploadForm.getInput();
+    self.handleFile(fileInput.files[0]);
+    fileInput.value = '';
+  },
+  selectFile: function() {
+    this.refs.uploadForm.getInput().click();
+  },
+  importCURL: function(text) {
+    text = text.trim();
+    if (!text) {
+      showError('The text is required');
+      return false;
+    }
+    try {
+      var result = parseJson(text) || parseCurl(text);
+      if (!result || !result.url) {
+        showError('Not cURL text');
+        return false;
+      }
+      result.isHexText = false;
+      result.headers = util.objToStr(result.headers);
+      trigger('setComposerData', [result]);
+    } catch (e) {
+      showError(e.message);
+      return false;
+    }
+
+  },
+  showImportCURL: function() {
+    this.refs.editorDialog.show();
+  },
+  render: function () {
+    var self = this;
+    var state = self.state;
+
+    return (
+      <Dialog ref="dialog" wstyle="w-ie-dialog w-import-dialog">
+        <ModalHeader>
+          {state.title}
+        </ModalHeader>
+        <div className="modal-body">
+          <input
+            ref="input"
+            maxLength="2048"
+            onKeyDown={self.importRemoteUrl}
+            placeholder="Enter URL or file path"
+          />
+        </div>
+        <ModalFooter>
+          {
+            state.importCURL ? <button
+            type="button"
+            className="btn btn-default"
+            data-dismiss="modal"
+            onClick={self.showImportCURL}
+          >
+            <Icon name="file" />
+            Import cURL
+          </button> : null
+          }
+          {dataCenter.whistleId ? <button
+            type="button"
+            className="btn btn-warning"
+            data-dismiss="modal"
+            onClick={self.showService}
+          >
+            <Icon name="cloud" />
+            Get from Service
+          </button> : null}
+          <button
+            type="button"
+            className="btn btn-info"
+            onClick={self.selectFile}
+          >
+            <Icon name="folder-open" />
+            Upload
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onMouseDown={util.preventBlur}
+            onClick={self.importRemoteUrl}
+          >
+            Import
+          </button>
+        </ModalFooter>
+        <UploadForm ref="uploadForm" name="fileInput" onChange={self.uploadFile} accept={state.accept} />
+        <EditorDialog ref="editorDialog" title="Import cURL" hideFormat="1" placeholder="Enter cURL text"
+          textEditor onConfirm={self.importCURL} />
+      </Dialog>
+    );
+  }
+});
+
+module.exports = ImportDialog;

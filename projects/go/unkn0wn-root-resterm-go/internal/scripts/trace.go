@@ -1,0 +1,323 @@
+package scripts
+
+import (
+	"maps"
+	"strings"
+	"time"
+
+	"github.com/unkn0wn-root/resterm/internal/nettrace"
+	"github.com/unkn0wn-root/resterm/internal/restfile"
+	"github.com/unkn0wn-root/resterm/internal/tracebudget"
+)
+
+// TraceInput carries timeline and budget information into the scripting runtime.
+type TraceInput struct {
+	Timeline *nettrace.Timeline
+	Budgets  TraceBudget
+}
+
+// TraceBudget represents optional latency budgets configured for a request.
+type TraceBudget struct {
+	Total     time.Duration
+	Tolerance time.Duration
+	Phases    map[string]time.Duration
+}
+
+type traceBinding struct {
+	timeline   *nettrace.Timeline
+	budgets    TraceBudget
+	report     nettrace.BudgetReport
+	aggregates map[string]*traceAggregate
+	segments   []traceSegment
+	phaseOrder []string
+}
+
+type traceAggregate struct {
+	Name     string
+	Duration time.Duration
+	Count    int
+	Segments []traceSegment
+}
+
+type traceSegment struct {
+	Name     string
+	Start    time.Time
+	End      time.Time
+	Duration time.Duration
+	Err      string
+	Meta     nettrace.PhaseMeta
+}
+
+// NewTraceInput converts a timeline/spec pair into a scripting input, cloning data to keep it immutable.
+func NewTraceInput(tl *nettrace.Timeline, spec *restfile.TraceSpec) *TraceInput {
+	if tl == nil {
+		return nil
+	}
+
+	clone := tl.Clone()
+	budget := TraceBudget{}
+	if spec != nil {
+		budget.Total = spec.Budgets.Total
+		budget.Tolerance = spec.Budgets.Tolerance
+		if len(spec.Budgets.Phases) > 0 {
+			budget.Phases = make(map[string]time.Duration, len(spec.Budgets.Phases))
+			maps.Copy(budget.Phases, spec.Budgets.Phases)
+		}
+	}
+	return &TraceInput{Timeline: clone, Budgets: budget}
+}
+
+func newTraceBinding(input *TraceInput) *traceBinding {
+	if input == nil || input.Timeline == nil {
+		return &traceBinding{}
+	}
+
+	timeline := input.Timeline.Clone()
+	binding := &traceBinding{
+		timeline:   timeline,
+		budgets:    cloneTraceBudget(input.Budgets),
+		aggregates: make(map[string]*traceAggregate),
+	}
+
+	for _, phase := range timeline.Phases {
+		segment := traceSegment{
+			Name:     string(phase.Kind),
+			Start:    phase.Start,
+			End:      phase.End,
+			Duration: phase.Duration,
+			Err:      phase.Err,
+			Meta:     phase.Meta,
+		}
+		binding.segments = append(binding.segments, segment)
+
+		key := strings.ToLower(segment.Name)
+		agg, ok := binding.aggregates[key]
+		if !ok {
+			agg = &traceAggregate{Name: segment.Name}
+			binding.aggregates[key] = agg
+			binding.phaseOrder = append(binding.phaseOrder, segment.Name)
+		}
+		agg.Duration += segment.Duration
+		agg.Count++
+		agg.Segments = append(agg.Segments, segment)
+	}
+
+	binding.report = evaluateTraceBudget(timeline, binding.budgets)
+	return binding
+}
+
+func cloneTraceBudget(b TraceBudget) TraceBudget {
+	clone := TraceBudget{Total: b.Total, Tolerance: b.Tolerance}
+	if len(b.Phases) > 0 {
+		clone.Phases = make(map[string]time.Duration, len(b.Phases))
+		maps.Copy(clone.Phases, b.Phases)
+	}
+	return clone
+}
+
+func evaluateTraceBudget(tl *nettrace.Timeline, budget TraceBudget) nettrace.BudgetReport {
+	if tl == nil {
+		return nettrace.BudgetReport{}
+	}
+
+	raw := restfile.TraceBudget{
+		Total:     budget.Total,
+		Tolerance: budget.Tolerance,
+	}
+	if len(budget.Phases) > 0 {
+		raw.Phases = make(map[string]time.Duration, len(budget.Phases))
+		maps.Copy(raw.Phases, budget.Phases)
+	}
+	converted := tracebudget.FromTrace(raw)
+	return nettrace.EvaluateBudget(tl, converted)
+}
+
+func (tb *traceBinding) object() map[string]any {
+	if tb == nil {
+		tb = &traceBinding{}
+	}
+
+	return map[string]any{
+		"enabled":         func() bool { return tb.timeline != nil },
+		"durationMs":      func() float64 { return tb.durationMillis() },
+		"durationSeconds": func() float64 { return tb.durationSeconds() },
+		"durationString":  func() string { return tb.durationString() },
+		"error":           func() string { return tb.errorString() },
+		"started":         func() string { return tb.startedAt() },
+		"completed":       func() string { return tb.completedAt() },
+		"phases":          func() []map[string]any { return tb.exportPhases() },
+		"getPhase":        func(name string) map[string]any { return tb.getPhase(name) },
+		"phaseNames":      func() []string { return tb.phaseNames() },
+		"budgets":         func() map[string]any { return tb.exportBudgets() },
+		"breaches":        func() []map[string]any { return tb.exportBreaches() },
+		"withinBudget":    func() bool { return len(tb.report.Breaches) == 0 },
+		"hasBudgets":      func() bool { return tb.hasBudgets() },
+	}
+}
+
+func (tb *traceBinding) durationMillis() float64 {
+	if tb.timeline == nil {
+		return 0
+	}
+	return float64(tb.timeline.Duration) / float64(time.Millisecond)
+}
+
+func (tb *traceBinding) durationSeconds() float64 {
+	if tb.timeline == nil {
+		return 0
+	}
+	return tb.timeline.Duration.Seconds()
+}
+
+func (tb *traceBinding) durationString() string {
+	if tb.timeline == nil {
+		return ""
+	}
+	return tb.timeline.Duration.String()
+}
+
+func (tb *traceBinding) errorString() string {
+	if tb.timeline == nil {
+		return ""
+	}
+	return tb.timeline.Err
+}
+
+func (tb *traceBinding) startedAt() string {
+	if tb.timeline == nil || tb.timeline.Started.IsZero() {
+		return ""
+	}
+	return tb.timeline.Started.Format(time.RFC3339Nano)
+}
+
+func (tb *traceBinding) completedAt() string {
+	if tb.timeline == nil || tb.timeline.Completed.IsZero() {
+		return ""
+	}
+	return tb.timeline.Completed.Format(time.RFC3339Nano)
+}
+
+func (tb *traceBinding) exportPhases() []map[string]any {
+	if len(tb.segments) == 0 {
+		return []map[string]any{}
+	}
+
+	out := make([]map[string]any, 0, len(tb.segments))
+	for _, seg := range tb.segments {
+		out = append(out, exportSegment(seg))
+	}
+	return out
+}
+
+func (tb *traceBinding) getPhase(name string) map[string]any {
+	if tb.timeline == nil {
+		return nil
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return nil
+	}
+
+	agg, ok := tb.aggregates[key]
+	if !ok {
+		return nil
+	}
+
+	segments := make([]map[string]any, 0, len(agg.Segments))
+	for _, seg := range agg.Segments {
+		segments = append(segments, exportSegment(seg))
+	}
+
+	return map[string]any{
+		"name":            agg.Name,
+		"count":           agg.Count,
+		"durationMs":      float64(agg.Duration) / float64(time.Millisecond),
+		"durationSeconds": agg.Duration.Seconds(),
+		"durationString":  agg.Duration.String(),
+		"segments":        segments,
+	}
+}
+
+func (tb *traceBinding) phaseNames() []string {
+	if len(tb.phaseOrder) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(tb.phaseOrder))
+	copy(out, tb.phaseOrder)
+	return out
+}
+
+func (tb *traceBinding) hasBudgets() bool {
+	if tb == nil {
+		return false
+	}
+	if tb.budgets.Total > 0 || tb.budgets.Tolerance > 0 {
+		return true
+	}
+	return len(tb.budgets.Phases) > 0
+}
+
+func (tb *traceBinding) exportBudgets() map[string]any {
+	if !tb.hasBudgets() {
+		return map[string]any{"enabled": false}
+	}
+
+	phases := make(map[string]float64, len(tb.budgets.Phases))
+	for name, dur := range tb.budgets.Phases {
+		phases[name] = float64(dur) / float64(time.Millisecond)
+	}
+
+	return map[string]any{
+		"enabled":          true,
+		"totalMs":          float64(tb.budgets.Total) / float64(time.Millisecond),
+		"totalSeconds":     tb.budgets.Total.Seconds(),
+		"toleranceMs":      float64(tb.budgets.Tolerance) / float64(time.Millisecond),
+		"toleranceSeconds": tb.budgets.Tolerance.Seconds(),
+		"phases":           phases,
+	}
+}
+
+func (tb *traceBinding) exportBreaches() []map[string]any {
+	if len(tb.report.Breaches) == 0 {
+		return []map[string]any{}
+	}
+
+	out := make([]map[string]any, 0, len(tb.report.Breaches))
+	for _, breach := range tb.report.Breaches {
+		out = append(out, map[string]any{
+			"name":          string(breach.Kind),
+			"limitMs":       float64(breach.Limit) / float64(time.Millisecond),
+			"limitSeconds":  breach.Limit.Seconds(),
+			"actualMs":      float64(breach.Actual) / float64(time.Millisecond),
+			"actualSeconds": breach.Actual.Seconds(),
+			"overMs":        float64(breach.Over) / float64(time.Millisecond),
+			"overSeconds":   breach.Over.Seconds(),
+		})
+	}
+	return out
+}
+
+func exportSegment(seg traceSegment) map[string]any {
+	meta := map[string]any{
+		"addr":   seg.Meta.Addr,
+		"reused": seg.Meta.Reused,
+		"cached": seg.Meta.Cached,
+	}
+
+	result := map[string]any{
+		"name":            seg.Name,
+		"durationMs":      float64(seg.Duration) / float64(time.Millisecond),
+		"durationSeconds": seg.Duration.Seconds(),
+		"durationString":  seg.Duration.String(),
+		"error":           seg.Err,
+		"meta":            meta,
+	}
+
+	if !seg.Start.IsZero() {
+		result["start"] = seg.Start.Format(time.RFC3339Nano)
+	}
+	if !seg.End.IsZero() {
+		result["end"] = seg.End.Format(time.RFC3339Nano)
+	}
+	return result
+}

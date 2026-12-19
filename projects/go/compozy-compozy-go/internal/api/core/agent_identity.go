@@ -1,0 +1,205 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/compozy/compozy/internal/agentidentity"
+	"github.com/compozy/compozy/internal/api/contract"
+	workspacepkg "github.com/compozy/compozy/internal/workspace"
+	"github.com/compozy/compozy/internal/workspaceaccess"
+	"github.com/gin-gonic/gin"
+)
+
+const (
+	agentActionMe            = "agent.me"
+	agentActionSessionCreate = "session.create"
+)
+
+var errAgentIdentityUnavailable = errors.New("api: session service is not configured")
+
+// StatusForAgentIdentityError maps agent identity failures to transport statuses.
+func StatusForAgentIdentityError(err error) int {
+	switch {
+	case err == nil:
+		return http.StatusOK
+	case errors.Is(err, errAgentIdentityUnavailable),
+		errors.Is(err, agentidentity.ErrIdentityLookupUnavailable),
+		errors.Is(err, workspacepkg.ErrWorkspaceResolverUnavailable):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, workspacepkg.ErrWorkspaceNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, agentidentity.ErrIdentityUnauthorized):
+		return http.StatusForbidden
+	case errors.Is(err, agentidentity.ErrIdentityRequired),
+		errors.Is(err, agentidentity.ErrIdentityMismatch),
+		errors.Is(err, agentidentity.ErrIdentityStale):
+		return http.StatusUnauthorized
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// AgentMe returns the daemon-validated caller identity for agent-facing UDS operations.
+func (h *BaseHandlers) AgentMe(c *gin.Context) {
+	caller, ok := h.requireAgentCaller(c, agentActionMe)
+	if !ok {
+		return
+	}
+	payload := agentMePayloadFromCaller(caller)
+	h.enrichAgentMePayload(c.Request.Context(), caller, &payload)
+	c.JSON(http.StatusOK, contract.AgentMeResponse{Me: contract.NormalizeAgentMePayload(payload)})
+}
+
+func (h *BaseHandlers) requireAgentCaller(
+	c *gin.Context,
+	action string,
+) (agentidentity.Caller, bool) {
+	caller, err := h.resolveAgentCaller(
+		c.Request.Context(),
+		agentCallerCredentialsFromRequest(c),
+		action,
+	)
+	if err != nil {
+		h.respondError(c, StatusForAgentIdentityError(err), err)
+		return agentidentity.Caller{}, false
+	}
+	return caller, true
+}
+
+func (h *BaseHandlers) resolveAgentCaller(
+	ctx context.Context,
+	credentials agentidentity.Credentials,
+	action string,
+) (agentidentity.Caller, error) {
+	return h.resolveAgentCallerForWorkspace(ctx, credentials, action, "")
+}
+
+func (h *BaseHandlers) resolveAgentCallerForWorkspace(
+	ctx context.Context,
+	credentials agentidentity.Credentials,
+	action string,
+	expectedWorkspaceRef string,
+) (agentidentity.Caller, error) {
+	if h == nil || h.Sessions == nil {
+		return agentidentity.Caller{}, errAgentIdentityUnavailable
+	}
+	caller, err := agentidentity.Resolve(ctx, agentidentity.ResolveOptions{
+		Credentials: credentials,
+		Lookup:      h.agentSessionLookup,
+		OriginKind:  originKindForTransport(h.transportName()),
+		OriginRef:   strings.TrimSpace(action),
+	})
+	if err != nil {
+		return agentidentity.Caller{}, err
+	}
+	expectedWorkspaceID, err := h.resolveExpectedWorkspaceID(ctx, expectedWorkspaceRef)
+	if err != nil {
+		return agentidentity.Caller{}, err
+	}
+	if expectedWorkspaceRef == "" ||
+		(expectedWorkspaceID != workspaceaccess.UserSelector && expectedWorkspaceID == caller.Session.WorkspaceID) {
+		return caller, nil
+	}
+	if err := agentidentity.ValidateWorkspaceAccess(ctx, h.WorkspaceAccess, workspaceAccessRequestForCaller(
+		caller,
+		expectedWorkspaceID,
+	)); err != nil {
+		return agentidentity.Caller{}, err
+	}
+	return caller, nil
+}
+
+func workspaceAccessRequestForCaller(
+	caller agentidentity.Caller,
+	targetWorkspaceID string,
+) workspaceaccess.Request {
+	return workspaceaccess.Request{
+		Actor: workspaceaccess.ActorRef{
+			Kind:        workspaceaccess.ActorAgentSession,
+			SessionID:   caller.Session.ID,
+			WorkspaceID: caller.Session.WorkspaceID,
+			AgentName:   caller.Session.AgentName,
+		},
+		Target: workspaceaccess.ScopeTarget(targetWorkspaceID, caller.Session.ProfileID),
+		Seam:   workspaceaccess.SeamIdentity,
+	}
+}
+
+func (h *BaseHandlers) resolveExpectedWorkspaceID(ctx context.Context, ref string) (string, error) {
+	target := strings.TrimSpace(ref)
+	if target == workspaceaccess.UserSelector {
+		return target, nil
+	}
+	if target == "" {
+		return "", nil
+	}
+	if h.Workspaces == nil {
+		return "", fmt.Errorf(
+			"api: workspace service is not configured: %w",
+			workspacepkg.ErrWorkspaceResolverUnavailable,
+		)
+	}
+	resolved, err := h.Workspaces.Resolve(ctx, target)
+	if err != nil {
+		return "", fmt.Errorf("api: resolve requested workspace %q: %w", target, err)
+	}
+	workspaceID := strings.TrimSpace(resolved.ID)
+	if workspaceID == "" {
+		return "", fmt.Errorf("api: resolved workspace %q has no id", target)
+	}
+	return workspaceID, nil
+}
+
+func (h *BaseHandlers) agentSessionLookup(
+	ctx context.Context,
+	sessionID string,
+) (agentidentity.SessionSnapshot, error) {
+	info, err := h.Sessions.Status(ctx, sessionID)
+	if err != nil {
+		return agentidentity.SessionSnapshot{}, err
+	}
+	return agentidentity.SessionSnapshotFromInfo(info), nil
+}
+
+func agentCallerCredentialsFromRequest(c *gin.Context) agentidentity.Credentials {
+	if c == nil || c.Request == nil {
+		return agentidentity.Credentials{}
+	}
+	return agentidentity.Credentials{
+		SessionID: c.GetHeader(agentidentity.HeaderSessionID),
+		AgentName: c.GetHeader(agentidentity.HeaderAgent),
+	}
+}
+
+func hasAgentCallerIdentityCredentials(credentials agentidentity.Credentials) bool {
+	return strings.TrimSpace(credentials.SessionID) != "" || strings.TrimSpace(credentials.AgentName) != ""
+}
+
+func agentMePayloadFromCaller(caller agentidentity.Caller) contract.AgentMePayload {
+	payload := contract.AgentMePayload{
+		Self: contract.AgentIdentityPayload{
+			SessionID: caller.Session.ID,
+			AgentName: caller.Session.AgentName,
+			Provider:  caller.Session.Provider,
+			Model:     caller.Session.Model,
+		},
+		Workspace: contract.AgentWorkspacePayload{
+			ID:      caller.Session.WorkspaceID,
+			RootDir: caller.Session.WorkspacePath,
+		},
+		Session: contract.AgentSessionPayload{
+			ID:        caller.Session.ID,
+			Name:      caller.Session.Name,
+			Type:      caller.Session.Type,
+			State:     caller.Session.State,
+			Lineage:   contract.SessionLineagePayloadFromStore(caller.Session.Lineage),
+			CreatedAt: caller.Session.CreatedAt,
+			UpdatedAt: caller.Session.UpdatedAt,
+		},
+	}
+	return contract.NormalizeAgentMePayload(payload)
+}

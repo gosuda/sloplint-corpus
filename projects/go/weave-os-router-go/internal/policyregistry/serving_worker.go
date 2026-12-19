@@ -1,0 +1,91 @@
+package policyregistry
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+
+	"weave-os/router/internal/router/policy"
+)
+
+type WorkerIdentity struct {
+	Target        ServingTarget `json:"target"`
+	Project       string        `json:"project"`
+	Region        string        `json:"region"`
+	Revision      string        `json:"revision"`
+	ImageDigest   string        `json:"image_digest"`
+	Configuration ObjectRef     `json:"configuration"`
+}
+
+func (w WorkerIdentity) Validate() error {
+	if _, err := w.Target.Environment(); err != nil {
+		return err
+	}
+	if w.Project == "" || w.Region == "" || w.Revision == "" || !validImageDigest(w.ImageDigest) {
+		return errors.New("managed worker requires exact attested boot identity")
+	}
+	return ValidateArtifactRef(w.Configuration)
+}
+
+func (w WorkerIdentity) ValidateBinding(target ServingTarget, binding LaneBinding) error {
+	if err := w.Validate(); err != nil {
+		return err
+	}
+	if target != w.Target || binding.Project != w.Project || binding.Region != w.Region || binding.Router.Name != w.Revision || binding.Router.ImageDigest != w.ImageDigest || binding.Router.Configuration != w.Configuration {
+		return errors.New("admission binding differs from attested worker identity")
+	}
+	return nil
+}
+
+func ResolveAdmissionBinding(ctx context.Context, store ServingStore, admission SessionReleaseBinding) (LaneBinding, error) {
+	if err := admission.Selection.validate(store.RootURI(), admission.ProfileKey != ""); err != nil {
+		return LaneBinding{}, err
+	}
+	if admission.Selection.isLane(store.RootURI()) {
+		lane, _, err := readLane(ctx, store, admission.Target, admission.ProfileKey, admission.Selection)
+		if err != nil {
+			return LaneBinding{}, err
+		}
+		return lane.LaneBinding, nil
+	}
+	binding, err := readServing[*DeploymentBinding](ctx, store, ServingBindings, admission.Selection.Binding)
+	if err != nil {
+		return LaneBinding{}, err
+	}
+	if binding.Target != admission.Target || binding.Release != admission.Selection.Release {
+		return LaneBinding{}, errors.New("admitted destination differs from immutable binding")
+	}
+	return binding.lane(), nil
+}
+
+func ValidateWorkerSelection(ctx context.Context, store ServingStore, cache *ServingRuntimeCache, identity WorkerIdentity, request WorkerValidationRequest) (WorkerAttestation, error) {
+	if request.Target != identity.Target {
+		return WorkerAttestation{}, errors.New("validation target differs from worker identity")
+	}
+	prepared, err := ReadPreparedSelection(ctx, store, request.Target, request.ProfileKey, request.Selection)
+	if err != nil {
+		return WorkerAttestation{}, err
+	}
+	if err := identity.ValidateBinding(prepared.Target, prepared.Binding); err != nil {
+		return WorkerAttestation{}, err
+	}
+	snapshot, err := cache.Snapshot(ctx, SessionReleaseBinding{Target: request.Target, ProfileKey: request.ProfileKey, Selection: request.Selection})
+	if err != nil {
+		return WorkerAttestation{}, err
+	}
+	return WorkerAttestation{Identity: identity, Requirements: prepared.Candidate.Requirements, SupportedAPIMajors: policy.SupportedClassifierAPIMajors(), CatalogArms: snapshotCatalogArms(snapshot), Selection: request.Selection, Ready: true}, nil
+}
+
+func snapshotCatalogArms(snapshot *Snapshot) []string {
+	arms := snapshot.Policy.AllArms()
+	strategies := slices.Sorted(maps.Keys(snapshot.StrategyPolicies))
+	for _, strategy := range strategies {
+		for _, arm := range snapshot.StrategyPolicies[strategy].Roster.AllArms() {
+			if !slices.Contains(arms, arm) {
+				arms = append(arms, arm)
+			}
+		}
+	}
+	return arms
+}

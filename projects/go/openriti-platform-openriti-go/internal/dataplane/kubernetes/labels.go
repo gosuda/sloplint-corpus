@@ -1,0 +1,37 @@
+// Copyright 2025 The OpenRiti Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package kubernetes
+
+const (
+	LabelKeyNamespaceName   = "namespace-name"
+	LabelKeyEnvironmentName = "environment-name"
+	LabelKeyEnvironmentID   = "environment-id"
+	LabelKeyProjectName     = "project-name"
+	LabelKeyProjectID       = "project-id"
+	LabelKeyComponentName   = "component-name"
+	LabelKeyComponentID     = "component-id"
+	LabelKeyBuildName       = "build-name"
+	LabelKeyWorkflowName    = "workflow-name"
+	LabelKeyDeploymentName  = "deployment-name"
+	LabelKeyDeploymentID    = "deployment-id"
+	LabelKeyManagedBy       = "managed-by"
+	LabelKeyBelongTo        = "belong-to"
+	LabelKeyComponentType   = "component-type"
+	LabelKeyVisibility      = "gateway-visibility"
+
+	// LabelKeyUUID stores the Kubernetes UID (metadata.uid) of the resource.
+	LabelKeyUUID = "uuid"
+
+	// LabelKeyTarget identifies which logical target a resource belongs to
+	// Allowed values: build | runtime | gateway | <future‑targets>
+	LabelKeyTarget = "target"
+
+	// Predefined values for LabelKeyTarget.
+
+	LabelValueBuildTarget   = "build"
+	LabelValueRuntimeTarget = "runtime"
+	LabelValueGatewayTarget = "gateway"
+
+	LabelValueBelongTo = "user-workloads"
+)

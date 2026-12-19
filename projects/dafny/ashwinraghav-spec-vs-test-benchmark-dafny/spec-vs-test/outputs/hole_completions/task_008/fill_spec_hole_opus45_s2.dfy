@@ -1,0 +1,23 @@
+ghost function Pow(base: int, exp: nat): int
+{
+  if exp == 0 then 1 else base * Pow(base, exp - 1)
+}
+
+method GeometricTerm(a: int, n: int, r: int) returns (t: int)
+  requires n >= 1
+  ensures t == a * Pow(r, n - 1)
+  ensures n == 1 ==> t == a
+  ensures n == 2 ==> t == a * r
+  ensures n >= 1 ==> t == a * Pow(r, n - 1)
+{
+  var result := a;
+  var i := 1;
+  while i < n
+    invariant 1 <= i <= n
+    invariant result == a * Pow(r, i - 1)
+  {
+    result := result * r;
+    i := i + 1;
+  }
+  return result;
+}

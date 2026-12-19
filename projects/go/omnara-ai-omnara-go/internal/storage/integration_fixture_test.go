@@ -1,0 +1,397 @@
+//go:build integration
+
+package storage
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/omnara-ai/omnara/internal/agentconfig"
+	"github.com/omnara-ai/omnara/internal/secrets"
+	"github.com/omnara-ai/omnara/internal/storage/executionstore"
+	"github.com/omnara-ai/omnara/internal/storage/identitystore"
+	"github.com/omnara-ai/omnara/internal/storage/internal/dbsqlc"
+	"github.com/omnara-ai/omnara/internal/storage/management"
+	"github.com/omnara-ai/omnara/internal/storage/modelstore"
+	"github.com/omnara-ai/omnara/internal/storage/secretstore"
+	"github.com/omnara-ai/omnara/internal/testutil/integrationdb"
+	"github.com/omnara-ai/omnara/internal/testutil/storagefixture"
+	"github.com/stretchr/testify/require"
+)
+
+var (
+	testOrgID                                  = testID("org_test")
+	testProjectID                              = testID("project_test")
+	testDefaultProviderAdminUserID             = testID("default_provider_admin_user")
+	testDefaultProviderCredentialSecretID      = testID("default_provider_credential_secret")
+	testDefaultProviderCredentialSecretVersion = testID("default_provider_credential_secret_version")
+)
+
+func testQueries(store *Store) *dbsqlc.Queries {
+	return dbsqlc.New(store.pool)
+}
+
+func testID(seed string) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("omnara-storage-integration:"+seed))
+}
+
+func openIntegrationDB(t *testing.T, ctx context.Context) *pgxpool.Pool {
+	t.Helper()
+	return integrationdb.OpenMigratedPool(t, ctx, "../../migrations")
+}
+
+func recordPoolMachineProvisioningResourceForTest(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	machineID uuid.UUID,
+	provisionAttempt int32,
+	providerResourceID string,
+) {
+	t.Helper()
+	_, err := store.Execution().RecordPoolMachineProvisioningResource(
+		ctx,
+		executionstore.RecordPoolMachineProvisioningResourceInput{
+			OrgID:              testOrgID,
+			MachineID:          machineID,
+			ProviderResourceID: providerResourceID,
+			ProvisionAttempt:   provisionAttempt,
+		},
+	)
+	require.NoError(t, err, "record pool machine provider resource")
+}
+
+func seedMigratedDB(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	seedDefaultProject(t, ctx, newIntegrationStore(pool))
+}
+
+// countProjectMachineGrantsForMachineForTest counts grant rows for a machine
+// directly; deletion flows hard-delete them.
+func countProjectMachineGrantsForMachineForTest(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	orgID, projectID, machineID uuid.UUID,
+) int {
+	t.Helper()
+	var count int
+	require.NoError(t, store.pool.QueryRow(ctx, `
+SELECT count(*) FROM project_machine_grants
+WHERE org_id = $1 AND project_id = $2 AND machine_id = $3
+`, orgID, projectID, machineID).Scan(&count), "count project machine grants for machine %s", machineID)
+	return count
+}
+
+func seedDefaultProject(t *testing.T, ctx context.Context, store *Store) {
+	t.Helper()
+	storagefixture.SeedProject(t, ctx, store.pool, storagefixture.ProjectIDs{
+		OrgID:                   testOrgID,
+		ProjectID:               testProjectID,
+		ProviderAdminUserID:     testDefaultProviderAdminUserID,
+		ProviderSecretID:        testDefaultProviderCredentialSecretID,
+		ProviderSecretVersionID: testDefaultProviderCredentialSecretVersion,
+		ProviderConfigID:        testDefaultProviderConfigID(),
+	}, time.Date(2026, 4, 27, 0, 0, 0, 0, time.UTC))
+}
+
+func seedAdditionalProjectForTest(
+	t *testing.T,
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	seed string,
+) uuid.UUID {
+	t.Helper()
+	projectID := testID("project_" + seed)
+	storagefixture.InsertProject(t, ctx, pool, testOrgID, projectID,
+		"Test Project "+seed, "idem-test-project-"+seed, time.Date(2026, 4, 27, 0, 0, 0, 0, time.UTC))
+	return projectID
+}
+
+func testDefaultProviderConfigID() uuid.UUID {
+	return testID("default_provider_config")
+}
+
+func ensureTestConfiguredModelForSource(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	sourceYAML string,
+) modelstore.ConfiguredModelRecord {
+	t.Helper()
+	return storagefixture.SeedModelForAgentYAML(t, ctx, store.Models(), testOrgID, testProjectID, sourceYAML)
+}
+
+func parseConfiguredModelID(t *testing.T, compiled agentconfig.Result) uuid.UUID {
+	t.Helper()
+	return compiled.Compiled.Model.ConfiguredModelID
+}
+
+func resolvedTestModelSelection(configuredModel modelstore.ConfiguredModelRecord) agentconfig.ResolvedModelSelection {
+	supportsTools := configuredModel.SupportsTools
+	return agentconfig.ResolvedModelSelection{ConfiguredModelID: configuredModel.ID, SupportsTools: &supportsTools}
+}
+
+func mustCompileAgentYAMLResolved(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	sourceYAML string,
+) agentconfig.Result {
+	t.Helper()
+	return storagefixture.SeedModelAndCompileAgentYAML(t, ctx, store.Models(), store.Execution(), testOrgID,
+		testProjectID, sourceYAML)
+}
+
+func assertProjectAllowed(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	principal identitystore.PrincipalRecord,
+	action string,
+	want bool,
+) {
+	t.Helper()
+	allowed, err := store.Identity().AuthorizeProject(ctx, identitystore.AuthorizeProjectInput{
+		Principal: principal,
+		OrgID:     testOrgID,
+		ProjectID: testProjectID,
+		Action:    action,
+	})
+	require.NoError(t, err, "authorize project action %s for %+v", action, principal)
+	require.Equal(t, want, allowed, "authorize project action %s for %+v", action, principal)
+}
+
+func assertOrgAllowed(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	principal identitystore.PrincipalRecord,
+	action string,
+	want bool,
+) {
+	t.Helper()
+	allowed, err := store.Identity().AuthorizeOrg(ctx, identitystore.AuthorizeOrgInput{
+		Principal: principal,
+		OrgID:     testOrgID,
+		Action:    action,
+	})
+	require.NoError(t, err, "authorize org action %s for %+v", action, principal)
+	require.Equal(t, want, allowed, "authorize org action %s for %+v", action, principal)
+}
+
+func assertMachineAllowed(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	principal identitystore.PrincipalRecord,
+	machineID uuid.UUID,
+	action string,
+	want bool,
+) {
+	t.Helper()
+	allowed, err := store.Execution().AuthorizeMachine(ctx, executionstore.AuthorizeMachineInput{
+		Principal: principal,
+		OrgID:     testOrgID,
+		MachineID: machineID,
+		Action:    action,
+	})
+	require.NoError(t, err, "authorize machine action %s for %+v", action, principal)
+	require.Equal(t, want, allowed, "authorize machine action %s for %+v", action, principal)
+}
+
+func mustCreateAgent(t *testing.T, ctx context.Context, store *Store) uuid.UUID {
+	t.Helper()
+	configID := mustCreateAgentConfig(t, ctx, store, testProjectID)
+	agent, err := store.Execution().CreateAgentFixture(ctx, executionstore.AgentFixtureInput{
+		ProjectID:       testProjectID,
+		CurrentConfigID: configID,
+	})
+	require.NoError(t, err, "create agent")
+	return agent.ID
+}
+
+func mustCreateAgentConfig(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	projectID uuid.UUID,
+) uuid.UUID {
+	t.Helper()
+	config := storagefixture.SeedAgentConfig(t, ctx, store.Models(), store.Execution(), testOrgID, projectID,
+		testAgentConfigYAML())
+	return config.ID
+}
+
+func testAgentConfigYAML() string {
+	return `
+instruction: test
+model:
+  provider_config: openai-prod
+  name: test
+`
+}
+
+func createLaunchTestAgent(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	key string,
+	sourceYAML string,
+) executionstore.AgentProfileRecord {
+	t.Helper()
+	config := storagefixture.SeedAgentConfig(t, ctx, store.Models(), store.Execution(), testOrgID, testProjectID,
+		sourceYAML)
+	profile, err := store.Execution().CreateAgentProfile(ctx, executionstore.CreateAgentProfileInput{
+		ProjectID:       testProjectID,
+		Name:            "Launch Agent",
+		CurrentConfigID: config.ID,
+		IdempotencyKey:  key,
+	})
+	require.NoError(t, err, "create launch agent profile")
+	return profile
+}
+
+func defaultMachinePoolTemplateWithDefaultMachineForTest(
+	template executionstore.DefaultMachinePoolTemplate,
+	fields storagefixture.DefaultMachineFields,
+) executionstore.DefaultMachinePoolTemplate {
+	if fields.DefaultMachineCPU != 0 {
+		template.DefaultMachineCPU = new(fields.DefaultMachineCPU)
+	}
+	if fields.DefaultMachineMemoryMB != 0 {
+		template.DefaultMachineMemoryMB = new(fields.DefaultMachineMemoryMB)
+	}
+	template.DefaultMachineEnv = fields.DefaultMachineEnv
+	template.DefaultMachineSecretEnv = fields.DefaultMachineSecretEnv
+	template.DefaultMachineProviderOptions = fields.DefaultMachineProviderOptions
+	return template
+}
+
+func completeMachinePoolCreateInputForTest(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	input executionstore.CreateMachinePoolInput,
+) executionstore.CreateMachinePoolInput {
+	t.Helper()
+	input = storagefixture.CompleteMachinePoolInput(input)
+	if input.ManagementKind != management.Cluster && input.ProviderAuthSecretID == uuid.Nil {
+		input.ProviderAuthSecretID = createMachinePoolProviderAuthSecretForTest(t, ctx, store, "test-token")
+	}
+	return input
+}
+
+func createMachinePoolProviderAuthSecretForTest(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	value string,
+) uuid.UUID {
+	t.Helper()
+	suffix, err := uuid.NewV7()
+	require.NoError(t, err, "generate machine pool provider auth secret suffix")
+	name := "machine-pool-auth-" + suffix.String()
+	admin := createSecretTestUser(t, ctx, store, name+" admin", "admin")
+	secret, _, err := store.Secrets().CreateSecret(ctx, secretstore.CreateSecretInput{
+		OrgID:     testOrgID,
+		OwnerKind: secretstore.SecretOwnerOrg,
+		Name:      name,
+		Material:  secrets.GenericMaterial{Value: value},
+		Actor:     userPrincipal(admin.ID),
+	})
+	require.NoError(t, err, "create machine pool provider auth secret")
+	return secret.ID
+}
+
+func mustCreateProjectOperatorUser(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	email, displayName string,
+) identitystore.UserRecord {
+	t.Helper()
+	return mustCreateProjectRoleUser(t, ctx, store, email, displayName, "operator")
+}
+
+func mustCreateProjectDeveloperUser(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	email, displayName string,
+) identitystore.UserRecord {
+	t.Helper()
+	return mustCreateProjectRoleUser(t, ctx, store, email, displayName, "developer")
+}
+
+func mustCreateProjectRoleUser(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	email, displayName, projectRole string,
+) identitystore.UserRecord {
+	t.Helper()
+	user, err := store.CreateVerifiedUser(ctx, CreateVerifiedUserInput{Email: email, DisplayName: displayName})
+	require.NoError(t, err, "create user %s", email)
+	_, err = store.Identity().AddOrgMembership(ctx,
+		identitystore.AddOrgMembershipInput{OrgID: testOrgID, UserID: user.ID, Role: "member"})
+	require.NoError(t, err, "add org membership for %s", email)
+	_, err = store.Identity().AddProjectMembership(ctx, identitystore.AddProjectMembershipInput{
+		OrgID:     testOrgID,
+		ProjectID: testProjectID,
+		UserID:    user.ID,
+		Role:      projectRole,
+	})
+	require.NoError(t, err, "add project %s membership for %s", projectRole, email)
+	return user
+}
+
+func mustCreateConfigAndProfileBookmarkFromYAML(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	key, name, sourceYAML string,
+) executionstore.AgentProfileRecord {
+	t.Helper()
+	config := storagefixture.SeedAgentConfig(t, ctx, store.Models(), store.Execution(), testOrgID, testProjectID,
+		sourceYAML)
+	profile, err := store.Execution().CreateAgentProfile(ctx, executionstore.CreateAgentProfileInput{
+		ProjectID:       testProjectID,
+		Name:            name,
+		CurrentConfigID: config.ID,
+		IdempotencyKey:  "profile-" + key,
+	})
+	require.NoError(t, err, "create agent profile %s", key)
+	return profile
+}
+
+func mustCreateAgentConfigFromYAML(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	sourceYAML string,
+) executionstore.AgentConfigRecord {
+	t.Helper()
+	return storagefixture.SeedAgentConfig(t, ctx, store.Models(), store.Execution(), testOrgID, testProjectID,
+		sourceYAML)
+}
+
+func changeInputFromRecord(record executionstore.AgentConfigRecord) executionstore.CreateAgentConfigInput {
+	return executionstore.CreateAgentConfigInput{
+		ProjectID:               record.ProjectID,
+		Source:                  record.Source,
+		ConfiguredModelID:       record.ConfiguredModelID,
+		CompiledDefinition:      record.CompiledDefinition,
+		EffectiveDefinitionHash: record.EffectiveDefinitionHash,
+	}
+}
+
+func newSeededIntegrationStore(t *testing.T, ctx context.Context) (*pgxpool.Pool, *Store) {
+	t.Helper()
+	pool := openIntegrationDB(t, ctx)
+	seedMigratedDB(t, ctx, pool)
+	return pool, newIntegrationStore(pool)
+}

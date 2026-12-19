@@ -1,0 +1,292 @@
+<?php
+
+namespace Webkul\AdminApi\Http\Controllers\Integrations;
+
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Str;
+use Illuminate\View\View;
+use Laravel\Passport\ClientRepository;
+use Laravel\Passport\Token;
+use Webkul\Admin\Http\Controllers\Controller;
+use Webkul\AdminApi\DataGrids\Integrations\ApiKeysDataGrid;
+use Webkul\AdminApi\Http\Requests\Integrations\GenerateKeyRequest;
+use Webkul\AdminApi\Http\Requests\Integrations\RegeneratePasswordRequest;
+use Webkul\AdminApi\Http\Requests\Integrations\RegenerateSecretKeyRequest;
+use Webkul\AdminApi\Http\Requests\Integrations\StoreApiKeyRequest;
+use Webkul\AdminApi\Http\Requests\Integrations\UpdateApiKeyRequest;
+use Webkul\AdminApi\Models\Apikey;
+use Webkul\AdminApi\Repositories\ApiKeyRepository;
+use Webkul\AdminApi\Traits\OauthClientGenerator;
+use Webkul\Core\Platform\ModuleGate;
+use Webkul\User\Repositories\AdminRepository;
+
+class ApiKeysController extends Controller
+{
+    use OauthClientGenerator;
+
+    /**
+     * Create a new controller instance.
+     *
+     * @return void
+     */
+    public function __construct(
+        protected ApiKeyRepository $apiKeyRepository,
+        protected ClientRepository $clients,
+        protected AdminRepository $adminRepository
+    ) {}
+
+    /**
+     * Display a listing of the resource.
+     */
+    public function index(): View|JsonResponse
+    {
+        if (request()->ajax()) {
+            return app(ApiKeysDataGrid::class)->toJson();
+        }
+
+        return view('admin_api::integrations.api-keys.index');
+    }
+
+    /**
+     * Show the form for creating a new resource.
+     */
+    public function create(): View
+    {
+        $permissionTypes = json_encode($this->apiKeyRepository->getPermissionTypes());
+
+        return view('admin_api::integrations.api-keys.create', compact('permissionTypes'));
+    }
+
+    /**
+     * Store a newly created resource in storage.
+     */
+    public function store(StoreApiKeyRequest $request): RedirectResponse
+    {
+        if (! bouncer()->hasPermission('configuration.integrations.create')) {
+            abort(403, trans('admin::app.common.unauthorized'));
+        }
+
+        Event::dispatch('user.api_integration.create.before');
+
+        $data = $request->only([
+            'name',
+            'permission_type',
+        ]);
+
+        if ($request->has('permissions')) {
+            $data['permissions'] = app(ModuleGate::class)->keepHiddenKeys((array) $request->input('permissions'), []);
+        }
+
+        $apiKey = $this->apiKeyRepository->create($data);
+
+        Event::dispatch('user.api_integration.create.after', $apiKey);
+
+        session()->flash('api_credentials', [
+            'username' => $apiKey->plainEmail,
+            'password' => $apiKey->plainPassword,
+        ]);
+
+        session()->flash('success', trans('admin::app.configuration.integrations.create-success'));
+
+        return redirect()->route('admin.configuration.integrations.edit', $apiKey->id);
+    }
+
+    /**
+     * Show the form for editing the specified resource.
+     */
+    public function edit(int $id): View
+    {
+        $apiKey = $this->findLiveIntegrationOrFail($id);
+
+        return view('admin_api::integrations.api-keys.edit', $this->getDefaultDetails($apiKey));
+    }
+
+    /**
+     * Update the specified resource in storage.
+     */
+    public function update(UpdateApiKeyRequest $request, int $id): RedirectResponse
+    {
+        if (! bouncer()->hasPermission('configuration.integrations.edit')) {
+            abort(403, trans('admin::app.common.unauthorized'));
+        }
+
+        $apiKey = $this->findLiveIntegrationOrFail($id);
+
+        $data = array_merge($request->only([
+            'name',
+            'permission_type',
+        ]), [
+            'permissions' => app(ModuleGate::class)->keepHiddenKeys(
+                $request->has('permissions') ? (array) $request->input('permissions') : [],
+                (array) ($apiKey->permissions ?? []),
+            ),
+        ]);
+
+        Event::dispatch('user.api_integration.update.before', $id);
+
+        $apiKey = $this->apiKeyRepository->update($data, $id);
+
+        Event::dispatch('user.api_integration.update.after', $apiKey);
+
+        session()->flash('success', trans('admin::app.configuration.integrations.update-success'));
+
+        return redirect()->route('admin.configuration.integrations.edit', $id);
+    }
+
+    /**
+     * Find an integration that has not been deleted, or abort with a 404.
+     */
+    private function findLiveIntegrationOrFail(int $id): Apikey
+    {
+        $apiKey = $this->apiKeyRepository->findOrFail($id);
+
+        abort_if($apiKey->revoked, 404);
+
+        return $apiKey;
+    }
+
+    /**
+     * Prepares default details for the API key edit view.
+     *
+     * @param  object  $apiKey  The API key object to retrieve details from.
+     * @return array An associative array containing the necessary details for the edit view.
+     */
+    private function getDefaultDetails($apiKey)
+    {
+        $oauthClientId = $apiKey->oauthClients?->getKey();
+        $clientId = $apiKey->oauthClients?->getKey();
+        $secretKey = $oauthClientId ? $this->maskClientIdAndScreatKey($apiKey->oauthClients?->secret) : $apiKey->oauthClients?->secret;
+
+        return [
+            'apiKey'          => $apiKey,
+            'oauth_client_id' => $oauthClientId,
+            'client_id'       => $clientId,
+            'secret_key'      => $secretKey,
+            'username'        => $apiKey->admins?->email,
+            'permissionTypes' => json_encode($this->apiKeyRepository->getPermissionTypes()),
+        ];
+    }
+
+    /**
+     * Generate the OAuth client of a live integration owned by an API user that has none yet.
+     */
+    public function generateKey(GenerateKeyRequest $request): JsonResponse
+    {
+        if (! bouncer()->hasPermission('configuration.integrations.edit')) {
+            abort(403, trans('admin::app.common.unauthorized'));
+        }
+
+        $apiKey = $this->findLiveIntegrationOrFail($request->integer('apiId'));
+
+        abort_unless($apiKey->admins?->isApiUser(), 404);
+
+        abort_if(filled($apiKey->oauth_client_id), 409);
+
+        $client = $this->generateClientIdAndSecretKey($apiKey->admin_id, $apiKey->name);
+
+        $clientId = $client->getKey();
+
+        $apiKey = $this->apiKeyRepository->update([
+            'oauth_client_id' => $clientId,
+        ], $apiKey->id);
+
+        return new JsonResponse([
+            'client_id'       => $clientId,
+            'secret_key'      => $client->plainSecret,
+            'oauth_client_id' => $clientId,
+            'username'        => $apiKey->admins?->email,
+        ]);
+    }
+
+    /**
+     * Regenerate the OAuth client secret of an integration owned by an API user.
+     */
+    public function regenerateSecretKey(RegenerateSecretKeyRequest $request): JsonResponse
+    {
+        if (! bouncer()->hasPermission('configuration.integrations.edit')) {
+            abort(403, trans('admin::app.common.unauthorized'));
+        }
+
+        $apiKey = $this->apiKeyRepository->findOneByField('oauth_client_id', $request->validated('oauth_client_id'));
+
+        $client = $apiKey?->oauthClients;
+
+        if (! $client || $apiKey->revoked || ! $apiKey->admins?->isApiUser()) {
+            return new JsonResponse(['message' => trans('admin::app.configuration.integrations.client-not-found')], JsonResponse::HTTP_NOT_FOUND);
+        }
+
+        $client = $this->regenerateSecret($client);
+
+        Token::where('client_id', $client->getKey())->update(['revoked' => true]);
+
+        return new JsonResponse([
+            'secret_key' => $client->plainSecret,
+        ]);
+    }
+
+    /**
+     * Regenerate the robot password of a live integration owned by an API user and revoke its tokens.
+     */
+    public function regeneratePassword(RegeneratePasswordRequest $request): JsonResponse
+    {
+        if (! bouncer()->hasPermission('configuration.integrations.edit')) {
+            abort(403, trans('admin::app.common.unauthorized'));
+        }
+
+        $apiKey = $this->findLiveIntegrationOrFail($request->integer('apiId'));
+
+        $robot = $apiKey->admins;
+
+        abort_unless($robot?->isApiUser(), 404);
+
+        $password = Str::random(32);
+
+        $this->adminRepository->update(['password' => Hash::make($password)], $robot->id);
+
+        if ($apiKey->oauth_client_id) {
+            Token::where('client_id', $apiKey->oauth_client_id)->update(['revoked' => true]);
+        }
+
+        return new JsonResponse([
+            'username' => $robot->email,
+            'password' => $password,
+        ]);
+    }
+
+    /**
+     * Remove the specified resource from storage.
+     */
+    public function destroy(int $id): JsonResponse
+    {
+        if (! bouncer()->hasPermission('configuration.integrations.delete')) {
+            abort(403, trans('admin::app.common.unauthorized'));
+        }
+
+        $apiKey = $this->findLiveIntegrationOrFail($id);
+
+        try {
+            Event::dispatch('user.api_key.delete.before', $id);
+
+            if ($apiKey->oauthClients) {
+                $this->clients->delete($apiKey->oauthClients);
+            }
+
+            $this->apiKeyRepository->update(['revoked' => true], $id);
+
+            Event::dispatch('user.api_key.delete.after', $id);
+
+            return new JsonResponse(['message' => trans('admin::app.configuration.integrations.delete-success')]);
+        } catch (\Exception $e) {
+            report($e);
+        }
+
+        return new JsonResponse([
+            'message' => trans(
+                'admin::app.configuration.integrations.delete-failed'
+            ),
+        ], JsonResponse::HTTP_INTERNAL_SERVER_ERROR);
+    }
+}

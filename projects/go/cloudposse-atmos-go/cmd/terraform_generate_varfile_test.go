@@ -1,0 +1,103 @@
+package cmd
+
+import (
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/muesli/termenv"
+	"github.com/stretchr/testify/assert"
+
+	"github.com/cloudposse/atmos/pkg/ui"
+	"github.com/cloudposse/atmos/tests"
+)
+
+// stripANSI removes ANSI escape sequences from a string.
+func stripANSI(s string) string {
+	ansiRegex := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	return ansiRegex.ReplaceAllString(s, "")
+}
+
+func TestTerraformGenerateVarfileCmd(t *testing.T) {
+	_ = NewTestKit(t)
+
+	tests.RequireTerraform(t)
+
+	stacksPath := "../tests/fixtures/scenarios/stack-templates"
+
+	// Use t.Setenv() for automatic cleanup by test framework.
+	t.Setenv("ATMOS_CLI_CONFIG_PATH", stacksPath)
+	t.Setenv("ATMOS_BASE_PATH", stacksPath)
+	t.Setenv("ATMOS_LOGS_LEVEL", "Debug")
+
+	// Capture stderr without a bounded pipe that can block Debug logging.
+	outputStr := captureTerraformGenerateStderr(t, func() {
+		// Execute the command.
+		RootCmd.SetArgs([]string{"terraform", "generate", "varfile", "component-1", "-s", "nonprod"})
+		err := Execute()
+		assert.NoError(t, err, "'TestTerraformGenerateVarfileCmd' should execute without error")
+	})
+	// Strip ANSI codes for comparison.
+	cleanOutput := stripANSI(outputStr)
+
+	// Check if the output contains the expected output.
+	assert.Contains(t, cleanOutput, "Generating varfile for variables component=component-1 stack=nonprod", "'TestTerraformGenerateVarfileCmd' output should contain 'Generating varfile for variables component=component-1 stack=nonprod'")
+	assert.Contains(t, cleanOutput, "nonprod-component-1.terraform.tfvars.json", "'TestTerraformGenerateVarfileCmd' output should contain 'nonprod-component-1.terraform.tfvars.json'")
+}
+
+func TestTerraformGenerateVarfileCmdNoColor(t *testing.T) {
+	tk := NewTestKit(t)
+
+	tests.RequireTerraform(t)
+
+	stacksPath := "../tests/fixtures/scenarios/stack-templates"
+
+	// Use t.Setenv() for automatic cleanup by test framework.
+	tk.Setenv("ATMOS_CLI_CONFIG_PATH", stacksPath)
+	tk.Setenv("ATMOS_BASE_PATH", stacksPath)
+	tk.Setenv("ATMOS_LOGS_LEVEL", "Debug")
+	tk.Setenv("NO_COLOR", "1")
+
+	// Force color profile reset to ensure NO_COLOR is respected.
+	// This is necessary because previous tests may have initialized colors.
+	// SetColorProfile handles lipgloss, theme, and logger configuration.
+	ui.SetColorProfile(termenv.Ascii)
+
+	// Capture stderr without a bounded pipe that can block Debug logging.
+	outputStr := captureTerraformGenerateStderr(t, func() {
+		// Execute the command.
+		RootCmd.SetArgs([]string{"terraform", "generate", "varfile", "component-1", "-s", "nonprod"})
+		err := Execute()
+		assert.NoError(t, err, "'TestTerraformGenerateVarfileCmdNoColor' should execute without error")
+	})
+
+	// A stray write from an unrelated, already-completed test's background
+	// goroutine (e.g. mvdan.cc/sh/v3's DefaultExecHandler kill-timeout
+	// goroutine, which outlives cmd.Wait() by design -- see its own "TODO:
+	// don't sleep in this goroutine" comment) can land in this test's captured stderr if
+	// it fires in the narrow window between redirecting stderr above and this
+	// test's own Execute() producing its first line. That race is upstream of
+	// this test and unrelated to NO_COLOR handling, so scope the ANSI check
+	// to what this invocation's own Execute() actually produced: everything
+	// from its first log line (always emitted, unconditionally, right after
+	// config resolves -- see cmd/root.go's `log.Debug("Set", "logs-level", ...)`)
+	// onward. Content is only reported/rejected if that marker isn't found
+	// (which would mean this test's own command never even ran).
+	const ownOutputMarker = "logs-level=debug"
+	checkStr := outputStr
+	if idx := strings.Index(outputStr, ownOutputMarker); idx >= 0 {
+		checkStr = outputStr[idx:]
+	}
+
+	// Verify NO ANSI codes are present when NO_COLOR is set.
+	ansiRegex := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	if ansiRegex.MatchString(checkStr) {
+		t.Logf("Raw output with ANSI codes:\n%q", checkStr)
+		t.Logf("Output length: %d bytes", len(checkStr))
+	}
+	assert.False(t, ansiRegex.MatchString(checkStr), "Output should not contain ANSI codes when NO_COLOR=1")
+
+	// Check if the output contains the expected output (plain text).
+	assert.Contains(t, outputStr, "Generating varfile for variables component=component-1 stack=nonprod", "'TestTerraformGenerateVarfileCmdNoColor' output should contain plain text message")
+	assert.Contains(t, outputStr, "nonprod-component-1.terraform.tfvars.json", "'TestTerraformGenerateVarfileCmdNoColor' output should contain filename")
+}

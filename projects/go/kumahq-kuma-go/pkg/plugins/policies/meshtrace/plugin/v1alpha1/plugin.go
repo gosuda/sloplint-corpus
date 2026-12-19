@@ -1,0 +1,392 @@
+package v1alpha1
+
+import (
+	net_url "net/url"
+	"strconv"
+
+	envoy_core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	envoy_listener "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	envoy_resource "github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+
+	common_api "github.com/kumahq/kuma/v3/api/common/v1alpha1"
+	mesh_proto "github.com/kumahq/kuma/v3/api/mesh/v1alpha1"
+	"github.com/kumahq/kuma/v3/pkg/core"
+	"github.com/kumahq/kuma/v3/pkg/core/kri"
+	"github.com/kumahq/kuma/v3/pkg/core/naming"
+	core_plugins "github.com/kumahq/kuma/v3/pkg/core/plugins"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/apis/core/destinationname"
+	core_mesh "github.com/kumahq/kuma/v3/pkg/core/resources/apis/mesh"
+	workload_api "github.com/kumahq/kuma/v3/pkg/core/resources/apis/workload/api/v1alpha1"
+	core_model "github.com/kumahq/kuma/v3/pkg/core/resources/model"
+	core_system_names "github.com/kumahq/kuma/v3/pkg/core/system_names"
+	"github.com/kumahq/kuma/v3/pkg/core/xds"
+	core_rules "github.com/kumahq/kuma/v3/pkg/plugins/policies/core/rules"
+	"github.com/kumahq/kuma/v3/pkg/plugins/policies/core/rules/resolve"
+	policies_xds "github.com/kumahq/kuma/v3/pkg/plugins/policies/core/xds"
+	"github.com/kumahq/kuma/v3/pkg/plugins/policies/core/xds/meshroute"
+	api "github.com/kumahq/kuma/v3/pkg/plugins/policies/meshtrace/api/v1alpha1"
+	"github.com/kumahq/kuma/v3/pkg/plugins/policies/meshtrace/metadata"
+	plugin_xds "github.com/kumahq/kuma/v3/pkg/plugins/policies/meshtrace/plugin/xds"
+	k8s_metadata "github.com/kumahq/kuma/v3/pkg/plugins/runtime/k8s/metadata"
+	"github.com/kumahq/kuma/v3/pkg/util/pointer"
+	xds_context "github.com/kumahq/kuma/v3/pkg/xds/context"
+	"github.com/kumahq/kuma/v3/pkg/xds/envoy/clusters"
+)
+
+var (
+	_   core_plugins.PolicyPlugin = &plugin{}
+	log                           = core.Log.WithName("MeshTrace")
+)
+
+type plugin struct{}
+
+func (p plugin) Order() int { return api.MeshTraceResourceTypeDescriptor.Order }
+
+func NewPlugin() core_plugins.Plugin {
+	return &plugin{}
+}
+
+func (p plugin) Apply(rs *xds.ResourceSet, ctx xds_context.Context, proxy *xds.Proxy) error {
+	policies, ok := proxy.Policies.Dynamic[api.MeshTraceType]
+	if !ok || policies.ProxyConf == nil {
+		return nil
+	}
+
+	listeners := policies_xds.GatherListeners(rs)
+	if err := applyToInbounds(ctx, policies, listeners.Inbound, proxy); err != nil {
+		return err
+	}
+	if err := applyToZoneProxyListeners(ctx, policies, rs, proxy); err != nil {
+		return err
+	}
+	if err := applyToClusters(ctx, policies.ProxyConf, rs, proxy); err != nil {
+		return err
+	}
+	if err := applyToRealResources(ctx, policies.ProxyConf, rs, proxy); err != nil {
+		return err
+	}
+	if proxy.OtelPipeBackends != nil {
+		addToOtelPipeBackends(ctx, policies.ProxyConf, proxy)
+	}
+
+	return nil
+}
+
+func applyToInbounds(ctx xds_context.Context, policies xds.TypedMatchingPolicies, inboundListeners map[core_rules.InboundListener]*envoy_listener.Listener, proxy *xds.Proxy) error {
+	sectionNames, err := inboundSectionNames(proxy.Dataplane)
+	if err != nil {
+		return err
+	}
+	for key, inboundListener := range inboundListeners {
+		listenerPolicyConf, err := buildListenerScopedProxyConf(policies, sectionNames[key])
+		if err != nil {
+			return err
+		}
+		if listenerPolicyConf == nil {
+			continue
+		}
+		if err := configureListener(ctx, listenerPolicyConf, proxy, inboundListener, "", inboundListener.TrafficDirection); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func inboundSectionNames(dataplane *core_mesh.DataplaneResource) (map[core_rules.InboundListener]string, error) {
+	result := map[core_rules.InboundListener]string{}
+	err := policies_xds.ForEachInbound[api.Conf](dataplane, core_rules.FromRules{}, func(m policies_xds.InboundMatch[api.Conf]) error {
+		result[m.Listener] = m.Inbound.GetSectionName()
+		return nil
+	})
+	return result, err
+}
+
+func applyToZoneProxyListeners(ctx xds_context.Context, policies xds.TypedMatchingPolicies, rs *xds.ResourceSet, proxy *xds.Proxy) error {
+	if !proxy.Dataplane.Spec.GetNetworking().HasZoneProxyListeners() {
+		return nil
+	}
+	listenerRes := rs.Resources(envoy_resource.ListenerType)
+	for _, l := range proxy.Dataplane.Spec.GetNetworking().GetListeners() {
+		var name string
+		switch l.GetType() {
+		case mesh_proto.Dataplane_Networking_Listener_ZoneIngress:
+			name = naming.ContextualZoneIngressListenerName(l.GetSectionName())
+		case mesh_proto.Dataplane_Networking_Listener_ZoneEgress:
+			name = naming.ContextualZoneEgressListenerName(l.GetSectionName())
+		default:
+			continue
+		}
+		res, ok := listenerRes[name]
+		if !ok {
+			log.V(1).Info("zone-proxy listener declared on Dataplane but missing from xDS; skipping tracing for this chain",
+				"dataplane", proxy.Dataplane.GetMeta().GetName(),
+				"listener", name)
+			continue
+		}
+		listener, ok := res.Resource.(*envoy_listener.Listener)
+		if !ok {
+			continue
+		}
+		listenerPolicyConf, err := buildListenerScopedProxyConf(policies, l.GetSectionName())
+		if err != nil {
+			return err
+		}
+		if listenerPolicyConf == nil {
+			continue
+		}
+		// Zone-proxy listener TrafficDirection is INBOUND on the wire (Envoy receives
+		// from local sidecars), but a zone-egress span represents an outbound hop. Pass
+		// UNSPECIFIED so Datadog SplitService skips the misleading "_INBOUND" suffix.
+		if err := configureListener(ctx, listenerPolicyConf, proxy, listener, "", envoy_core.TrafficDirection_UNSPECIFIED); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// buildListenerScopedProxyConf returns the merged conf scoped to the given embedded listener.
+// Policies with `kind: Dataplane` and a non-empty `sectionName` that does not match the
+// listener are excluded; everything else (including the matcher's proxy-wide rule when no
+// per-policy info is available) is preserved.
+func buildListenerScopedProxyConf(policies xds.TypedMatchingPolicies, sectionName string) (*core_rules.ProxyConf, error) {
+	if len(policies.DataplanePolicies) == 0 {
+		return policies.ProxyConf, nil
+	}
+	filtered := make([]core_model.Resource, 0, len(policies.DataplanePolicies))
+	for _, p := range policies.DataplanePolicies {
+		policy, ok := p.GetSpec().(core_model.Policy)
+		if !ok {
+			continue
+		}
+		targetRef := policy.GetTargetRef()
+		if targetRef.Kind == common_api.Dataplane {
+			if sn := pointer.Deref(targetRef.SectionName); sn != "" && sn != sectionName {
+				continue
+			}
+		}
+		filtered = append(filtered, p)
+	}
+	return core_rules.BuildProxyConf(filtered)
+}
+
+func applyToRealResources(ctx xds_context.Context, policyConf *core_rules.ProxyConf, rs *xds.ResourceSet, proxy *xds.Proxy) error {
+	return policies_xds.ForEachOrigin(rs, func(uri kri.Identifier, resType xds.ResourcesByType) error {
+		service, port, found := meshroute.DestinationPortFromRef(ctx.Mesh, &resolve.RealResourceBackendRef{
+			Resource: uri,
+		})
+		if !found {
+			return nil
+		}
+		for typ, resources := range resType {
+			if typ == envoy_resource.ListenerType {
+				for _, listener := range resources {
+					l := listener.Resource.(*envoy_listener.Listener)
+					if err := configureListener(ctx, policyConf, proxy, l, destinationname.MustResolve(service, port), l.TrafficDirection); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}, xds.NonMeshExternalService)
+}
+
+func configureListener(ctx xds_context.Context, policyConf *core_rules.ProxyConf, proxy *xds.Proxy, listener *envoy_listener.Listener, destination string, direction envoy_core.TrafficDirection) error {
+	serviceName := proxy.Dataplane.IdentifyingName()
+	// IdentifyingName falls back to "unknown" on a zone-proxy-only Dataplane (no service tag).
+	// Prefer the workload label (stable across pod restarts on K8s) and fall back to the
+	// Dataplane name (= pod name on K8s) so span service names remain meaningful.
+	if serviceName == mesh_proto.ServiceUnknown && proxy.Dataplane.Spec.GetNetworking().IsZoneProxyOnly() {
+		if workloadName := proxy.Dataplane.GetMeta().GetLabels()[k8s_metadata.KumaWorkload]; workloadName != "" {
+			serviceName = workloadName
+		} else {
+			serviceName = proxy.Dataplane.GetMeta().GetName()
+		}
+	}
+	conf := policyConf.Conf.(api.Conf)
+
+	var workloadKRI string
+	if workloadName := proxy.Dataplane.GetMeta().GetLabels()[k8s_metadata.KumaWorkload]; workloadName != "" {
+		id := kri.Identifier{
+			ResourceType: workload_api.WorkloadType,
+			Mesh:         proxy.Dataplane.GetMeta().GetMesh(),
+			Zone:         proxy.Zone,
+			Namespace:    proxy.Dataplane.GetMeta().GetLabels()[mesh_proto.KubeNamespaceTag],
+			Name:         workloadName,
+		}
+		workloadKRI = id.String()
+	}
+	resolved := resolveOtelBackendInfo(conf, ctx.Mesh.Resources)
+
+	configurer := plugin_xds.Configurer{
+		Conf:              conf,
+		Service:           serviceName,
+		TrafficDirection:  direction,
+		Destination:       destination,
+		Mesh:              proxy.Dataplane.GetMeta().GetMesh(),
+		Zone:              proxy.Zone,
+		WorkloadKRI:       workloadKRI,
+		SkipOpenTelemetry: shouldSkipUnresolvedOpenTelemetryBackend(conf, resolved),
+	}
+	if resolved != nil {
+		configurer.ResolvedOtelName = resolved.Name
+	}
+
+	for _, chain := range listener.FilterChains {
+		if err := configurer.Configure(chain); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func hasOtelBackendRef(conf api.Conf) bool {
+	otel := openTelemetryBackend(conf)
+	return otel != nil && otel.BackendRef != nil
+}
+
+func hasOpenTelemetryBackend(conf api.Conf) bool {
+	return openTelemetryBackend(conf) != nil
+}
+
+func openTelemetryBackend(conf api.Conf) *api.OpenTelemetryBackend {
+	backends := pointer.Deref(conf.Backends)
+	if len(backends) == 0 {
+		return nil
+	}
+	return backends[0].OpenTelemetry
+}
+
+func shouldSkipUnresolvedOpenTelemetryBackend(
+	conf api.Conf,
+	resolved *policies_xds.ResolvedOtelBackend,
+) bool {
+	if resolved != nil {
+		return false
+	}
+	return hasOpenTelemetryBackend(conf)
+}
+
+func applyToClusters(ctx xds_context.Context, policyConf *core_rules.ProxyConf, rs *xds.ResourceSet, proxy *xds.Proxy) error {
+	conf := policyConf.Conf.(api.Conf)
+
+	var backend api.Backend
+	if backends := pointer.Deref(conf.Backends); len(backends) == 0 {
+		return nil
+	} else {
+		backend = backends[0]
+	}
+
+	var endpoint *xds.Endpoint
+	useHTTP2 := false
+	name := ""
+	switch {
+	case backend.Zipkin != nil:
+		endpoint = endpointForZipkin(backend.Zipkin)
+		name = core_system_names.AsSystemName(core_system_names.JoinSections("meshtrace_zipkin", core_system_names.CleanName(backend.Zipkin.Url)))
+	case backend.Datadog != nil:
+		endpoint = endpointForDatadog(backend.Datadog)
+		name = core_system_names.AsSystemName(core_system_names.JoinSections("meshtrace_datadog", core_system_names.CleanName(backend.Datadog.Url)))
+	case backend.OpenTelemetry != nil:
+		resolved := policies_xds.ResolveOtelBackend(
+			backend.OpenTelemetry.BackendRef,
+			"",
+			nil,
+			nil,
+			ctx.Mesh.Resources,
+		)
+		if resolved == nil {
+			return nil
+		}
+
+		// Route through kuma-dp Unix socket; kuma-dp forwards to the real collector.
+		socketPath := xds.OpenTelemetrySocketName(proxy.Metadata.WorkDir, resolved.Name)
+		endpoint = &xds.Endpoint{UnixDomainPath: socketPath}
+		useHTTP2 = true // Envoy->kuma-dp leg is always gRPC
+
+		name = core_system_names.AsSystemName(core_system_names.JoinSections("meshtrace_otel", core_system_names.CleanName(resolved.Name)))
+	}
+	builder := clusters.NewClusterBuilder(proxy.APIVersion, name)
+	if backend.OpenTelemetry != nil && useHTTP2 {
+		builder.Configure(clusters.Http2())
+	}
+
+	res, err := builder.Configure(clusters.ProvidedEndpointCluster(proxy.Dataplane.IsIPv6(), *endpoint)).
+		Configure(clusters.ClientSideTLS([]xds.Endpoint{*endpoint}, clusters.TlsApprovedCipherSuites(proxy))).
+		Configure(clusters.DefaultTimeout()).Build()
+	if err != nil {
+		return err
+	}
+
+	rs.Add(&xds.Resource{
+		Name:     name,
+		Origin:   metadata.OriginMeshTrace,
+		Resource: res,
+	})
+
+	return nil
+}
+
+func endpointForZipkin(cfg *api.ZipkinBackend) *xds.Endpoint {
+	url, _ := net_url.ParseRequestURI(cfg.Url)
+	port, _ := strconv.ParseInt(url.Port(), 10, 32)
+	return &xds.Endpoint{
+		Target: url.Hostname(),
+		Port:   uint32(port),
+		ExternalService: &xds.ExternalService{
+			TLSEnabled:         url.Scheme == "https",
+			AllowRenegotiation: true,
+		},
+	}
+}
+
+func resolveOtelBackendInfo(conf api.Conf, resources xds_context.Resources) *policies_xds.ResolvedOtelBackend {
+	backends := pointer.Deref(conf.Backends)
+	if len(backends) == 0 {
+		return nil
+	}
+	backend := backends[0]
+	if backend.OpenTelemetry == nil {
+		return nil
+	}
+	return policies_xds.ResolveOtelBackend(
+		backend.OpenTelemetry.BackendRef,
+		"",
+		nil,
+		nil,
+		resources,
+	)
+}
+
+func endpointForDatadog(cfg *api.DatadogBackend) *xds.Endpoint {
+	url, _ := net_url.ParseRequestURI(cfg.Url)
+	port, _ := strconv.ParseInt(url.Port(), 10, 32)
+
+	return &xds.Endpoint{
+		Target: url.Hostname(),
+		Port:   uint32(port),
+	}
+}
+
+func addToOtelPipeBackends(ctx xds_context.Context, policyConf *core_rules.ProxyConf, proxy *xds.Proxy) {
+	conf := policyConf.Conf.(api.Conf)
+	if !hasOtelBackendRef(conf) {
+		return
+	}
+
+	resolved := resolveOtelBackendInfo(conf, ctx.Mesh.Resources)
+	if resolved == nil {
+		return
+	}
+
+	base := policies_xds.BuildResolvedPipeBackend(proxy.Metadata.WorkDir, resolved)
+	plan := policies_xds.BuildSignalRuntimePlan(
+		proxy.Metadata.GetOtelEnvInventory(),
+		base.EnvPolicy,
+		xds.OtelSignalTraces,
+		policies_xds.AddResolvedBackendOptions{},
+	)
+	proxy.OtelPipeBackends.AddSignal(resolved.Name, base, xds.OtelSignalTraces, plan)
+}

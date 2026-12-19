@@ -1,0 +1,286 @@
+package tools
+
+import (
+	"encoding/json"
+	"fmt"
+	"testing"
+
+	"github.com/omnara-ai/omnara/internal/integrationdefinition"
+	"github.com/omnara-ai/omnara/internal/jsonschema"
+	"github.com/omnara-ai/omnara/internal/publicid"
+	"github.com/omnara-ai/omnara/internal/toolcatalog"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBuiltInToolImplementationRegistryMatchesCatalog(t *testing.T) {
+	type expectedTopology struct {
+		transactional bool
+		async         bool
+		background    bool
+	}
+	expected := make(map[string]expectedTopology)
+	add := func(names []string, topology expectedTopology) {
+		for _, name := range names {
+			expected[name] = topology
+		}
+	}
+	add([]string{"write_process", "stop_process", "watch_process", "list_processes"},
+		expectedTopology{transactional: true})
+	add([]string{"run_command", "read_process", "storage_upload", "storage_download"},
+		expectedTopology{transactional: true, background: true})
+	add([]string{"create_machine", "delete_machine", "stop_agent", "spawn_agent"},
+		expectedTopology{transactional: true, background: true})
+	add(
+		[]string{"list_machines", "inspect_machine",
+			"list_interaction_handlers", "set_interaction_handler"},
+		expectedTopology{transactional: true},
+	)
+	add([]string{"ask_question"}, expectedTopology{transactional: true, background: true})
+	add([]string{"read_agent", "send_agent_message", "list_agents", "tool_search"},
+		expectedTopology{transactional: true})
+	add(toolcatalog.ScheduledMessageToolNames(), expectedTopology{transactional: true})
+	add(
+		[]string{
+			"web_search", "web_fetch", "skill", "list_github_repositories",
+			"storage_list", "storage_read", "storage_write", "storage_search",
+		},
+		expectedTopology{async: true},
+	)
+
+	catalog, err := toolcatalog.Default()
+	require.NoError(t, err, "build public tool catalog")
+	implementations, err := loadBuiltInToolImplementations()
+	require.NoError(t, err, "build tool implementation registry")
+	entries := catalog.Entries()
+	require.Equal(t, len(expected), len(entries), "public tool count")
+	require.Equal(t, len(expected), len(implementations.tools), "tool implementation count")
+	for _, definition := range entries {
+		want, ok := expected[definition.Name]
+		require.True(t, ok, "public tool %q is missing from the expected implementation contract", definition.Name)
+		got, ok := implementations.Lookup(definition.Name)
+		require.True(t, ok, "public tool %q has no implementation", definition.Name)
+		require.NotNil(t, got.inputSchemaValidator, "tool %q has no compiled input schema", definition.Name)
+		require.Equal(t, want.transactional, got.handler.Transactional != nil, "tool %q", definition.Name)
+		require.Equal(t, want.async, got.handler.Async != nil, "tool %q", definition.Name)
+		require.Equal(t, want.background, got.handler.Background != nil, "tool %q", definition.Name)
+		require.Len(t, got.permissionModes, len(definition.PermissionModes), "tool %q", definition.Name)
+		for _, mode := range definition.PermissionModes {
+			require.NotNil(t, got.permissionModes[mode.Name], "tool %q has no handler for permission mode %q", definition.Name,
+				mode.Name)
+		}
+	}
+}
+
+func TestProcessToolImplementationValidatorBindings(t *testing.T) {
+	tests := []struct {
+		name    string
+		valid   json.RawMessage
+		invalid json.RawMessage
+	}{
+		{
+			name:    "run_command",
+			valid:   json.RawMessage(`{"command":"echo ok"}`),
+			invalid: json.RawMessage(`{"process_id":"prc"}`),
+		},
+		{
+			name:    "write_process",
+			valid:   json.RawMessage(`{"process_id":"prc","data":"x"}`),
+			invalid: json.RawMessage(`{"process_id":"prc"}`),
+		},
+		{
+			name:    "read_process",
+			valid:   json.RawMessage(`{"process_id":"prc","wait_ms":1}`),
+			invalid: json.RawMessage(`{"wait_ms":1}`),
+		},
+		{
+			name:    "stop_process",
+			valid:   json.RawMessage(`{"process_id":"prc","mode":"terminate"}`),
+			invalid: json.RawMessage(`{"process_id":"prc","data":"x"}`),
+		},
+		{
+			name:    "watch_process",
+			valid:   json.RawMessage(`{"process_id":"prc","pattern":"ready","timeout_seconds":60}`),
+			invalid: json.RawMessage(`{"process_id":"prc","pattern":"("}`),
+		},
+		{name: "list_processes", valid: json.RawMessage(`{}`), invalid: json.RawMessage(`{"offset_byte":0}`)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, validateRegisteredToolInput(test.name, test.valid), "valid input rejected")
+			require.Error(t, validateRegisteredToolInput(test.name, test.invalid), "tool-specific invalid input was accepted")
+		})
+	}
+}
+
+func TestStorageListImplementationValidatorBinding(t *testing.T) {
+	for _, limit := range []int{-1, 0, 1, 100, 101} {
+		input := json.RawMessage(fmt.Sprintf(`{"pattern":"/memory/*","limit":%d}`, limit))
+		err := validateRegisteredToolInput("storage_list", input)
+		require.Equal(t, limit >= 1 && limit <= 100, err == nil, "limit %d: %v", limit, err)
+	}
+	require.NoError(t, validateRegisteredToolInput("storage_list", json.RawMessage(`{"pattern":"/memory/*"}`)),
+		"omitted limit rejected")
+}
+
+func TestAskQuestionImplementationValidatorBinding(t *testing.T) {
+	require.NoError(t, validateRegisteredToolInput(
+		"ask_question",
+		json.RawMessage(`{"questions":[{"prompt":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}`),
+	), "valid question rejected")
+	require.Error(t, validateRegisteredToolInput(
+		"ask_question",
+		json.RawMessage(`{"questions":[{"prompt":"","options":[{"label":"Yes"}]}]}`),
+	), "empty question prompt was accepted")
+	require.Error(t, validateRegisteredToolInput("ask_question",
+		json.RawMessage(`{"questions":[{"prompt":"Proceed?","options":[]}]}`)), "optionless question was accepted")
+	require.Error(t, validateRegisteredToolInput(
+		"ask_question",
+		json.RawMessage(`{"questions":[{"prompt":"Proceed?","options":[{"label":"Yes","allows_text":true}]}]}`),
+	), "model-provided text capability was accepted")
+}
+
+func TestIntegrationMessageFileArguments(t *testing.T) {
+	for _, test := range []struct {
+		kind     integrationdefinition.Kind
+		textKey  string
+		maxFiles int
+	}{{integrationdefinition.SlackThread, "text", 20}, {integrationdefinition.DiscordThread, "content", 10}} {
+		t.Run(string(test.kind), func(t *testing.T) {
+			definition, ok := toolcatalog.LookupIntegrationTool(test.kind, toolcatalog.IntegrationOperationPostMessage)
+			require.True(t, ok)
+			name := toolcatalog.IntegrationToolName("chat", toolcatalog.IntegrationOperationPostMessage)
+			entry, err := definition.Prepare(name)
+			require.NoError(t, err)
+			paths := make([]string, test.maxFiles+1)
+			for index := range paths {
+				id, err := publicid.Encode(publicid.KindArtifact, integrationToolTestID(fmt.Sprintf("artifact-%d", index)))
+				require.NoError(t, err)
+				paths[index] = "/artifacts/" + id
+			}
+			for _, testPaths := range []struct {
+				paths any
+				valid bool
+			}{
+				{[]string{paths[0]}, true},
+				{[]string{}, true},
+				{[]string{"/memory/engineering/report.pdf"}, true},
+				{paths[:test.maxFiles], true},
+				{paths, false},
+				{nil, false},
+				{[]string{""}, false},
+			} {
+				input, err := json.Marshal(map[string]any{test.textKey: "hello", "paths": testPaths.paths})
+				require.NoError(t, err)
+				err = jsonschema.Validate(entry.InputSchema, input)
+				if testPaths.valid {
+					require.NoError(t, err, string(input))
+				} else {
+					require.Error(t, err, string(input))
+				}
+			}
+			input, err := json.Marshal(map[string]any{test.textKey: "hello"})
+			require.NoError(t, err)
+			require.NoError(t, jsonschema.Validate(entry.InputSchema, input))
+		})
+	}
+}
+
+func TestAskQuestionFormAddsTextCapableOtherOption(t *testing.T) {
+	value, err := askQuestionForm(json.RawMessage(
+		`{"questions":[{"prompt":"Database?","multiple":true,"options":[{"label":"Other"}]}]}`,
+	))
+	require.NoError(t, err, "askQuestionForm() error")
+	options := value.Questions[0].Options
+	require.True(t, value.Questions[0].Multiple, "ask_question options")
+	require.Len(t, options, 2, "ask_question options")
+	require.Equal(t, "Other", options[0].Label, "ask_question options")
+	require.False(t, options[0].AllowsText, "ask_question options")
+	require.Equal(t, "Other", options[1].Label, "ask_question options")
+	require.True(t, options[1].AllowsText, "ask_question options")
+}
+
+func TestToolImplementationRegistryRejectsInvalidConstruction(t *testing.T) {
+	catalog, err := toolcatalog.Default()
+	require.NoError(t, err, "build public tool catalog")
+	tests := []struct {
+		name   string
+		change func([]toolRegistration) []toolRegistration
+		want   string
+	}{
+		{
+			name: "missing public tool",
+			change: func(registrations []toolRegistration) []toolRegistration {
+				return registrations[:len(registrations)-1]
+			},
+			want: "has no implementation",
+		},
+		{
+			name: "unknown implementation",
+			change: func(registrations []toolRegistration) []toolRegistration {
+				return append(registrations, toolRegistration{
+					name:                   "unknown",
+					semanticInputValidator: validateSkillInput,
+					handler:                toolHandler{Async: runMCPToolAsync},
+				})
+			},
+			want: "missing from the public catalog",
+		},
+		{
+			name: "duplicate implementation",
+			change: func(registrations []toolRegistration) []toolRegistration {
+				return append(registrations, registrations[0])
+			},
+			want: "registered more than once",
+		},
+		{
+			name: "background-only topology",
+			change: func(registrations []toolRegistration) []toolRegistration {
+				registrations[0].handler = toolHandler{Background: provisionMachineInBackground}
+				return registrations
+			},
+			want: "requires a transactional or async phase",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := newToolImplementationRegistry(catalog, test.change(builtInToolRegistrations()))
+			require.Error(t, err, "error")
+			require.Contains(t, err.Error(), test.want, "error")
+		})
+	}
+}
+
+func TestMCPToolImplementationIsConstructedDynamically(t *testing.T) {
+	name := toolcatalog.MCPRuntimeToolName("docs", "search")
+	implementations, err := loadBuiltInToolImplementations()
+	require.NoError(t, err, "build tool implementation registry")
+	_, ok := implementations.Lookup(name)
+	require.False(t, ok, "dynamic MCP tool was registered as a static built-in")
+	implementation, ok, err := toolImplementationFor(toolcatalog.ToolTypeMCP, name)
+	require.NoError(t, err, "resolve dynamic MCP implementation")
+	require.True(t, ok, "dynamic MCP tool has no implementation")
+	if implementation.handler.Transactional != nil || implementation.handler.Async == nil ||
+		implementation.handler.Background != nil {
+		t.Fatalf("MCP phase topology = %+v, want async only", implementation.handler)
+	}
+	if implementation.inputSchemaValidator != nil || implementation.semanticInputValidator != nil {
+		t.Fatal("dynamic MCP arguments should be validated by the discovered tool contract and server")
+	}
+	require.NoError(t, implementation.validateInput(json.RawMessage(`{"query":"test"}`)), "validate dynamic MCP input")
+	if _, ok, err := toolImplementationFor(toolcatalog.ToolTypeBuiltIn, "bash"); err != nil {
+		t.Fatalf("resolve unsupported tool: %v", err)
+	} else if ok {
+		t.Fatal("unsupported tool has an implementation")
+	}
+}
+
+func validateRegisteredToolInput(name string, input json.RawMessage) error {
+	implementation, ok, err := toolImplementationFor(toolcatalog.ToolTypeBuiltIn, name)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("tool %q has no implementation", name)
+	}
+	return implementation.validateInput(input)
+}

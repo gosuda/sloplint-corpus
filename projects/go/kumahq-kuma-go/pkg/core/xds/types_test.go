@@ -1,0 +1,127 @@
+package xds_test
+
+import (
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	mesh_proto "github.com/kumahq/kuma/v3/api/mesh/v1alpha1"
+	core_xds "github.com/kumahq/kuma/v3/pkg/core/xds"
+)
+
+var _ = Describe("xDS", func() {
+	Describe("ParseProxyId(..)", func() {
+		Context("valid input", func() {
+			type testCase struct {
+				nodeID   string
+				expected core_xds.ProxyId
+			}
+
+			DescribeTable("should successfully parse",
+				func(given testCase) {
+					// when
+					proxyId, err := core_xds.ParseProxyIdFromString(given.nodeID)
+
+					// then
+					Expect(err).ToNot(HaveOccurred())
+					// and
+					Expect(*proxyId).To(Equal(given.expected))
+				},
+				Entry("mesh and name without namespace", testCase{
+					nodeID:   "demo.example",
+					expected: *core_xds.BuildProxyId("demo", "example"),
+				}),
+				Entry("name with namespace and mesh", testCase{
+					nodeID:   "demo.example.sample",
+					expected: *core_xds.BuildProxyId("demo", "example.sample"),
+				}),
+				Entry("mesh and name without namespace and proxy type", testCase{
+					nodeID:   "demo.example",
+					expected: *core_xds.BuildProxyId("demo", "example"),
+				}),
+				Entry("name with namespace and mesh and proxy type", testCase{
+					nodeID:   "demo.example.sample",
+					expected: *core_xds.BuildProxyId("demo", "example.sample"),
+				}),
+			)
+		})
+
+		Context("invalid input", func() {
+			type testCase struct {
+				nodeID      string
+				expectedErr string
+			}
+
+			DescribeTable("should fail to parse",
+				func(given testCase) {
+					// when
+					key, err := core_xds.ParseProxyIdFromString(given.nodeID)
+
+					// then
+					Expect(err).To(MatchError(given.expectedErr))
+					// and
+					Expect(key).To(BeNil())
+				},
+				Entry("empty", testCase{
+					nodeID:      "",
+					expectedErr: "Envoy ID must not be nil",
+				}),
+				Entry("mesh without name and namespace", testCase{
+					nodeID:      "demo",
+					expectedErr: "the name should be provided after the dot",
+				}),
+				Entry("mesh with empty name", testCase{
+					nodeID:      "demo.",
+					expectedErr: "name must not be empty",
+				}),
+			)
+		})
+	})
+
+	Describe("ProxyId(...).ToResourceKey()", func() {
+		It("should convert proxy ID to resource key", func() {
+			// given
+			id := *core_xds.BuildProxyId("default", "demo")
+
+			// when
+			key := id.ToResourceKey()
+
+			// then
+			Expect(key.Mesh).To(Equal("default"))
+			Expect(key.Name).To(Equal("demo"))
+		})
+	})
+
+	Describe("TagSelectorSet", func() {
+		Describe("Add()", func() {
+			It("should be possible to add the first element to the set", func() {
+				// given
+				var set core_xds.TagSelectorSet
+				// when
+				actual := set.Add(mesh_proto.TagSelector{"service": "redis"})
+				// then
+				Expect(actual).To(HaveLen(1))
+				Expect(actual).To(ConsistOf(mesh_proto.TagSelector{"service": "redis"}))
+			})
+
+			It("should be possible to add the second element to the set", func() {
+				// given
+				set := core_xds.TagSelectorSet{mesh_proto.TagSelector{"service": "redis"}}
+				// when
+				actual := set.Add(mesh_proto.TagSelector{"service": "elastic"})
+				// then
+				Expect(actual).To(HaveLen(2))
+				Expect(actual).To(ConsistOf(mesh_proto.TagSelector{"service": "redis"}, mesh_proto.TagSelector{"service": "elastic"}))
+			})
+
+			It("should not be possible to add the second identical element", func() {
+				// given
+				set := core_xds.TagSelectorSet{mesh_proto.TagSelector{"service": "redis"}}
+				// when
+				actual := set.Add(mesh_proto.TagSelector{"service": "redis"})
+				// then
+				Expect(actual).To(HaveLen(1))
+				Expect(actual).To(ConsistOf(mesh_proto.TagSelector{"service": "redis"}))
+			})
+		})
+	})
+})

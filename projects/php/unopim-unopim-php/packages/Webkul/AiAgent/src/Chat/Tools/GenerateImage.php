@@ -1,0 +1,162 @@
+<?php
+
+namespace Webkul\AiAgent\Chat\Tools;
+
+use Illuminate\Contracts\JsonSchema\JsonSchema;
+use Illuminate\Http\File;
+use Illuminate\Support\Str;
+use Laravel\Ai\Contracts\Tool;
+use Laravel\Ai\Image;
+use Laravel\Ai\Tools\Request;
+use Webkul\AiAgent\Chat\ChatContext;
+use Webkul\AiAgent\Chat\Concerns\ChecksPermission;
+use Webkul\AiAgent\Chat\Concerns\RequestsImageModel;
+use Webkul\AiAgent\Chat\Contracts\PimTool;
+use Webkul\Core\Filesystem\FileStorer;
+use Webkul\MagicAI\Enums\AiProvider;
+use Webkul\Product\Repositories\ProductRepository;
+
+class GenerateImage implements PimTool
+{
+    use RequestsImageModel;
+
+    public function register(ChatContext $context): Tool
+    {
+        $outer = $this;
+
+        return new class($context, $outer) extends ContextualTool
+        {
+            use ChecksPermission;
+
+            public function __construct(ChatContext $context, protected GenerateImage $outer)
+            {
+                parent::__construct($context);
+            }
+
+            public function name(): string
+            {
+                return 'generate_image';
+            }
+
+            public function description(): string
+            {
+                return 'Generate an image from text and optionally attach to a product.';
+            }
+
+            public function schema(JsonSchema $schema): array
+            {
+                return [
+                    'prompt' => $schema->string()->description('Detailed description of the image to generate (e.g. "Professional product photo of a red leather handbag on white background")'),
+                    'sku'    => $schema->string()->description('Optional: Product SKU to attach the generated image to'),
+                    'size'   => $schema->string()->enum(['1024x1024', '1024x1792', '1792x1024'])->description('Image size/aspect ratio'),
+                ];
+            }
+
+            public function handle(Request $request): string
+            {
+                if ($denied = $this->denyUnlessAllowed($this->context, 'catalog.products.edit')) {
+                    return $denied;
+                }
+
+                $prompt = $request->string('prompt')->toString();
+                $sku = $request->string('sku')->toString() ?: null;
+                $size = $request->string('size')->toString() ?: '1024x1024';
+
+                $platform = $this->outer->resolveImagePlatform($this->context);
+
+                $aiProvider = AiProvider::from($platform->provider);
+
+                if (! $aiProvider->supportsImages()) {
+                    return json_encode([
+                        'error' => "The current AI provider ({$aiProvider->label()}) does not support image generation. Switch to OpenAI, Gemini, or xAI to generate images.",
+                    ]);
+                }
+
+                try {
+                    $imageModel = $this->outer->resolveImageModel($this->context, $platform);
+                } catch (\RuntimeException $e) {
+                    return json_encode(['error' => $e->getMessage()]);
+                }
+
+                try {
+                    $response = $this->outer->requestImage(
+                        $platform,
+                        $aiProvider,
+                        Image::of($prompt),
+                        $size,
+                        $imageModel,
+                    );
+
+                    if (empty($response->images)) {
+                        return json_encode(['error' => 'Image generation returned no images.']);
+                    }
+
+                    $imageData = $response->images[0];
+                    $mime = $imageData->mime ?? 'image/png';
+                    $extension = $mime === 'image/png' ? 'png' : 'webp';
+
+                    // Save generated image to storage
+                    $filename = 'ai-generated-'.Str::random(12).'.'.$extension;
+                    $storagePath = 'ai-agent/generated/'.$filename;
+                    $fullPath = storage_path('app/public/'.$storagePath);
+
+                    // Validate path stays within allowed directory.
+                    $baseDir = storage_path('app/public/ai-agent/');
+                    if (! str_starts_with($fullPath, $baseDir)) {
+                        return json_encode(['error' => trans('ai-agent::app.common.invalid-file-path')]);
+                    }
+
+                    $dir = \dirname($fullPath);
+                    if (! is_dir($dir)) {
+                        mkdir($dir, 0755, true);
+                    }
+
+                    file_put_contents($fullPath, base64_decode($imageData->image));
+
+                    $result = [
+                        'generated'    => true,
+                        'model'        => $imageModel,
+                        'filename'     => $filename,
+                        'download_url' => asset('storage/'.$storagePath),
+                    ];
+
+                    // Attach to product if SKU provided
+                    if ($sku) {
+                        $repo = resolve(ProductRepository::class);
+                        $product = $repo->findOneByField('sku', $sku);
+
+                        if ($product) {
+                            $fileStorer = resolve(FileStorer::class);
+                            $targetPath = 'product'.DIRECTORY_SEPARATOR.$product->id.DIRECTORY_SEPARATOR.'image';
+
+                            $storedImage = $fileStorer->store(
+                                $targetPath,
+                                new File($fullPath),
+                                [FileStorer::HASHED_FOLDER_NAME_KEY => true],
+                            );
+
+                            if ($storedImage) {
+                                $values = $product->values ?? [];
+                                $values['common']['image'] = $storedImage;
+                                $repo->updateWithValues(['values' => $values], $product->id);
+
+                                $result['attached_to'] = $sku;
+                                $result['product_url'] = route('admin.catalog.products.edit', $product->id);
+                            }
+                        } else {
+                            $result['warning'] = "Product SKU '{$sku}' not found. Image generated but not attached.";
+                        }
+                    }
+
+                    return json_encode([
+                        'result'       => $result,
+                        'download_url' => $result['download_url'],
+                        'product_url'  => $result['product_url'] ?? null,
+                    ]);
+                } catch (\Throwable $e) {
+                    return json_encode(['error' => 'Image generation failed: '.$e->getMessage()]);
+                }
+            }
+        };
+    }
+}

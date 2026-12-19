@@ -1,0 +1,178 @@
+package settings
+
+import (
+	"reflect"
+
+	compozyconfig "github.com/compozy/compozy/internal/config"
+)
+
+const (
+	sectionsDaemonKey         = "daemon"
+	sectionsReloadTimeoutsKey = "reload_timeouts"
+	sectionsTerminalKey       = "terminal"
+	sectionsDesktopKey        = "desktop"
+	sectionsEditorCommandKey  = "editor_command"
+	sectionsTimezoneKey       = "timezone"
+)
+
+func diffGeneralSettings(cfg *compozyconfig.Config, desired GeneralSettings) []string {
+	var changed []string
+	if desired.FollowUpMode != nil && cfg.Session.BusyInput.Normalize().DefaultMode != *desired.FollowUpMode {
+		changed = append(changed, "session.busy_input.default_mode")
+	}
+	if cfg.Limits.MaxConcurrentAgents != desired.Limits.MaxConcurrentAgents {
+		changed = append(changed, "limits.max_concurrent_agents")
+	}
+	if cfg.Session.Limits.Timeout != desired.SessionTimeout {
+		changed = append(changed, "session.limits.timeout")
+	}
+	if desired.IdleReleaseAfter != nil && cfg.Session.Supervision.IdleReleaseAfter != *desired.IdleReleaseAfter {
+		changed = append(changed, "session.supervision.idle_release_after")
+	}
+	if cfg.Permissions.Mode != desired.Permissions.Mode {
+		changed = append(changed, "permissions.mode")
+	}
+	if cfg.HTTP.Host != desired.HTTP.Host {
+		changed = append(changed, "http.host")
+	}
+	if cfg.HTTP.Port != desired.HTTP.Port {
+		changed = append(changed, "http.port")
+	}
+	if cfg.Daemon.Socket != desired.Daemon.Socket {
+		changed = append(changed, "daemon.socket")
+	}
+	if cfg.Daemon.MemoryReportInterval != desired.Daemon.MemoryReportInterval {
+		changed = append(changed, "daemon.memory_report_interval")
+	}
+	if cfg.Daemon.ReloadTimeouts.Providers != desired.Daemon.ReloadTimeouts.Providers {
+		changed = append(changed, "daemon.reload_timeouts.providers")
+	}
+	if cfg.Daemon.ReloadTimeouts.MCP != desired.Daemon.ReloadTimeouts.MCP {
+		changed = append(changed, "daemon.reload_timeouts.mcp")
+	}
+	if cfg.Redact.Enabled != desired.Redact.Enabled {
+		changed = append(changed, "redact.enabled")
+	}
+	changed = append(changed, diffTerminalSettings(cfg.Terminal, desired.Terminal)...)
+	if desired.Desktop != nil && cfg.Desktop.EditorCommand != desired.Desktop.EditorCommand {
+		changed = append(changed, sectionsDesktopKey+"."+sectionsEditorCommandKey)
+	}
+	if desired.Timezone != nil && cfg.Defaults.Timezone != *desired.Timezone {
+		changed = append(changed, sectionsDefaultsKey+"."+sectionsTimezoneKey)
+	}
+	changed = append(changed, diffVoiceSettings(cfg.Session.Voice, desired.Voice)...)
+	return changed
+}
+
+func diffTerminalSettings(current, desired compozyconfig.TerminalConfig) []string {
+	if current == desired {
+		return nil
+	}
+	paths := make([]string, 0, 10)
+	currentFields := terminalSettingUpdates(current)
+	desiredFields := terminalSettingUpdates(desired)
+	for index, field := range desiredFields {
+		if !reflect.DeepEqual(currentFields[index].value, field.value) {
+			paths = append(paths, field.path[0]+"."+field.path[1])
+		}
+	}
+	return paths
+}
+
+func applyGeneralSettings(editor *compozyconfig.OverlayEditor, settings GeneralSettings) error {
+	updates := []struct {
+		path  []string
+		value any
+	}{
+		{path: []string{"limits", "max_concurrent_agents"}, value: settings.Limits.MaxConcurrentAgents},
+		{path: []string{sectionsSessionKey, "limits", sectionsTimeoutKey}, value: settings.SessionTimeout.String()},
+		{path: []string{"permissions", sectionsModeKey}, value: string(settings.Permissions.Mode)},
+		{path: []string{sectionsHTTPKey, "host"}, value: settings.HTTP.Host},
+		{path: []string{sectionsHTTPKey, "port"}, value: settings.HTTP.Port},
+		{path: []string{sectionsDaemonKey, "socket"}, value: settings.Daemon.Socket},
+		{
+			path:  []string{sectionsDaemonKey, "memory_report_interval"},
+			value: settings.Daemon.MemoryReportInterval.String(),
+		},
+		{
+			path:  []string{sectionsDaemonKey, sectionsReloadTimeoutsKey, string(CollectionProviders)},
+			value: settings.Daemon.ReloadTimeouts.Providers.String(),
+		},
+		{
+			path:  []string{sectionsDaemonKey, sectionsReloadTimeoutsKey, "mcp"},
+			value: settings.Daemon.ReloadTimeouts.MCP.String(),
+		},
+		{path: []string{"redact", sectionsEnabledKey}, value: settings.Redact.Enabled},
+	}
+	updates = append(updates, terminalSettingUpdates(settings.Terminal)...)
+	if settings.FollowUpMode != nil {
+		if err := editor.SetValue(
+			[]string{"session", "busy_input", "default_mode"},
+			*settings.FollowUpMode,
+		); err != nil {
+			return err
+		}
+	}
+	if settings.Desktop != nil {
+		if err := editor.SetValue(
+			[]string{sectionsDesktopKey, sectionsEditorCommandKey},
+			settings.Desktop.EditorCommand,
+		); err != nil {
+			return err
+		}
+	}
+	if settings.Timezone != nil {
+		timezonePath := []string{sectionsDefaultsKey, sectionsTimezoneKey}
+		if err := setOrDeleteValue(editor, timezonePath, *settings.Timezone); err != nil {
+			return err
+		}
+	}
+	if settings.Voice != nil {
+		if err := applyVoiceSettings(editor, *settings.Voice); err != nil {
+			return err
+		}
+	}
+	if settings.IdleReleaseAfter != nil {
+		if err := editor.SetValue(
+			[]string{sectionsSessionKey, "supervision", "idle_release_after"},
+			settings.IdleReleaseAfter.String(),
+		); err != nil {
+			return err
+		}
+	}
+	return applyValueUpdates(editor, updates)
+}
+
+func terminalSettingUpdates(settings compozyconfig.TerminalConfig) []struct {
+	path  []string
+	value any
+} {
+	return []struct {
+		path  []string
+		value any
+	}{
+		{path: []string{sectionsTerminalKey, "default_shell"}, value: settings.DefaultShell},
+		{path: []string{sectionsTerminalKey, "shell_integration"}, value: settings.ShellIntegration},
+		{path: []string{sectionsTerminalKey, "scrollback_bytes"}, value: settings.ScrollbackBytes},
+		{path: []string{sectionsTerminalKey, "detached_ttl"}, value: settings.DetachedTTL.String()},
+		{path: []string{sectionsTerminalKey, "exit_retention"}, value: settings.ExitRetention.String()},
+		{path: []string{sectionsTerminalKey, "recording"}, value: settings.Recording},
+		{path: []string{sectionsTerminalKey, "recording_retention_days"}, value: settings.RecordingRetentionDays},
+		{path: []string{sectionsTerminalKey, "max_per_workspace"}, value: settings.MaxPerWorkspace},
+		{path: []string{sectionsTerminalKey, "max_per_daemon"}, value: settings.MaxPerDaemon},
+		{path: []string{sectionsTerminalKey, "max_subscribers"}, value: settings.MaxSubscribers},
+	}
+}
+
+func normalizeDaemonReloadTimeouts(
+	value compozyconfig.DaemonReloadTimeoutsConfig,
+) compozyconfig.DaemonReloadTimeoutsConfig {
+	defaults := compozyconfig.DefaultDaemonReloadTimeoutsConfig()
+	if value.Providers == 0 {
+		value.Providers = defaults.Providers
+	}
+	if value.MCP == 0 {
+		value.MCP = defaults.MCP
+	}
+	return value
+}

@@ -1,0 +1,42 @@
+var React = require('react');
+var Dialog = require('./dialog');
+var ModalHeader = require('./modal-header');
+var ModalFooter = require('./modal-footer');
+var util = require('./util');
+
+var TipsDialog = React.createClass({
+  getInitialState: function () {
+    return {};
+  },
+  show: function (data) {
+    this.refs.dialog.show();
+    this.setState(data);
+  },
+  hide: function () {
+    this.refs.dialog.hide();
+  },
+  shouldComponentUpdate: util.scuDlg,
+  render: function () {
+    var state = this.state;
+    return (
+      <Dialog ref="dialog" wstyle="w-dns-servers w-tips-dialog">
+        <ModalHeader>
+          {state.title}
+        </ModalHeader>
+        <pre className="modal-body">{state.tips}</pre>
+        <ModalFooter>
+          <button
+            type="button"
+            data-dismiss="modal"
+            className="btn btn-primary w-copy-text-with-tips"
+            data-clipboard-text={state.dir}
+          >
+            Copy directory
+          </button>
+        </ModalFooter>
+      </Dialog>
+    );
+  }
+});
+
+module.exports = TipsDialog;

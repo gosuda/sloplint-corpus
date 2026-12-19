@@ -1,0 +1,137 @@
+//go:build integration
+
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/omnara-ai/omnara/internal/agentconfig"
+	"github.com/omnara-ai/omnara/internal/storage"
+	"github.com/omnara-ai/omnara/internal/storage/executionstore"
+	"github.com/omnara-ai/omnara/internal/storage/modelstore"
+	"github.com/omnara-ai/omnara/internal/testutil/storagefixture"
+	"github.com/stretchr/testify/require"
+)
+
+func createHTTPRuntimeAgent(
+	t *testing.T,
+	ctx context.Context,
+	store *storage.Store,
+	orgID, projectID, userID uuid.UUID,
+	name string,
+) executionstore.LaunchAgentResult {
+	t.Helper()
+	return launchHTTPRuntimeAgent(t, ctx, store, orgID, projectID, userID, name, "http-test", "")
+}
+
+func launchHTTPRuntimeAgent(
+	t *testing.T,
+	ctx context.Context,
+	store *storage.Store,
+	orgID, projectID, userID uuid.UUID,
+	name, model, machineName string,
+) executionstore.LaunchAgentResult {
+	t.Helper()
+	sourceYAML := `instruction: HTTP integration test agent.
+model:
+  provider_config: openai-prod
+  name: ` + model + `
+`
+	if machineName != "" {
+		sourceYAML += `machine_sources:
+  - machine_name: ` + machineName + `
+    cwd: /work
+`
+	}
+	sourceYAML += `tools:
+  run_command:
+    permission:
+      mode: always_allow
+      parameters: {}
+  ask_question:
+    permission:
+      mode: always_ask
+      parameters: {}
+  lookup_customer:
+    type: custom
+    description: Look up a customer by email.
+    input_schema:
+      type: object
+      properties:
+        email:
+          type: string
+      required: [email]
+`
+	compiled := compileHTTPAgentYAMLResolved(t, ctx, store, orgID, projectID, userID, sourceYAML)
+	config, err := store.Execution().CreateAgentConfig(ctx, executionstore.CreateAgentConfigInput{
+		ProjectID:               projectID,
+		Source:                  sourceYAML,
+		SourceFormat:            "yaml",
+		ConfiguredModelID:       parseConfiguredModelID(t, compiled),
+		CompiledDefinition:      json.RawMessage(compiled.CanonicalJSON),
+		EffectiveDefinitionHash: compiled.Hash,
+	})
+	require.NoError(t, err, "create %s config", name)
+	profile, err := store.Execution().CreateAgentProfile(ctx, executionstore.CreateAgentProfileInput{
+		ProjectID:       projectID,
+		Name:            name,
+		CurrentConfigID: config.ID,
+		IdempotencyKey:  "http-profile-" + name,
+	})
+	require.NoError(t, err, "create %s profile", name)
+	launch, err := store.Execution().LaunchAgent(ctx, executionstore.LaunchAgentInput{
+		ProjectID:      projectID,
+		ProfileID:      profile.ID,
+		AgentConfigID:  profile.CurrentConfigID,
+		LaunchedBy:     httpUserPrincipal(userID),
+		IdempotencyKey: "http-launch-" + name,
+	})
+	require.NoError(t, err, "launch %s agent", name)
+	return launch
+}
+
+func compileHTTPAgentYAMLResolved(
+	t *testing.T,
+	ctx context.Context,
+	store *storage.Store,
+	orgID, projectID, userID uuid.UUID,
+	sourceYAML string,
+) agentconfig.Result {
+	t.Helper()
+	source, err := agentconfig.ParseSource(agentconfig.SourceFormatYAML, []byte(sourceYAML))
+	require.NoError(t, err, "parse agent config source")
+	provider := storagefixture.EnsureModelProvider(t, ctx, store.Models(), store.Secrets(),
+		storagefixture.ModelProviderInput{OrgID: orgID, UserID: userID, Name: source.Model.ProviderConfig})
+	configuredModel := storagefixture.EnsureModelAccess(t, ctx, store.Models(), projectID,
+		storagefixture.DefaultModelInput(orgID, provider.ID, source.Model.Name))
+	compiled, err := agentconfig.Compile(agentconfig.SourceFormatYAML, []byte(sourceYAML), agentconfig.CompileOptions{
+		ResolveModelSelection: func(
+			providerConfigName string,
+			configuredModelName string,
+		) (agentconfig.ResolvedModelSelection, error) {
+			return resolvedHTTPAgentConfigModel(configuredModel), nil
+		},
+		ResolveMachineName: func(machineName string) (uuid.UUID, error) {
+			machineID, err := store.Execution().ResolveAgentConfigMachineName(ctx, projectID, machineName)
+			if err != nil {
+				return uuid.Nil, err
+			}
+			return machineID, nil
+		},
+	})
+	require.NoError(t, err, "compile resolved agent config")
+	return compiled
+}
+
+func resolvedHTTPAgentConfigModel(configuredModel modelstore.ConfiguredModelRecord) agentconfig.ResolvedModelSelection {
+	supportsTools := configuredModel.SupportsTools
+	return agentconfig.ResolvedModelSelection{ConfiguredModelID: configuredModel.ID, SupportsTools: &supportsTools}
+}
+
+func parseConfiguredModelID(t *testing.T, compiled agentconfig.Result) uuid.UUID {
+	t.Helper()
+	return compiled.Compiled.Model.ConfiguredModelID
+}

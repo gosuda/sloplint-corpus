@@ -1,0 +1,152 @@
+package hooks
+
+type asyncPayloadCloner[P any] interface {
+	cloneForAsync() P
+}
+
+func cloneAsyncPayload[P any](payload P) P {
+	cloner, ok := any(payload).(asyncPayloadCloner[P])
+	if !ok {
+		return payload
+	}
+
+	return cloner.cloneForAsync()
+}
+
+func (payload SessionPreCreatePayload) cloneForAsync() SessionPreCreatePayload {
+	return cloneSessionPreCreatePayload(payload)
+}
+
+func (payload SessionLifecyclePayload) cloneForAsync() SessionLifecyclePayload {
+	return cloneSessionLifecyclePayload(payload)
+}
+
+func (payload InputPreSubmitPayload) cloneForAsync() InputPreSubmitPayload {
+	return cloneInputPreSubmitPayload(payload)
+}
+
+func (payload PromptPayload) cloneForAsync() PromptPayload {
+	return clonePromptPayload(payload)
+}
+
+func (payload EventRecordPayload) cloneForAsync() EventRecordPayload {
+	return cloneEventRecordPayload(payload)
+}
+
+func (payload AgentPreStartPayload) cloneForAsync() AgentPreStartPayload {
+	return cloneAgentPreStartPayload(payload)
+}
+
+func (payload AgentLifecyclePayload) cloneForAsync() AgentLifecyclePayload {
+	return cloneAgentLifecyclePayload(payload)
+}
+
+func (payload SessionMessagePersistedPayload) cloneForAsync() SessionMessagePersistedPayload {
+	return cloneSessionMessagePersistedPayload(payload)
+}
+
+func (payload SessionRuntimeRecoveryPayload) cloneForAsync() SessionRuntimeRecoveryPayload {
+	payload.SessionContext = cloneSessionContext(payload.SessionContext)
+	return payload
+}
+
+func (payload MessagePayload) cloneForAsync() MessagePayload {
+	return cloneMessagePayload(payload)
+}
+
+func (payload ToolPreCallPayload) cloneForAsync() ToolPreCallPayload {
+	return cloneToolPreCallPayload(payload)
+}
+
+func (payload ToolPostCallPayload) cloneForAsync() ToolPostCallPayload {
+	return cloneToolPostCallPayload(payload)
+}
+
+func (payload ToolPostErrorPayload) cloneForAsync() ToolPostErrorPayload {
+	return cloneToolPostErrorPayload(payload)
+}
+
+func (payload PermissionRequestPayload) cloneForAsync() PermissionRequestPayload {
+	return clonePermissionRequestPayload(payload)
+}
+
+func (payload PermissionResolutionPayload) cloneForAsync() PermissionResolutionPayload {
+	return clonePermissionResolutionPayload(payload)
+}
+
+func (payload PermissionDeniedPayload) cloneForAsync() PermissionDeniedPayload {
+	return clonePermissionDeniedPayload(payload)
+}
+
+func (payload ContextCompactionPayload) cloneForAsync() ContextCompactionPayload {
+	return cloneContextCompactionPayload(payload)
+}
+
+func (payload AgentHeartbeatWakeBeforePayload) cloneForAsync() AgentHeartbeatWakeBeforePayload {
+	return cloneAgentHeartbeatWakeBeforePayload(payload)
+}
+
+func (payload AgentHeartbeatWakeAfterPayload) cloneForAsync() AgentHeartbeatWakeAfterPayload {
+	return cloneAgentHeartbeatWakeAfterPayload(payload)
+}
+
+func (payload SessionHealthUpdateAfterPayload) cloneForAsync() SessionHealthUpdateAfterPayload {
+	return cloneSessionHealthUpdateAfterPayload(payload)
+}
+
+func (payload TurnPayload) cloneForAsync() TurnPayload {
+	return cloneTurnPayload(payload)
+}
+
+func (payload AutomationJobPreFirePayload) cloneForAsync() AutomationJobPreFirePayload {
+	return cloneAutomationJobPreFirePayload(payload)
+}
+
+func (payload AutomationTriggerPreFirePayload) cloneForAsync() AutomationTriggerPreFirePayload {
+	return cloneAutomationTriggerPreFirePayload(payload)
+}
+
+func (payload CoordinatorPreSpawnPayload) cloneForAsync() CoordinatorPreSpawnPayload {
+	return payload
+}
+
+func (payload CoordinatorLifecyclePayload) cloneForAsync() CoordinatorLifecyclePayload {
+	return payload
+}
+
+func (payload LoopLifecyclePayload) cloneForAsync() LoopLifecyclePayload {
+	payload.Details = cloneRawJSON(payload.Details)
+	return payload
+}
+
+func (payload LoopGenerationPayload) cloneForAsync() LoopGenerationPayload {
+	payload.Details = cloneRawJSON(payload.Details)
+	return payload
+}
+
+func (payload LoopGatePayload) cloneForAsync() LoopGatePayload {
+	payload.Details = cloneRawJSON(payload.Details)
+	payload.Score = clonePointer(payload.Score)
+	payload.BestGeneration = clonePointer(payload.BestGeneration)
+	return payload
+}
+
+func clonePointer[T any](value *T) *T {
+	if value == nil {
+		return nil
+	}
+	return new(*value)
+}
+
+func (payload LoopNodeTerminalPayload) cloneForAsync() LoopNodeTerminalPayload {
+	payload.Details = cloneRawJSON(payload.Details)
+	return payload
+}
+
+func (payload SpawnPreCreatePayload) cloneForAsync() SpawnPreCreatePayload {
+	return cloneSpawnPreCreatePayload(payload)
+}
+
+func (payload SpawnLifecyclePayload) cloneForAsync() SpawnLifecyclePayload {
+	return cloneSpawnLifecyclePayload(payload)
+}

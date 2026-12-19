@@ -1,0 +1,167 @@
+package context
+
+import (
+	"encoding/base64"
+
+	"github.com/kumahq/kuma/v3/pkg/core"
+	"github.com/kumahq/kuma/v3/pkg/core/datasource"
+	"github.com/kumahq/kuma/v3/pkg/core/kri"
+	core_resources "github.com/kumahq/kuma/v3/pkg/core/resources/apis/core"
+	core_mesh "github.com/kumahq/kuma/v3/pkg/core/resources/apis/mesh"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/apis/meshidentity/providers"
+	core_model "github.com/kumahq/kuma/v3/pkg/core/resources/model"
+	"github.com/kumahq/kuma/v3/pkg/core/xds"
+	xds_types "github.com/kumahq/kuma/v3/pkg/core/xds/types"
+	"github.com/kumahq/kuma/v3/pkg/xds/envoy"
+)
+
+var logger = core.Log.WithName("xds").WithName("context")
+
+type Context struct {
+	ControlPlane *ControlPlaneContext
+	Mesh         MeshContext
+}
+
+// ControlPlaneContext contains shared global data and components that are required for generating XDS
+// This data is the same regardless of a data plane proxy and mesh we are generating the data for.
+type ControlPlaneContext struct {
+	CLACache        envoy.CLACache
+	IdentityManager providers.IdentityProviderManager
+	Zone            string
+	SystemNamespace string
+}
+
+// GlobalContext holds resources that are Global
+type GlobalContext struct {
+	ResourceMap ResourceMap
+	hash        []byte
+	typeHashes  []typeHash
+}
+
+// Hash base64 version of the hash mostly used for testing
+func (g GlobalContext) Hash() string {
+	return base64.StdEncoding.EncodeToString(g.hash)
+}
+
+// BaseMeshContext holds for a Mesh a set of resources that are changing less often (policies, external services...)
+type BaseMeshContext struct {
+	Mesh             *core_mesh.MeshResource
+	ResourceMap      ResourceMap
+	DestinationIndex *DestinationIndex
+	VIPDomains       []xds_types.VIPDomains
+	VIPOutbounds     xds_types.Outbounds
+	hash             []byte
+	typeHashes       []typeHash
+}
+
+// TopologyContext holds what is derived from where workloads run and how to reach them:
+// dataplanes, zone egresses and endpoint maps. It changes with every Dataplane change, far
+// more often than policies, so it is rebuilt on its own and kept when only policies change.
+type TopologyContext struct {
+	DataplanesByName                map[string]*core_mesh.DataplaneResource
+	EndpointMap                     xds.EndpointMap
+	ZoneEgresses                    []xds.ZoneEgressInstance
+	DataplaneZoneIngressEndpointMap xds.EndpointMap
+	DataplaneZoneEgressEndpointMap  xds.EgressEndpointMap
+	hash                            []byte
+}
+
+// Hash base64 version of the hash mostly useed for testing
+func (g BaseMeshContext) Hash() string {
+	return base64.StdEncoding.EncodeToString(g.hash)
+}
+
+func (g BaseMeshContext) Resources() Resources {
+	return Resources{
+		MeshLocalResources: g.ResourceMap,
+	}
+}
+
+type PEMBytes []byte
+
+// MeshContext contains shared data within one mesh that is required for generating XDS config.
+// This data is the same for all data plane proxies within one mesh.
+// If there is an information that can be precomputed and shared between all data plane proxies
+// it should be put here. This way we can save CPU cycles of computing the same information.
+type MeshContext struct {
+	globalContext *GlobalContext
+	topology      *TopologyContext
+	Hash          string
+	// PolicyMatchingHash hashes matching-relevant resources (policies, gateways, external services).
+	// Excludes Dataplane roster; stays stable across DP-registration waves.
+	PolicyMatchingHash string
+	Resource           *core_mesh.MeshResource
+	BaseMeshContext    *BaseMeshContext
+	Resources          Resources
+	DataplanesByName   map[string]*core_mesh.DataplaneResource
+	EndpointMap        xds.EndpointMap
+	VIPDomains         []xds_types.VIPDomains
+	DataSourceLoader   datasource.Loader
+	CAsByTrustDomain   map[string][]PEMBytes
+	// ZoneEgresses holds one entry per zone egress instance, resolved from Dataplanes
+	// that expose a ZoneEgress listener. Each entry carries the address, port and, when
+	// WorkloadIdentity is enabled, the SPIFFE ID (SAN) that clients must verify when
+	// opening an mTLS connection to that egress.
+	ZoneEgresses []xds.ZoneEgressInstance
+	// DataplaneZoneIngressEndpointMap is the shared endpoint map for embedded zone ingress
+	// listeners; built once per MeshContext and reused across all Dataplanes.
+	DataplaneZoneIngressEndpointMap xds.EndpointMap
+	// DataplaneZoneEgressEndpointMap is the shared endpoint map for embedded zone egress
+	// listeners; built once per MeshContext and reused across all Dataplanes.
+	DataplaneZoneEgressEndpointMap xds.EgressEndpointMap
+}
+
+// ResolveResourceIdentifier resolves one resource identifier based on the labels.
+// If multiple resources match the labels, the oldest one is returned.
+// The reason is that picking the oldest one is the less likely to break existing traffic after introducing new resources.
+func (mc *MeshContext) ResolveResourceIdentifier(resType core_model.ResourceType, labels map[string]string) kri.Identifier {
+	return mc.BaseMeshContext.DestinationIndex.ResolveResourceIdentifier(resType, labels)
+}
+
+func (mc *MeshContext) GetServiceByKRI(id kri.Identifier) core_resources.Destination {
+	return mc.BaseMeshContext.DestinationIndex.destinationByIdentifier[kri.NoSectionName(id)]
+}
+
+func (mc *MeshContext) IsXKumaTagsUsed() bool {
+	return len(mc.Resources.MeshFaultInjections().Items) > 0
+}
+
+// RebuiltParts names the parts of mc that were rebuilt since previous, for metrics.
+func (mc *MeshContext) RebuiltParts(previous *MeshContext) string {
+	switch {
+	case previous == nil:
+		return "all"
+	case mc == previous:
+		return "none"
+	}
+	base := mc.BaseMeshContext != previous.BaseMeshContext
+	topology := mc.topology != previous.topology
+	switch {
+	case base && topology:
+		return "base,topology"
+	case base:
+		return "base"
+	case topology:
+		return "topology"
+	default:
+		return "other"
+	}
+}
+
+// ZoneEgressSANs returns the SPIFFE IDs of all zone egress instances that have a SAN set.
+func (mc *MeshContext) ZoneEgressSANs() []string {
+	var sans []string
+	for _, ze := range mc.ZoneEgresses {
+		if ze.SAN != "" {
+			sans = append(sans, ze.SAN)
+		}
+	}
+	return sans
+}
+
+// AggregatedMeshContexts is an aggregate of all MeshContext across all meshes
+type AggregatedMeshContexts struct {
+	Hash               string
+	Meshes             []*core_mesh.MeshResource
+	MeshContextsByName map[string]MeshContext
+}

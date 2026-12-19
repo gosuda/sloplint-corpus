@@ -1,0 +1,75 @@
+package path_test
+
+import (
+	"context"
+	"testing"
+
+	. "github.com/smartystreets/goconvey/convey"
+
+	"github.com/MontFerret/ferret/v2/pkg/runtime"
+	"github.com/MontFerret/ferret/v2/pkg/stdlib/path"
+)
+
+func TestExt(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("Wrong argument", t, func() {
+		var err error
+		_, err = path.Ext(callCtx, runtime.NewInt(0))
+
+		So(err, ShouldBeError)
+	})
+
+	Convey("Ext('dir/main.go') should return '.go'", t, func() {
+		out, _ := path.Ext(
+			callCtx,
+			runtime.NewString("dir/main.go"),
+		)
+
+		So(out.String(), ShouldEqual, ".go")
+	})
+
+	Convey("Ext('') should return ''", t, func() {
+		out, _ := path.Ext(
+			callCtx,
+			runtime.NewString(""),
+		)
+
+		So(out.String(), ShouldEqual, "")
+	})
+
+	Convey("Ext('file') should return ''", t, func() {
+		out, _ := path.Ext(
+			callCtx,
+			runtime.NewString("file"),
+		)
+
+		So(out.String(), ShouldEqual, "")
+	})
+
+	Convey("Ext('.hidden') should return '.hidden'", t, func() {
+		out, _ := path.Ext(
+			callCtx,
+			runtime.NewString(".hidden"),
+		)
+
+		So(out.String(), ShouldEqual, ".hidden")
+	})
+
+	Convey("Ext('archive.tar.gz') should return '.gz'", t, func() {
+		out, _ := path.Ext(
+			callCtx,
+			runtime.NewString("archive.tar.gz"),
+		)
+
+		So(out.String(), ShouldEqual, ".gz")
+	})
+
+	Convey("Ext('/path/to/file.txt') should return '.txt'", t, func() {
+		out, _ := path.Ext(
+			callCtx,
+			runtime.NewString("/path/to/file.txt"),
+		)
+
+		So(out.String(), ShouldEqual, ".txt")
+	})
+}

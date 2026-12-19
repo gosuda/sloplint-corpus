@@ -1,0 +1,55 @@
+package input
+
+import (
+	tea "charm.land/bubbletea/v2"
+	"github.com/Gaurav-Gosain/tuios/internal/app"
+)
+
+func handleThemeEditorInput(msg tea.KeyPressMsg, o *app.OS) (*app.OS, tea.Cmd) {
+	key := msg.String()
+	if _, typing := o.ThemeEditorTyping(); typing {
+		switch key {
+		case "enter":
+			o.ThemeEditorCommitTyping()
+		case "esc":
+			o.ThemeEditorEscape()
+		case "tab":
+			o.ThemeEditorComplete()
+		default:
+			o.ThemeEditorTypeKey(key, msg.Text)
+		}
+		return o, nil
+	}
+	if o.ThemeEditorHidden() {
+		if key == "space" || key == "esc" {
+			o.ThemeEditorToggleHidden()
+		}
+		return o, nil
+	}
+	if listKey(o, key, true, listPage, o.ThemeEditorMove) {
+		return o, o.ThemeEditorFlash()
+	}
+	switch key {
+	case "esc", "q":
+		o.ThemeEditorEscape()
+	case "enter":
+		o.ThemeEditorPick()
+	case "e":
+		o.ThemeEditorStartTyping()
+	case "x":
+		o.ThemeEditorReset()
+	case "f":
+		o.ThemeEditorFix()
+	case "u":
+		o.ThemeEditorUndo()
+	case "ctrl+s":
+		return o, o.ThemeEditorSave()
+	case "space":
+		o.ThemeEditorToggleHidden()
+	case "tab", "right", "l", "]":
+		o.ThemeEditorTab(1)
+	case "shift+tab", "left", "h", "[":
+		o.ThemeEditorTab(-1)
+	}
+	return o, nil
+}

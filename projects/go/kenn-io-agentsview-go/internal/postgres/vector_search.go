@@ -1,0 +1,349 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"sync"
+
+	"go.kenn.io/agentsview/internal/db"
+	"go.kenn.io/agentsview/internal/storage"
+	"go.kenn.io/agentsview/internal/vector"
+	kitvec "go.kenn.io/kit/vector"
+	"go.kenn.io/kit/vector/pgvector"
+)
+
+// vectorSearcher is the PG-backed db.VectorSearcher: chunk-level KNN over one
+// generation's pgvector chunk table, doc-level rollup, and hydration against
+// the shared vector_documents mirror. It mirrors internal/vector's Index
+// searcher semantics (Search + hydrateHits + resolveHit) for the PG backend.
+type vectorSearcher struct {
+	pg              *sql.DB
+	tx              *sql.Tx
+	genID           int64
+	dimension       int
+	maxInputChars   int
+	encode          storage.VectorQueryEncoder
+	chunkTable      string
+	afterCandidates func()
+
+	chunks *vectorSearchChunks
+}
+
+type vectorSearchChunks struct {
+	mu    sync.Mutex
+	store *pgvector.Chunks[string]
+}
+
+func (v *vectorSearcher) inTx(tx *sql.Tx) *vectorSearcher {
+	return &vectorSearcher{pg: v.pg, tx: tx, genID: v.genID, dimension: v.dimension, maxInputChars: v.maxInputChars, encode: v.encode, chunkTable: v.chunkTable, afterCandidates: v.afterCandidates, chunks: v.chunks}
+}
+
+func (v *vectorSearcher) queryExecutor() interface {
+	storeExecutor
+	PrepareContext(context.Context, string) (*sql.Stmt, error)
+} {
+	if v.tx != nil {
+		return v.tx
+	}
+	return v.pg
+}
+
+// NewVectorSearcher builds a PG vector searcher for generation genID. The
+// chunk table (vector_chunks_g<genID>) and dimension must match what the push
+// phase created; maxInputChars is the build-time chunk size, threaded into
+// vector.DocAnchor so anchor/snippet re-splitting matches how chunks were cut.
+func NewVectorSearcher(
+	pg *sql.DB, genID int64, dimension, maxInputChars int, encode storage.VectorQueryEncoder,
+) db.VectorSearcher {
+	return &vectorSearcher{
+		pg:            pg,
+		genID:         genID,
+		dimension:     dimension,
+		maxInputChars: maxInputChars,
+		encode:        encode,
+		chunkTable:    vectorChunkTable(genID),
+		chunks:        &vectorSearchChunks{},
+	}
+}
+
+// PrepareSemanticSearch implements db.VectorSearcher. It embeds query once.
+// Each page call runs chunk-level KNN over the generation's chunk table,
+// rolls chunks up to one hit per document (best chunk wins, score order
+// preserved), truncates to limit documents, and hydrates each against
+// vector_documents. It mirrors the SQLite searcherAdapter: an encoder failure
+// is wrapped in db.ErrSemanticTransient; a document that vanished (or was
+// parked at a negative-ordinal tombstone) between KNN and hydration is
+// dropped rather than erroring.
+func (v *vectorSearcher) PrepareSemanticSearch(
+	ctx context.Context, query string,
+) (db.VectorSearchPage, int, error) {
+	vec, err := v.encode(ctx, query)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %w", db.ErrSemanticTransient, err)
+	}
+	if len(vec) != v.dimension {
+		return nil, 0, fmt.Errorf(
+			"query embedding has %d dimensions, generation expects %d",
+			len(vec), v.dimension)
+	}
+	return func(ctx context.Context, limit int) ([]db.VectorHit, bool, error) {
+		chunks, err := v.knnChunks(ctx, vec, limit)
+		if err != nil {
+			return nil, false, err
+		}
+		if v.afterCandidates != nil {
+			v.afterCandidates()
+		}
+		exhausted := len(chunks) < limit
+		docs, err := kitvec.RollupByDocument(chunks)
+		if err != nil {
+			return nil, false, fmt.Errorf("rolling up vector hits: %w", err)
+		}
+		if limit >= 0 && len(docs) > limit {
+			docs = docs[:limit]
+		}
+		if len(docs) == 0 {
+			return nil, exhausted, nil
+		}
+		hits, err := v.hydrateHits(ctx, docs)
+		return hits, exhausted, err
+	}, 0, nil
+}
+
+// chunkHit is one chunk-level KNN neighbor: the document it belongs to, which
+// chunk matched, and its cosine similarity (1 - cosine distance, higher is
+// better).
+type chunkHit = kitvec.Hit[string]
+
+// knnChunks searches on the borrowed transaction when one is present.
+func (v *vectorSearcher) knnChunks(ctx context.Context, vec []float32, limit int) ([]chunkHit, error) {
+	tx := v.tx
+	if tx == nil {
+		var err error
+		tx, err = v.pg.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+	}
+	v.chunks.mu.Lock()
+	if v.chunks.store == nil {
+		var err error
+		v.chunks.store, err = pgvector.AttachChunks[string](ctx, tx, v.chunkTable)
+		if err != nil {
+			v.chunks.mu.Unlock()
+			return nil, err
+		}
+	}
+	chunks := v.chunks.store
+	v.chunks.mu.Unlock()
+	page, err := chunks.SearchTx(ctx, tx, kitvec.Vector(vec), limit)
+	if err != nil {
+		return nil, err
+	}
+	return page.Hits, nil
+}
+
+// vectorDoc is the subset of a vector_documents row needed to hydrate a chunk
+// hit into a db.VectorHit. offsets is empty for user documents and carries one
+// entry per member for run documents.
+type vectorDoc struct {
+	sessionID   string
+	ordinal     int
+	ordinalEnd  int
+	subordinate bool
+	offsets     []db.UnitOffset
+	content     string
+}
+
+// hydrateHits looks up each hit's document row and builds its db.VectorHit,
+// resolving the anchor ordinal and display snippet via vector.DocAnchor (a run
+// hit anchors to the member whose rune span contains the matched chunk's
+// center, with a member-local snippet; a user hit anchors to its own ordinal).
+// A hit whose document vanished from vector_documents mid-flight, or is parked
+// at a negative-ordinal tombstone, is absent from the lookup and dropped.
+func (v *vectorSearcher) hydrateHits(
+	ctx context.Context, hits []chunkHit,
+) ([]db.VectorHit, error) {
+	docKeys := make([]string, len(hits))
+	for i, h := range hits {
+		docKeys[i] = h.Doc
+	}
+	docs, err := v.lookupDocs(ctx, docKeys)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]db.VectorHit, 0, len(hits))
+	for _, h := range hits {
+		doc, ok := docs[h.Doc]
+		if !ok {
+			continue
+		}
+		anchorOrdinal, snippet := vector.DocAnchor(
+			doc.content, doc.offsets, doc.ordinal, h.ChunkIndex, v.maxInputChars)
+		out = append(out, db.VectorHit{
+			SessionID:    doc.sessionID,
+			Ordinal:      anchorOrdinal,
+			OrdinalStart: doc.ordinal,
+			OrdinalEnd:   doc.ordinalEnd,
+			Subordinate:  doc.subordinate,
+			Score:        h.Score,
+			Snippet:      snippet,
+		})
+	}
+	return out, nil
+}
+
+// lookupDocs reads the document rows for docKeys, keyed by doc_key. The whole
+// key set binds as one array parameter (pgx expands ANY natively), so no IN
+// chunking is needed. The `ordinal >= 0` guard excludes tombstone rows parked
+// at a negative sentinel by the vector push's slot replacement, mirroring
+// internal/vector's lookupMirrorDocs: a mid-refresh tombstone must never
+// hydrate into a hit carrying a negative ordinal.
+func (v *vectorSearcher) lookupDocs(
+	ctx context.Context, docKeys []string,
+) (map[string]vectorDoc, error) {
+	docs := make(map[string]vectorDoc, len(docKeys))
+	if len(docKeys) == 0 {
+		return docs, nil
+	}
+	rows, err := v.queryExecutor().QueryContext(ctx, `
+SELECT d.doc_key, d.session_id, d.ordinal, d.ordinal_end,
+       d.subordinate OR `+db.SubordinateSessionSQL("s")+`, d.offsets, d.content
+  FROM vector_documents d
+  LEFT JOIN sessions s ON s.id = d.session_id
+ WHERE d.ordinal >= 0 AND d.doc_key = ANY($1)`, docKeys)
+	if err != nil {
+		return nil, fmt.Errorf("looking up search hit documents: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var key, offsets string
+		var doc vectorDoc
+		if err := rows.Scan(&key, &doc.sessionID, &doc.ordinal,
+			&doc.ordinalEnd, &doc.subordinate, &offsets, &doc.content); err != nil {
+			return nil, fmt.Errorf("scanning search hit document: %w", err)
+		}
+		if err := json.Unmarshal([]byte(offsets), &doc.offsets); err != nil {
+			return nil, fmt.Errorf("parsing offsets for search hit %s: %w", key, err)
+		}
+		docs[key] = doc
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating search hit documents: %w", err)
+	}
+	return docs, nil
+}
+
+// ResolveMessageUnits maps each ref to the vector_documents unit containing
+// it, returning a slice parallel to refs; a ref with no containing unit (its
+// message lies outside the embeddable universe, or in a gap between units)
+// yields a zero db.UnitRef. Each ref is a point lookup — greatest unit ordinal
+// <= ref ordinal, then a containment check against ordinal_end — via one
+// prepared statement, so a batch of any size never approaches PG's bind limit.
+// The `ordinal >= 0` guard skips tombstone rows parked at a negative sentinel,
+// so a ref can never resolve into mid-refresh state (parity with
+// internal/vector's ResolveMessageUnits).
+func (v *vectorSearcher) ResolveMessageUnits(
+	ctx context.Context, refs []db.MessageRef,
+) ([]db.UnitRef, error) {
+	out := make([]db.UnitRef, len(refs))
+	if len(refs) == 0 {
+		return out, nil
+	}
+	stmt, err := v.queryExecutor().PrepareContext(ctx, `
+SELECT d.doc_key, d.ordinal, d.ordinal_end,
+       d.subordinate OR `+db.SubordinateSessionSQL("s")+`
+  FROM vector_documents d
+  LEFT JOIN sessions s ON s.id = d.session_id
+ WHERE d.session_id = $1 AND d.ordinal >= 0 AND d.ordinal <= $2
+ ORDER BY d.ordinal DESC LIMIT 1`)
+	if err != nil {
+		return nil, fmt.Errorf("resolve message units: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for i, ref := range refs {
+		var unit db.UnitRef
+		err := stmt.QueryRowContext(ctx, ref.SessionID, ref.Ordinal).Scan(
+			&unit.DocKey, &unit.OrdinalStart, &unit.OrdinalEnd, &unit.Subordinate)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf(
+				"resolve message unit (%s, %d): %w", ref.SessionID, ref.Ordinal, err)
+		}
+		if ref.Ordinal > unit.OrdinalEnd {
+			continue
+		}
+		unit.SessionID = ref.SessionID
+		out[i] = unit
+	}
+	return out, nil
+}
+
+// SetVectorSearcher wires (or, with nil, clears) the PG semantic search
+// backend. Safe to call concurrently with SearchContent/HasSemantic.
+func (s *Store) SetVectorSearcher(searcher db.VectorSearcher) {
+	s.runtimeState().vectorMu.Lock()
+	defer s.runtimeState().vectorMu.Unlock()
+	s.runtimeState().vectorSearcher = searcher
+}
+
+// getVectorSearcher returns the currently wired PG vector searcher, or nil.
+func (s *Store) getVectorSearcher() db.VectorSearcher {
+	s.runtimeState().vectorMu.RLock()
+	defer s.runtimeState().vectorMu.RUnlock()
+	searcher := s.runtimeState().vectorSearcher
+	if v, ok := searcher.(*vectorSearcher); ok && s.readTx != nil {
+		return v.inTx(s.readTx)
+	}
+	return searcher
+}
+
+// SetSemanticUnavailableReason records a human explanation for why semantic
+// search could not be wired (extension missing, no matching generation, stale
+// build), surfaced by semanticUnavailableError. Safe to call concurrently.
+func (s *Store) SetSemanticUnavailableReason(reason string) {
+	s.runtimeState().vectorMu.Lock()
+	defer s.runtimeState().vectorMu.Unlock()
+	s.runtimeState().semanticUnavailableReason = reason
+}
+
+// semanticUnavailableError wraps db.ErrSemanticUnavailable with the recorded
+// reason when one is set, so a caller (SearchContent's semantic/hybrid modes)
+// can explain why semantic search is off; without a reason it returns the
+// bare sentinel.
+func (s *Store) semanticUnavailableError() error {
+	s.runtimeState().vectorMu.RLock()
+	reason := s.runtimeState().semanticUnavailableReason
+	s.runtimeState().vectorMu.RUnlock()
+	if reason == "" {
+		return db.ErrSemanticUnavailable
+	}
+	return db.NewSemanticUnavailableError(reason)
+}
+
+// SemanticReadiness reports the already-negotiated PG semantic capability.
+// PG serve wires a searcher after finding a compatible generation, without
+// measuring archive coverage, so coverage counts remain unavailable.
+func (s *Store) SemanticReadiness(ctx context.Context) (db.SemanticReadiness, error) {
+	_ = ctx
+	s.runtimeState().vectorMu.RLock()
+	searcher := s.runtimeState().vectorSearcher
+	reason := s.runtimeState().semanticUnavailableReason
+	s.runtimeState().vectorMu.RUnlock()
+	if searcher != nil {
+		return db.SemanticReadiness{State: "ready", Reason: "counts_unavailable"}, nil
+	}
+	if reason == "" {
+		reason = "not_configured"
+	}
+	return db.SemanticReadiness{State: "unavailable", Reason: reason}, nil
+}

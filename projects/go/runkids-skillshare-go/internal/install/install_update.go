@@ -1,0 +1,405 @@
+package install
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"skillshare/internal/audit"
+	"skillshare/internal/gitenv"
+)
+
+func handleUpdate(source *Source, destPath string, result *InstallResult, opts InstallOptions) (*InstallResult, error) {
+	result.SkillPath = destPath
+
+	// For git repos without subdir, use git pull for true single-skill repo
+	// installs. Legacy installs of repo-root orchestrators (root SKILL.md plus
+	// child skills) used to be full repository clones; migrate those through the
+	// discovery installer so the root skill becomes SKILL.md-only.
+	pullInPlace := source.IsGit() && !source.HasSubdir() && IsGitRepo(destPath) && checkoutOnBranch(destPath, source.Branch)
+	if pullInPlace && opts.MergeBase != nil {
+		// A merge stages the new version and swaps it in like a reinstall, which
+		// would replace a followed checkout: the user's own clone.
+		if _, followed := opts.SourceFollow.Resolve(destPath); followed {
+			return nil, fmt.Errorf("%s is a linked git checkout; merge upstream changes there with git", destPath)
+		}
+		pullInPlace = false
+	}
+	if pullInPlace {
+		if hasDescendantSkillFile(destPath) {
+			migrated, err := updateRepoRootOrchestrator(source, destPath, result, opts)
+			if migrated || err != nil {
+				return result, err
+			}
+		}
+
+		if opts.DryRun {
+			result.Action = "would update (git pull)"
+			return result, nil
+		}
+
+		unlock, err := LockCheckout(destPath)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+
+		if err := checkFollowedCheckoutClean(destPath, opts); err != nil {
+			return nil, err
+		}
+
+		threshold, err := audit.NormalizeThreshold(opts.AuditThreshold)
+		if err != nil {
+			threshold = audit.DefaultThreshold()
+		}
+		result.AuditThreshold = threshold
+
+		// Pull and audit an isolated candidate. The checkout that tools read
+		// moves only to an approved revision, so nothing unaudited is published
+		// while a question is open, after a block, or if the process dies.
+		// update --force discards local edits, which a pull refuses to merge over. A
+		// followed checkout is the user's own clone and must be clean, so it keeps pulling.
+		_, followed := opts.SourceFollow.Resolve(destPath)
+		discard := opts.Reinstall && !followed
+		candidate, err := StageGitUpdate(destPath, discard, opts.ParseOptions)
+		if err != nil {
+			return nil, fmt.Errorf("failed to stage update: %w", err)
+		}
+		defer candidate.Close()
+		pull := gitPull
+		if discard {
+			pull = gitForcePull
+		}
+		if err := pull(candidate.Path, source.authEnv(), opts.OnProgress); err != nil {
+			return nil, fmt.Errorf("failed to update: %w", err)
+		}
+		afterHash, err := getGitFullHash(candidate.Path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the updated commit: %w", err)
+		}
+
+		var gate *AuditGateResult
+		if opts.SkipAudit {
+			result.AuditSkipped = true
+		} else if afterHash != candidate.BeforeHash {
+			// Checked before the audit, whose block offers --force and
+			// --skip-audit, neither of which lets such a link through.
+			if err := candidate.LinksWithin(); err != nil {
+				return nil, err
+			}
+			acceptRoot, acceptPath := opts.auditAcceptTarget(destPath)
+			gate, err = auditGateFailClosed(AuditGate{
+				SourceDir:   acceptRoot,
+				RepoPath:    candidate.Path,
+				AcceptPath:  acceptPath,
+				BeforeHash:  candidate.BeforeHash,
+				Candidate:   true,
+				Threshold:   threshold,
+				ProjectRoot: opts.AuditProjectRoot,
+				Follow:      opts.SourceFollow,
+				Override:    opts.AuditOverride,
+				Confirm:     opts.auditConfirmFor(destPath),
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := candidate.Publish(afterHash); err != nil {
+			return nil, fmt.Errorf("failed to publish audited update: %w", err)
+		}
+		if gate != nil {
+			result.AuditRiskScore = gate.Audit.RiskScore
+			result.AuditRiskLabel = gate.Audit.RiskLabel
+			if gate.Overridden {
+				result.Warnings = append(result.Warnings, recordAcceptedWarning(opts.SourceDir, destPath, gate.Audit, threshold)...)
+			}
+		}
+
+		// Update centralized metadata timestamp and file hashes.
+		meta, _ := ReadMeta(destPath)
+		if meta == nil {
+			meta = NewMetaFromSource(source)
+		}
+		if hash, err := getGitCommit(destPath); err == nil {
+			meta.Version = hash
+		}
+		meta.Commit, _ = getGitFullHash(destPath)
+		if meta.Subdir != "" {
+			meta.TreeHash = getSubdirTreeHash(destPath, meta.Subdir)
+		}
+		if hashes, hashErr := ComputeFileHashes(destPath, opts.SourceFollow); hashErr == nil {
+			meta.FileHashes = hashes
+		}
+		if err := opts.recordMeta(destPath, meta); err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("failed to write metadata: %v", err))
+		}
+
+		result.Action = "updated"
+		return result, nil
+	}
+
+	// For other cases (e.g., git with subdir), reinstall automatically
+	// --update implies willingness to reinstall when git pull is not possible
+
+	if opts.DryRun {
+		result.Action = "would reinstall from source"
+		return result, nil
+	}
+
+	// Safe update: install to temp first, then swap
+	tempDir, err := os.MkdirTemp("", "skillshare-update-*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temp directory: %w", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	tempDest := filepath.Join(tempDir, "skill")
+
+	// Install to temp location first.
+	// Force is NOT set: tempDest is fresh, so no overwrite needed.
+	// AuditOverride is forwarded so --force can still override the audit gate
+	// without granting overwrite semantics.
+	innerResult, err := Install(source, tempDest, InstallOptions{
+		Name:             opts.Name,
+		Force:            false,
+		AuditOverride:    opts.AuditOverride,
+		AuditConfirm:     opts.AuditConfirm,
+		DryRun:           false,
+		Update:           false,
+		OnProgress:       opts.OnProgress,
+		SkipAudit:        opts.SkipAudit,
+		AuditThreshold:   opts.AuditThreshold,
+		AuditProjectRoot: opts.AuditProjectRoot,
+		AuditAcceptRoot:  opts.SourceDir,
+		AuditAcceptPath:  destPath,
+		skillFileOnly:    isSkillFileOnlyLocalInstall(source, destPath, opts.SourceDir),
+		noBaseline:       true,
+	})
+	if err != nil {
+		// Installation failed - original skill is preserved
+		return nil, err
+	}
+	// Preserve metadata generated during the temp install, then write it against
+	// the real destination after the swap. Writing the temp install directly to
+	// opts.SourceDir would create ../../ temp-path keys for nested skills.
+	updatedMeta := readTempUpdateMeta(tempDir)
+	if updatedMeta != nil {
+		updatedMeta.Locked = source.Locked
+	}
+	entry := opts.MergeBase
+	if entry == nil && source.IsGit() {
+		entry = recordedEntry(destPath, opts.SourceDir)
+	}
+	trimmed, err := keepInstalledShape(entry, source, tempDest)
+	if err != nil {
+		return nil, fmt.Errorf("failed to keep the installed layout: %w", err)
+	}
+	if trimmed && updatedMeta != nil {
+		hashes, err := ComputeFileHashes(tempDest)
+		if err != nil {
+			return nil, fmt.Errorf("failed to hash the new version: %w", err)
+		}
+		updatedMeta.FileHashes = hashes
+	}
+	// A branch or upstream commit that dropped SKILL.md would replace a skill
+	// with a plain folder.
+	if skillFileExists(destPath) && !skillFileExists(tempDest) {
+		return nil, fmt.Errorf("the new version has no SKILL.md; kept the installed skill")
+	}
+	// The repository listing reaches the caller even when the merge leaves this
+	// skill alone, so a sibling added upstream is reported and not absorbed.
+	if innerResult != nil {
+		result.upstream = innerResult.upstream
+	}
+	if opts.MergeBase != nil {
+		changed, err := mergeLocalEdits(opts.MergeBase, destPath, tempDest, opts)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			// Upstream left this skill alone: keep the local files, record the
+			// new version.
+			if updatedMeta != nil {
+				if err := opts.recordMeta(destPath, updatedMeta); err != nil {
+					result.Warnings = append(result.Warnings, fmt.Sprintf("failed to write metadata: %v", err))
+				}
+			}
+			result.Action = "up-to-date"
+			return result, nil
+		}
+	}
+
+	// Propagate audit results and warnings from inner install
+	if innerResult != nil {
+		result.AuditRiskScore = innerResult.AuditRiskScore
+		result.AuditRiskLabel = innerResult.AuditRiskLabel
+		result.AuditSkipped = innerResult.AuditSkipped
+		result.AuditThreshold = innerResult.AuditThreshold
+		result.Warnings = append(result.Warnings, innerResult.Warnings...)
+	}
+
+	// Installation succeeded - now safe to remove original and move new
+	if err := swapStagedIntoSource(opts.SourceDir, tempDest, destPath, opts.SourceFollow); err != nil {
+		return nil, err
+	}
+
+	if updatedMeta != nil {
+		if err := opts.recordMeta(destPath, updatedMeta); err != nil {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("failed to write metadata: %v", err))
+		}
+	}
+
+	result.Action = "reinstalled"
+	if opts.MergeBase != nil {
+		result.Action = "merged"
+	}
+	return result, nil
+}
+
+func readTempUpdateMeta(tempDir string) *SkillMeta {
+	store, err := LoadMetadata(tempDir)
+	if err != nil {
+		return nil
+	}
+	entry := store.Get("skill")
+	if entry == nil {
+		return nil
+	}
+	return &SkillMeta{
+		Source:      entry.Source,
+		Kind:        entry.Kind,
+		Type:        entry.Type,
+		InstalledAt: entry.InstalledAt,
+		RepoURL:     entry.RepoURL,
+		Subdir:      entry.Subdir,
+		Version:     entry.Version,
+		TreeHash:    entry.TreeHash,
+		FileHashes:  entry.FileHashes,
+		Layout:      entry.Layout,
+		Branch:      entry.Branch,
+		Commit:      entry.Commit,
+	}
+}
+
+func hasDescendantSkillFile(root string) bool {
+	found := false
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || found {
+			return nil
+		}
+		if info.IsDir() {
+			if path != root && info.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if info.Name() == "SKILL.md" && filepath.Dir(path) != root {
+			found = true
+		}
+		return nil
+	})
+	return found
+}
+
+func updateRepoRootOrchestrator(source *Source, destPath string, result *InstallResult, opts InstallOptions) (bool, error) {
+	discovery, err := DiscoverFromGitWithProgress(source, opts.OnProgress)
+	if err != nil {
+		return false, fmt.Errorf("failed to discover repository for orchestrator update: %w", err)
+	}
+	defer CleanupDiscovery(discovery)
+
+	rootSkill, ok := repoRootOrchestratorRoot(discovery)
+	if !ok {
+		return false, nil
+	}
+
+	if opts.DryRun {
+		result.Action = "would reinstall root skill"
+		return true, nil
+	}
+
+	tempDir, err := os.MkdirTemp("", "skillshare-update-*")
+	if err != nil {
+		return true, fmt.Errorf("failed to create temp directory: %w", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	tempDest := filepath.Join(tempDir, "skill")
+	innerResult, err := installFromDiscoveryInternal(discovery, rootSkill, tempDest, InstallOptions{
+		Name:             opts.Name,
+		Force:            false,
+		AuditOverride:    opts.AuditOverride,
+		AuditConfirm:     opts.AuditConfirm,
+		DryRun:           false,
+		Update:           false,
+		OnProgress:       opts.OnProgress,
+		SkipAudit:        opts.SkipAudit,
+		AuditThreshold:   opts.AuditThreshold,
+		AuditProjectRoot: opts.AuditProjectRoot,
+		AuditAcceptRoot:  opts.SourceDir,
+		AuditAcceptPath:  destPath,
+	}, false)
+	if err != nil {
+		return true, err
+	}
+	if innerResult != nil {
+		result.AuditRiskScore = innerResult.AuditRiskScore
+		result.AuditRiskLabel = innerResult.AuditRiskLabel
+		result.AuditSkipped = innerResult.AuditSkipped
+		result.AuditThreshold = innerResult.AuditThreshold
+		result.Warnings = append(result.Warnings, innerResult.Warnings...)
+	}
+
+	if err := swapStagedIntoSource(opts.SourceDir, tempDest, destPath, opts.SourceFollow); err != nil {
+		return true, err
+	}
+
+	if paths, ok := discovery.upstreamPaths(); ok {
+		result.upstream = &upstreamListing{source: discovery.Source, paths: paths}
+	}
+	fullSource, fullSubdir := discoveredSkillSourceParts(discovery, rootSkill)
+	if err := writeDiscoveredSkillMetadata(discovery, rootSkill, destPath, opts.SourceDir, fullSource, fullSubdir, opts.SourceFollow); err != nil {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("failed to write metadata: %v", err))
+	}
+
+	result.Action = "reinstalled"
+	return true, nil
+}
+
+func repoRootOrchestratorRoot(discovery *DiscoveryResult) (SkillInfo, bool) {
+	if discovery == nil || discovery.Source == nil || discovery.Source.HasSubdir() {
+		return SkillInfo{}, false
+	}
+	for _, skill := range discovery.Skills {
+		if skill.Path == "." && descendantSkillPaths(discovery, skill) != nil {
+			return skill, true
+		}
+	}
+	return SkillInfo{}, false
+}
+
+// checkoutOnBranch reports whether a pull keeps a checkout on branch. An empty
+// branch is the remote default the clone tracks, and a commit pin is checked
+// out detached on purpose; any other branch needs a fresh clone.
+func checkoutOnBranch(repoPath, branch string) bool {
+	if branch == "" || IsCommitSHA(branch) {
+		return true
+	}
+	current, err := currentBranch(repoPath)
+	return err == nil && current == branch
+}
+
+// currentBranch returns the branch repoPath has checked out, or "HEAD" when
+// it is detached. It reads the full ref: a tag of the same name makes the
+// short forms print "heads/<branch>".
+func currentBranch(repoPath string) (string, error) {
+	out, err := gitenv.Command("-C", repoPath, "symbolic-ref", "-q", "HEAD").Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "HEAD", nil
+	}
+	return strings.TrimPrefix(strings.TrimSpace(string(out)), "refs/heads/"), err
+}

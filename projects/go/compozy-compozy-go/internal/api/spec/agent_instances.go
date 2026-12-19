@@ -1,0 +1,250 @@
+package spec
+
+import (
+	"strings"
+
+	"github.com/compozy/compozy/internal/api/contract"
+)
+
+func agentInstanceOperations() []OperationSpec {
+	operations := append(agentInstanceCheckOperations(), agentInstanceCatalogOperations()...)
+	operations = append(operations, agentInstanceProposalOperations()...)
+	operations = append(operations, agentInstanceDetailOperations()...)
+	operations = append(operations, agentSkillReviewOperations()...)
+	operations = append(operations, agentSkillInstallConflictOperations()...)
+	for i := range operations {
+		operations[i].AppAccess = AppAccessDenied
+		operations[i].Tags = []string{specAgentsKey}
+		operations[i].Transports = []Transport{TransportHTTP, TransportUDS}
+		operations[i].Parameters = agentInstanceProfileParameters(operations[i])
+		operations[i].Responses = append(operations[i].Responses, ResponseSpec{
+			Status: 400, Description: "Invalid profile selection", Body: contract.ProfileErrorPayload{},
+		})
+		for _, status := range []int{403, 404, 409, 422, 429, 500, 503} {
+			description := "Request failed"
+			if operations[i].OperationID == "unarchiveAgentInstance" && status == 409 {
+				description = "Another live instance occupies the same profile, agent and workspace " +
+					"(agent_instance_conflict), or activation is blocked."
+			}
+			operations[i].Responses = append(
+				operations[i].Responses,
+				ResponseSpec{Status: status, Description: description, Body: contract.ErrorPayload{}},
+			)
+		}
+	}
+	return operations
+}
+
+// agentInstanceProfileParameters offers the owner-labeled aggregate on instance reads.
+// Writes, agent activity, and skill reviews belong to one profile and offer the selector only.
+func agentInstanceProfileParameters(operation OperationSpec) []ParameterSpec {
+	if operation.Method == httpMethodGet && strings.HasPrefix(operation.Path, "/api/agent-instances") {
+		return withProfileScope(operation.Parameters...)
+	}
+	return withProfileSelector(operation.Parameters...)
+}
+
+func agentInstanceCheckOperations() []OperationSpec {
+	return []OperationSpec{
+		{
+			Method:      httpMethodGet,
+			Path:        "/api/agent-instances/{id}/occurrences/{occurrence}",
+			OperationID: "getAgentInstanceOccurrence",
+			Summary:     "Read an instance check occurrence",
+			Parameters:  []ParameterSpec{pathParam("id", "Instance ID"), pathParam("occurrence", "Occurrence ID")},
+			Responses: []ResponseSpec{
+				{Status: 200, Description: "Occurrence", Body: contract.AgentInstanceOccurrenceResponse{}},
+			},
+		},
+		{
+			Method:      httpMethodPatch,
+			Path:        "/api/agent-instances/{id}",
+			OperationID: "updateAgentInstance",
+			Summary:     "Update instance checks or operator-owned daily spend limits",
+			Parameters:  []ParameterSpec{pathParam("id", "Instance ID")},
+			RequestBody: contract.AgentInstanceUpdateRequest{},
+			Responses:   []ResponseSpec{{Status: 200, Description: "Updated", Body: contract.AgentInstanceResponse{}}},
+		},
+		{
+			Method:      httpMethodPost,
+			Path:        "/api/agent-instances/{id}/check",
+			OperationID: "checkAgentInstance",
+			Summary:     "Run a check, inspect gates or preview read-only tools",
+			Parameters:  []ParameterSpec{pathParam("id", "Instance ID")},
+			RequestBody: contract.AgentInstanceCheckRequest{},
+			Responses: []ResponseSpec{
+				{Status: 200, Description: "Gate or dry-run result", Body: contract.AgentInstanceCheckResponse{}},
+				{Status: 202, Description: "Check or preview admitted", Body: contract.AgentInstanceCheckResponse{}},
+			},
+		},
+		{
+			Method:      httpMethodPost,
+			Path:        "/api/agents/activity",
+			OperationID: "batchAgentActivity",
+			Summary:     "Read activity for up to 100 agent and workspace selections in request order",
+			RequestBody: contract.AgentActivityBatchRequest{},
+			Responses: []ResponseSpec{
+				{
+					Status:      200,
+					Description: "Scoped activities in request order",
+					Body:        contract.AgentActivityBatchResponse{},
+				},
+			},
+		},
+		{
+			Method:      httpMethodGet,
+			Path:        "/api/agents/{name}/activity",
+			OperationID: "getAgentActivity",
+			Summary:     "Read agent activity across authorized workspaces",
+			Parameters: []ParameterSpec{
+				pathParam("name", "Agent name"),
+				intQueryParam("days", "Number of days, from 1 to 365; defaults to 30"),
+			},
+			Responses: []ResponseSpec{
+				{Status: 200, Description: "Scoped activity", Body: contract.AgentActivityResponse{}},
+			},
+		},
+	}
+}
+
+func agentInstanceCatalogOperations() []OperationSpec {
+	return []OperationSpec{
+		{
+			Method:      httpMethodPost,
+			Path:        "/api/agent-instances",
+			OperationID: "createAgentInstance",
+			Summary:     "Create an always-on agent instance",
+			RequestBody: contract.AgentInstanceCreateRequest{},
+			Responses: []ResponseSpec{
+				{Status: 201, Description: "Created", Body: contract.AgentInstanceResponse{}},
+				{Status: 200, Description: "Existing instance", Body: contract.AgentInstanceResponse{}},
+			},
+		},
+		{
+			Method:      httpMethodGet,
+			Path:        "/api/agent-instances",
+			OperationID: "listAgentInstances",
+			Summary:     "List agent instances",
+			Parameters: []ParameterSpec{
+				queryParam("workspace", "Workspace reference", false),
+				queryParam("all_workspaces", "Include all workspaces", false),
+				queryParam("peers", "Read reachable peers without private instance details", false),
+				queryParam("agent", "Agent name", false),
+				queryParam("state", "Instance state. Use archived for archived instances only.", false),
+				queryParam("cursor", "Pagination cursor", false),
+				queryParam("limit", "Page size", false),
+			},
+			Responses: []ResponseSpec{
+				{
+					Status:      200,
+					Body:        contract.AgentInstanceListResponse{},
+					Description: "Instance list or reachable peers. An authorization-filtered empty peer list may include peers_note.",
+				},
+			},
+		},
+		{
+			Method:      httpMethodPost,
+			Path:        "/api/agent-instances/adopt",
+			OperationID: "adoptAgentInstance",
+			Summary:     "Adopt a root session as an instance",
+			RequestBody: contract.AgentInstanceAdoptRequest{},
+			Responses:   []ResponseSpec{{Status: 201, Description: "Created", Body: contract.AgentInstanceResponse{}}},
+		},
+	}
+}
+
+func agentInstanceProposalOperations() []OperationSpec {
+	var operations []OperationSpec
+	for _, proposal := range []struct {
+		verb, summary     string
+		request, response any
+	}{
+		{"pick", "Pick an instance proposal", contract.AgentInstancePickRequest{}, contract.AgentInstancePickResponse{}},
+		{
+			specDismissKey, "Dismiss an instance proposal",
+			contract.AgentInstancePickRequest{}, contract.AgentInstanceDispositionResponse{},
+		},
+		{
+			"snooze", "Snooze an instance proposal until a future RFC3339 time within 90 days",
+			contract.AgentInstanceSnoozeRequest{}, contract.AgentInstanceDispositionResponse{},
+		},
+		{
+			"unsnooze", "Clear an instance proposal snooze",
+			contract.AgentInstancePickRequest{}, contract.AgentInstanceUnsnoozeResponse{},
+		},
+	} {
+		operations = append(operations, OperationSpec{
+			Method: httpMethodPost, Path: "/api/agent-instances/{id}/reports/{report_id}/" + proposal.verb,
+			OperationID: proposal.verb + "AgentInstanceProposal", Summary: proposal.summary,
+			Parameters:  []ParameterSpec{pathParam("id", "Instance ID"), pathParam("report_id", "Report ID")},
+			RequestBody: proposal.request,
+			Responses:   []ResponseSpec{{Status: 200, Description: "OK", Body: proposal.response}},
+		})
+	}
+	return operations
+}
+
+func agentInstanceDetailOperations() []OperationSpec {
+	var operations []OperationSpec
+	for _, verb := range []struct{ method, path, id, summary string }{
+		{httpMethodGet, "", "getAgentInstance", "Get an agent instance"},
+		{httpMethodPost, "/pause", "pauseAgentInstance", "Pause an agent instance"},
+		{httpMethodPost, "/resume", "resumeAgentInstance", "Resume an agent instance"},
+		{httpMethodPost, "/ensure-main", "ensureAgentInstanceMain", "Ensure the main session exists"},
+		{httpMethodDelete, "", "archiveAgentInstance", "Archive an agent instance and its main session"},
+		{httpMethodPost, "/unarchive", "unarchiveAgentInstance", "Restore an agent instance and its main session"},
+		{httpMethodGet, "/reports", "listAgentInstanceReports", "List durable instance reports"},
+		{httpMethodGet, agentInstanceAwaySuffix, "getAgentInstanceAway", "Read the operator's instance away digest"},
+		{httpMethodPost, agentInstanceAwaySuffix, "markAgentInstanceSeen", "Mark the instance seen by the local operator"},
+		{httpMethodGet, "/check-ins", "listAgentInstanceCheckIns", "List instance wake events"},
+	} {
+		operation := OperationSpec{
+			Method:      verb.method,
+			Path:        "/api/agent-instances/{id}" + verb.path,
+			OperationID: verb.id,
+			Summary:     verb.summary,
+			Parameters:  []ParameterSpec{pathParam("id", "Instance ID")},
+			Responses:   []ResponseSpec{{Status: 200, Description: "OK", Body: contract.AgentInstanceResponse{}}},
+		}
+		if verb.method == httpMethodDelete {
+			operation.Responses = []ResponseSpec{{Status: 204, Description: "Archived"}}
+		}
+		if verb.path == "/reports" {
+			operation.Parameters = append(
+				operation.Parameters,
+				queryParam("state", "Filter by pending, reserved, delivered, or indeterminate", false),
+				queryParam("cursor", "Pagination cursor", false),
+				queryParam("limit", "Page size", false),
+			)
+			operation.Responses = []ResponseSpec{
+				{Status: 200, Description: "OK", Body: contract.AgentInstanceReportsResponse{}},
+			}
+		}
+
+		if verb.path == agentInstanceAwaySuffix {
+			var body any = contract.AgentInstanceAwayResponse{}
+			if verb.method == httpMethodPost {
+				body = contract.AgentInstanceSeenResponse{}
+			}
+			operation.Responses = []ResponseSpec{{Status: 200, Description: "OK", Body: body}}
+		}
+		if verb.path == "/check-ins" {
+			operation.Parameters = append(
+				operation.Parameters,
+				queryParam("cursor", "Pagination cursor", false),
+				intQueryParam("limit", "Page size from 1 to 100; defaults to 50"),
+			)
+			operation.Responses = []ResponseSpec{
+				{
+					Status:      200,
+					Description: "Wake events, empty when instance wakes are unavailable",
+					Body:        contract.AgentInstanceCheckInsResponse{},
+				},
+			}
+		}
+		operations = append(operations, operation)
+	}
+	return operations
+}
+
+const agentInstanceAwaySuffix = "/away"

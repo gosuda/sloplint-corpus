@@ -1,0 +1,408 @@
+//go:build integration
+
+package storage
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/omnara-ai/omnara/internal/secrets"
+	"github.com/omnara-ai/omnara/internal/storage/executionstore"
+	"github.com/omnara-ai/omnara/internal/storage/identitystore"
+	"github.com/omnara-ai/omnara/internal/storage/modelstore"
+	"github.com/omnara-ai/omnara/internal/storage/orglifecycle"
+	"github.com/omnara-ai/omnara/internal/storage/secretstore"
+	"github.com/omnara-ai/omnara/internal/storage/storeerr"
+	"github.com/omnara-ai/omnara/internal/testutil/integrationdb"
+	"github.com/stretchr/testify/require"
+)
+
+func mustCompleteDefaultModelProviderProvisioning(
+	t *testing.T,
+	ctx context.Context,
+	store *Store,
+	orgID uuid.UUID,
+	template modelstore.DefaultModelProviderTemplate,
+	credentialValue string,
+) {
+	t.Helper()
+	claim, found, err := store.Organizations().ClaimDefaultModelProviderProvisioningForOrganization(ctx, orgID)
+	require.NoError(t, err, "claim default model provider provisioning")
+	require.True(t, found, "claim default model provider provisioning")
+	require.Equal(t, orgID, claim.OrgID, "claimed provisioning = %+v", claim)
+	require.NoError(t, store.Organizations().CompleteDefaultModelProviderProvisioning(
+		ctx,
+		orglifecycle.CompleteDefaultModelProviderProvisioningInput{
+			Claim:           claim,
+			Template:        template,
+			CredentialValue: credentialValue,
+		},
+	), "complete default model provider provisioning")
+}
+
+func TestDefaultModelProviderProvisioningClaimsAreFenced(t *testing.T) {
+	ctx := context.Background()
+	pool := openIntegrationDB(t, ctx)
+	defer pool.Close()
+	store := newSecretIntegrationStore(pool)
+	user := mustCreateIdentityUser(t, ctx, store, "provider-claim@example.com", "Provider Claim Owner")
+	template := testProvisioningTemplate()
+	created, err := store.Organizations().CreateOrgForUser(ctx, orglifecycle.CreateOrgForUserInput{
+		UserID: user.ID, Name: "Provider Claim Org", IdempotencyKey: "provider-claim-org",
+		ProvisionDefaultModelProvider: true,
+	})
+	require.NoError(t, err, "create organization")
+	claim, found, err := store.Organizations().ClaimDefaultModelProviderProvisioningForOrganization(ctx, created.Org.ID)
+	require.NoError(t, err, "claim provisioning")
+	require.True(t, found, "claim provisioning")
+	if claim.OrgID != created.Org.ID || claim.CreatorUserID != user.ID || claim.Attempt != 1 {
+		t.Fatalf("unexpected claim: %+v", claim)
+	}
+	if _, found, err := store.Organizations().ClaimDefaultModelProviderProvisioning(ctx); err != nil || found {
+		t.Fatalf("concurrent claim: found=%t err=%v", found, err)
+	}
+	_, err = pool.Exec(ctx, `
+		UPDATE default_model_provider_provisioning_jobs
+		SET claim_expires_at = statement_timestamp() - interval '1 second'
+		WHERE organization_id = $1
+	`, created.Org.ID)
+	require.NoError(t, err, "expire provisioning claim")
+	expiredClaim, found, err := store.Organizations().ClaimDefaultModelProviderProvisioning(ctx)
+	require.NoError(t, err, "reclaim expired provisioning")
+	require.True(t, found, "reclaim expired provisioning")
+	if expiredClaim.Attempt != 2 || expiredClaim.ClaimToken == claim.ClaimToken {
+		t.Fatalf("expired claim = %+v, want attempt 2 with a new token", expiredClaim)
+	}
+	require.ErrorIs(t, store.Organizations().CompleteDefaultModelProviderProvisioning(
+		ctx,
+		orglifecycle.CompleteDefaultModelProviderProvisioningInput{
+			Claim:           claim,
+			Template:        template,
+			CredentialValue: "stale-credential",
+		},
+	), storeerr.ErrStateTransitionConflict, "expired claim completion error")
+	require.NoError(t, store.Organizations().RetryDefaultModelProviderProvisioning(
+		ctx,
+		orglifecycle.RetryDefaultModelProviderProvisioningInput{Claim: expiredClaim, Delay: time.Second},
+	), "schedule retry")
+	if _, found, err := store.Organizations().ClaimDefaultModelProviderProvisioning(ctx); err != nil || found {
+		t.Fatalf("claim before retry is due: found=%t err=%v", found, err)
+	}
+	_, err = pool.Exec(ctx, `
+		UPDATE default_model_provider_provisioning_jobs
+		SET next_attempt_at = statement_timestamp()
+		WHERE organization_id = $1
+	`, created.Org.ID)
+	require.NoError(t, err, "make retry due")
+	retryClaim, found, err := store.Organizations().ClaimDefaultModelProviderProvisioning(ctx)
+	require.NoError(t, err, "claim retry")
+	require.True(t, found, "claim retry")
+	if retryClaim.Attempt != 3 || retryClaim.ClaimToken == expiredClaim.ClaimToken {
+		t.Fatalf("retry claim = %+v, want attempt 3 with a new token", retryClaim)
+	}
+	require.ErrorIs(t, store.Organizations().CompleteDefaultModelProviderProvisioning(
+		ctx,
+		orglifecycle.CompleteDefaultModelProviderProvisioningInput{
+			Claim:           expiredClaim,
+			Template:        template,
+			CredentialValue: "stale-credential",
+		},
+	), storeerr.ErrStateTransitionConflict, "stale claim completion error")
+	require.NoError(t, store.Organizations().CompleteDefaultModelProviderProvisioning(
+		ctx,
+		orglifecycle.CompleteDefaultModelProviderProvisioningInput{
+			Claim:           retryClaim,
+			Template:        template,
+			CredentialValue: "current-credential",
+		},
+	), "complete current claim")
+	if _, found, err := store.Organizations().ClaimDefaultModelProviderProvisioning(ctx); err != nil || found {
+		t.Fatalf("claim completed job: found=%t err=%v", found, err)
+	}
+}
+
+func TestDefaultModelProviderProvisioningDoesNotClaimConfiguredSecretName(t *testing.T) {
+	ctx := context.Background()
+	pool := openIntegrationDB(t, ctx)
+	defer pool.Close()
+	store := newSecretIntegrationStore(pool)
+	user := mustCreateIdentityUser(t, ctx, store, "provider-secret-name@example.com", "Provider Secret Owner")
+	template := testProvisioningTemplate()
+	template.CredentialSecretName = strings.Repeat("界", 64)
+	created, err := store.Organizations().CreateOrgForUser(ctx, orglifecycle.CreateOrgForUserInput{
+		UserID: user.ID, Name: "Provider Secret Org", IdempotencyKey: "provider-secret-org",
+		ProvisionDefaultModelProvider: true,
+	})
+	require.NoError(t, err, "create organization")
+	_, _, err = store.Secrets().CreateSecret(ctx, secretstore.CreateSecretInput{
+		OrgID: created.Org.ID, OwnerKind: secretstore.SecretOwnerOrg,
+		Name: template.CredentialSecretName, Material: secrets.GenericMaterial{Value: "tenant-value"},
+		Actor: identitystore.NewUserPrincipal(user.ID),
+	})
+	require.NoError(t, err, "create tenant secret")
+	mustCompleteDefaultModelProviderProvisioning(t, ctx, store, created.Org.ID, template, "cluster-value")
+	provider, err := store.Models().GetModelProviderConfigByName(ctx, created.Org.ID, template.Name)
+	require.NoError(t, err, "get default provider")
+	credential, err := store.Secrets().GetSecret(ctx, created.Org.ID, provider.CredentialSecretID)
+	require.NoError(t, err, "get default provider credential")
+	require.True(t, strings.HasPrefix(credential.Name, strings.Repeat("界", 41)+"-"),
+		"credential name = %q, want generated suffix", credential.Name)
+	require.Len(t, []rune(credential.Name), 64, "credential name = %q, want generated suffix", credential.Name)
+}
+
+func TestDeleteOrganizationDeletesDefaultModelProviderProvisioning(t *testing.T) {
+	ctx := context.Background()
+	pool := openIntegrationDB(t, ctx)
+	defer pool.Close()
+	store := newSecretIntegrationStore(pool)
+	user := mustCreateIdentityUser(t, ctx, store, "provider-delete@example.com", "Provider Delete Owner")
+	created, err := store.Organizations().CreateOrgForUser(ctx, orglifecycle.CreateOrgForUserInput{
+		UserID: user.ID, Name: "Provider Delete Org", IdempotencyKey: "provider-delete-org",
+		ProvisionDefaultModelProvider: true,
+	})
+	require.NoError(t, err, "create organization")
+	_, err = store.Organizations().DeleteOrganization(ctx, created.Org.ID, identitystore.NewUserPrincipal(user.ID))
+	require.NoError(t, err, "delete organization")
+	var jobCount int
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT count(*)::int
+		FROM default_model_provider_provisioning_jobs
+		WHERE organization_id = $1
+	`, created.Org.ID).Scan(&jobCount), "count provisioning jobs")
+	require.Equal(t, 0, jobCount, "provisioning jobs after organization deletion")
+}
+
+func TestDefaultModelProviderProvisioningWaitingBehindProjectDeletionCreatesNothing(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool := openIntegrationDB(t, ctx)
+	store := newSecretIntegrationStore(pool)
+	user := mustCreateIdentityUser(t, ctx, store, "provider-project-delete@example.com", "Provider Project Owner")
+	created, err := store.Organizations().CreateOrgForUser(ctx, orglifecycle.CreateOrgForUserInput{
+		UserID: user.ID, Name: "Provider Project Delete", IdempotencyKey: "provider-project-delete",
+		ProvisionDefaultModelProvider: true,
+	})
+	require.NoError(t, err, "create organization")
+	claim, found, err := store.Organizations().ClaimDefaultModelProviderProvisioningForOrganization(ctx, created.Org.ID)
+	require.NoError(t, err, "claim provisioning")
+	require.True(t, found, "claim provisioning")
+	actor, err := executionstore.OmnaraActorParams(created.Org.ID, userPrincipal(user.ID))
+	require.NoError(t, err, "build project deletion actor")
+	controlTx := integrationdb.BeginTx(t, ctx, pool)
+	var membershipProjectID uuid.UUID
+	require.NoError(t, controlTx.QueryRow(ctx, `
+		SELECT project_id
+		FROM project_memberships
+		WHERE org_id = $1 AND project_id = $2
+		LIMIT 1
+		FOR UPDATE
+	`, created.Org.ID, created.Project.ID).Scan(&membershipProjectID), "lock default project membership")
+	deleteDone := integrationdb.RunAsyncError(func() error {
+		_, deleteErr := store.Organizations().DeleteProjectOnceForIntegration(ctx, created.Org.ID, created.Project.ID,
+			actor)
+		return deleteErr
+	})
+	integrationdb.WaitForNamedLockWaiters(t, ctx, pool, "DeleteProjectMemberships", 1)
+	completeDone := integrationdb.RunAsyncError(func() error {
+		return store.Organizations().CompleteDefaultModelProviderProvisioning(
+			ctx,
+			orglifecycle.CompleteDefaultModelProviderProvisioningInput{
+				Claim:           claim,
+				Template:        testProvisioningTemplate(),
+				CredentialValue: "must-not-be-stored",
+			},
+		)
+	})
+	integrationdb.WaitForNamedLockWaiters(t, ctx, pool, "LockProjectLifecycleShared", 1)
+	require.NoError(t, controlTx.Commit(ctx), "release project deletion control transaction")
+	require.NoError(t, integrationdb.Await(t, deleteDone, "project deletion"), "delete project")
+	require.ErrorIs(t, integrationdb.Await(t, completeDone, "provider provisioning"),
+		orglifecycle.ErrDefaultModelProviderProvisioningSuperseded, "complete provisioning after project deletion error")
+	var providerCount, secretCount, jobCount int
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT
+			(SELECT count(*)::integer FROM model_provider_configs WHERE org_id = $1),
+			(SELECT count(*)::integer FROM secrets WHERE org_id = $1),
+			(SELECT count(*)::integer FROM default_model_provider_provisioning_jobs WHERE organization_id = $1)
+	`, created.Org.ID).Scan(&providerCount, &secretCount, &jobCount), "load provisioning state after project deletion")
+	require.Equal(t, 0, providerCount, "provisioning state after project deletion")
+	require.Equal(t, 0, secretCount, "provisioning state after project deletion")
+	require.Equal(t, 0, jobCount, "provisioning state after project deletion")
+}
+
+func TestCreatorAccountDeletionPreservesDefaultModelProviderProvisioning(t *testing.T) {
+	ctx := context.Background()
+	pool := openIntegrationDB(t, ctx)
+	defer pool.Close()
+	store := newSecretIntegrationStore(pool)
+	creator := mustCreateIdentityUser(t, ctx, store, "provider-creator@example.com", "Provider Creator")
+	coOwner := mustCreateIdentityUser(t, ctx, store, "provider-co-owner@example.com", "Provider Co-owner")
+	template := testProvisioningTemplate()
+	created, err := store.Organizations().CreateOrgForUser(ctx, orglifecycle.CreateOrgForUserInput{
+		UserID: creator.ID, Name: "Provider Creator Org", IdempotencyKey: "provider-creator-org",
+		ProvisionDefaultModelProvider: true,
+	})
+	require.NoError(t, err, "create organization")
+	_, err = store.Identity().AddOrgMembership(ctx, identitystore.AddOrgMembershipInput{
+		OrgID: created.Org.ID, UserID: coOwner.ID, Role: "owner",
+	})
+	require.NoError(t, err, "add co-owner")
+	require.NoError(t, store.Identity().DeleteUserAccount(ctx, creator.ID), "delete creator account")
+	var jobCount int
+	require.NoError(t, pool.QueryRow(ctx, `
+		SELECT count(*)::int
+		FROM default_model_provider_provisioning_jobs
+		WHERE organization_id = $1 AND creator_user_id = $2
+	`, created.Org.ID, creator.ID).Scan(&jobCount), "count provisioning jobs")
+	require.Equal(t, 1, jobCount, "provisioning jobs after creator deletion")
+	mustCompleteDefaultModelProviderProvisioning(t, ctx, store, created.Org.ID, template, "cluster-value")
+}
+
+func newAssistantOrg(t *testing.T) (*Store, uuid.UUID, identitystore.CreateOrgForUserRecord) {
+	t.Helper()
+	ctx := t.Context()
+	store := newSecretIntegrationStore(openIntegrationDB(t, ctx))
+	creator := mustCreateIdentityUser(t, ctx, store, "assistant@example.com", "Creator")
+	created, err := store.Organizations().CreateOrgForUser(ctx, orglifecycle.CreateOrgForUserInput{
+		UserID: creator.ID, Name: "Assistant", ProvisionDefaultModelProvider: true,
+	})
+	require.NoError(t, err)
+	return store, creator.ID, created
+}
+
+func TestDefaultAssistantModelSelection(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"preferred", "fallback", "no-tools"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			store, userID, created := newAssistantOrg(t)
+			orgID, projectID := created.Org.ID, created.Project.ID
+			orgs := store.Organizations()
+			template := testProvisioningTemplate()
+			preferred := template.Models[0]
+			preferred.Name, preferred.ProviderModelSlug = "preferred-model", "example/preferred"
+			template.Models = append(template.Models, preferred)
+			template.AssistantModel = preferred.Name
+			template.Models[0].SupportsTools = new(scenario != "no-tools")
+			mustCompleteDefaultModelProviderProvisioning(t, ctx, store, orgID, template, "test-credential")
+			wantModel := preferred.Name
+			if scenario != "preferred" {
+				_, err := store.pool.Exec(ctx, `
+					UPDATE project_model_grants g SET supports_tools=false
+					FROM configured_models m WHERE m.id = g.configured_model_id AND g.project_id = $1 AND m.name = $2
+				`, projectID, preferred.Name)
+				require.NoError(t, err)
+				wantModel = template.Models[0].Name
+			}
+			require.NoError(t, orgs.SetupDefaultAssistant(ctx, orgID, userID, template))
+			member, err := orgs.GetCurrentOrgMembership(ctx, userPrincipal(userID), orgID)
+			require.NoError(t, err)
+			if scenario == "no-tools" {
+				require.Nil(t, member.Assistant)
+				require.False(t, member.AssistantSetupPending)
+				return
+			}
+			require.NotNil(t, member.Assistant)
+			require.Equal(t, projectID, member.Assistant.ProjectID)
+			agent, err := store.Execution().GetAgentInProject(ctx, projectID, member.Assistant.AgentID)
+			require.NoError(t, err)
+			require.Equal(t, wantModel, agent.Model.Name)
+		})
+	}
+}
+
+func assistantBrowserPrincipal(t *testing.T, store *Store, userID uuid.UUID) identitystore.PrincipalRecord {
+	t.Helper()
+	ctx := t.Context()
+	token := uuid.NewString()
+	_, err := store.Identity().CreateBrowserSession(ctx, identitystore.CreateBrowserSessionInput{
+		UserID: userID, Token: token, CSRFToken: uuid.NewString(), TTL: time.Hour,
+	})
+	require.NoError(t, err)
+	principal, _, err := store.Identity().AuthenticateBrowserSession(ctx, token)
+	require.NoError(t, err)
+	return principal
+}
+
+func runAssistantDuringRoleChange(t *testing.T, store *Store, orgID, userID uuid.UUID, run func() error) {
+	t.Helper()
+	ctx := t.Context()
+	coOwner := mustCreateIdentityUser(t, ctx, store, "co-owner@example.com", "Co-owner")
+	_, err := store.Identity().AddOrgMembership(ctx, identitystore.AddOrgMembershipInput{
+		OrgID: orgID, UserID: coOwner.ID, Role: "owner",
+	})
+	require.NoError(t, err)
+	principal := assistantBrowserPrincipal(t, store, coOwner.ID)
+	control := integrationdb.BeginTx(t, ctx, store.pool)
+	_, err = control.Exec(ctx, "SELECT id FROM orgs WHERE id=$1 FOR UPDATE", orgID)
+	require.NoError(t, err)
+	role := integrationdb.RunAsyncError(func() error {
+		_, err := store.Identity().UpdateOrgMemberRole(ctx, identitystore.UpdateOrgMemberRoleInput{
+			OrgID: orgID, UserID: userID, ActorPrincipal: principal, Role: "admin",
+		})
+		return err
+	})
+	integrationdb.WaitForNamedLockWaiters(t, ctx, store.pool, "LockOrg", 1)
+	assistant := integrationdb.RunAsyncError(run)
+	integrationdb.WaitForNamedLockWaiters(t, ctx, store.pool, "LockUserForKeyShare", 1)
+	_, err = control.Exec(ctx, `SELECT user_id FROM org_memberships
+		WHERE org_id=$1 AND user_id=$2 FOR UPDATE NOWAIT`, orgID, userID)
+	require.NoError(t, err, "the assistant must wait for the user before locking their membership")
+	require.NoError(t, control.Commit(ctx))
+	require.NoError(t, integrationdb.Await(t, role, "change member role"))
+	require.NoError(t, integrationdb.Await(t, assistant, "create assistant"))
+}
+
+func TestDefaultAssistantPreservesManualAssignment(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store, userID, created := newAssistantOrg(t)
+	orgID, projectID := created.Org.ID, created.Project.ID
+	orgs := store.Organizations()
+	principal := assistantBrowserPrincipal(t, store, userID)
+	member, err := orgs.GetCurrentOrgMembership(ctx, principal, orgID)
+	require.NoError(t, err)
+	require.True(t, member.AssistantSetupPending)
+	template := testProvisioningTemplate()
+	mustCompleteDefaultModelProviderProvisioning(t, ctx, store, orgID, template, "test-credential")
+
+	var modelID uuid.UUID
+	require.NoError(t, store.pool.QueryRow(ctx, "SELECT id FROM configured_models").Scan(&modelID))
+	var manual orglifecycle.MemberAssistant
+	runAssistantDuringRoleChange(t, store, orgID, userID, func() error {
+		var err error
+		manual, err = orgs.CreateAssistantAgent(ctx, orglifecycle.CreateAssistantAgentInput{
+			Principal: principal, OrgID: orgID, ProjectID: projectID, ModelID: modelID,
+		})
+		return err
+	})
+	require.NoError(t, orgs.SetupDefaultAssistant(ctx, orgID, userID, template))
+	member, err = orgs.GetCurrentOrgMembership(ctx, principal, orgID)
+	require.NoError(t, err)
+	require.Equal(t, &manual, member.Assistant)
+
+	_, _, err = store.Execution().ArchiveAgent(ctx, projectID, manual.AgentID, principal)
+	require.NoError(t, err)
+	require.NoError(t, orgs.SetupDefaultAssistant(ctx, orgID, userID, template))
+	member, err = orgs.GetCurrentOrgMembership(ctx, principal, orgID)
+	require.NoError(t, err)
+	require.Nil(t, member.Assistant)
+}
+
+func testProvisioningTemplate() modelstore.DefaultModelProviderTemplate {
+	return modelstore.DefaultModelProviderTemplate{
+		Provisioner:          "test",
+		Name:                 "default-provider",
+		CredentialSecretName: "default-provider-key",
+		APIFormat:            "openai-chat-completions",
+		BaseURL:              "https://models.example.test/v1",
+		Models: []modelstore.DefaultConfiguredModelTemplate{{
+			Name: "default-model", ProviderModelSlug: "example/default",
+			ContextWindowTokens: 8192, MaxOutputTokens: new(1024),
+		}},
+	}
+}

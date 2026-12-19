@@ -1,0 +1,216 @@
+package objects_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/MontFerret/ferret/v2/pkg/runtime"
+
+	. "github.com/smartystreets/goconvey/convey"
+
+	"github.com/MontFerret/ferret/v2/pkg/stdlib/objects"
+)
+
+func TestKeepKeys(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("When not enough arguments)", t, func() {
+		// there is no object
+		obj, err := objects.KeepKeys(callCtx)
+
+		So(err, ShouldBeError)
+		So(obj, ShouldEqual, runtime.None)
+
+		// there are no keys
+		obj, err = objects.KeepKeys(callCtx, runtime.NewObject())
+
+		So(err, ShouldBeError)
+		So(obj, ShouldEqual, runtime.None)
+	})
+
+	Convey("When first argument isn't object", t, func() {
+		obj, err := objects.KeepKeys(callCtx, runtime.NewInt(0))
+
+		So(err, ShouldBeError)
+		So(obj, ShouldEqual, runtime.None)
+	})
+
+	Convey("When wrong keys arguments", t, func() {
+		obj, err := objects.KeepKeys(callCtx, runtime.NewObject(), runtime.NewInt(0))
+
+		So(err, ShouldBeError)
+		So(obj, ShouldEqual, runtime.None)
+
+		// looks like a valid case
+		// but there is another argument besides an array
+		obj, err = objects.KeepKeys(callCtx, runtime.NewObject(), runtime.NewArray(0), runtime.NewInt(0))
+
+		So(err, ShouldBeError)
+		So(obj, ShouldEqual, runtime.None)
+	})
+
+	Convey("Result object is independent of the source object", t, func() {
+		arr := runtime.NewArrayWith(runtime.Int(0))
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": arr,
+			},
+		)
+
+		afterKeepKeys, err := objects.KeepKeys(callCtx, obj, runtime.NewString("a"))
+
+		So(err, ShouldBeNil)
+
+		arr.Append(context.Background(), runtime.NewInt(1))
+
+		resultObj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewArrayWith(runtime.Int(0)),
+			},
+		)
+		So(compareValues(afterKeepKeys, resultObj), ShouldEqual, 0)
+	})
+}
+
+func TestKeepKeysStrings(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("KeepKeys key 'a'", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+		resultObj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+			},
+		)
+
+		afterKeepKeys, err := objects.KeepKeys(callCtx, obj, runtime.NewString("a"))
+
+		So(err, ShouldEqual, nil)
+		So(compareValues(afterKeepKeys, resultObj), ShouldEqual, 0)
+	})
+
+	Convey("KeepKeys key doesn't exists", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+		resultObj := runtime.NewObject()
+
+		afterKeepKeys, err := objects.KeepKeys(callCtx, obj, runtime.NewString("c"))
+
+		So(err, ShouldEqual, nil)
+		So(isEqualObjects(afterKeepKeys.(runtime.Map), resultObj), ShouldEqual, true)
+	})
+
+	Convey("KeepKeys when there are more keys than object properties", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+		resultObj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+
+		afterKeepKeys, err := objects.KeepKeys(callCtx, obj,
+			runtime.NewString("a"), runtime.NewString("b"), runtime.NewString("c"),
+		)
+
+		So(err, ShouldEqual, nil)
+		So(isEqualObjects(afterKeepKeys.(runtime.Map), resultObj), ShouldEqual, true)
+	})
+}
+
+func TestKeepKeysArray(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("KeepKeys array", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+		keys := runtime.NewArrayWith(runtime.NewString("a"))
+		resultObj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+			},
+		)
+
+		afterKeepKeys, err := objects.KeepKeys(callCtx, obj, keys)
+
+		So(err, ShouldEqual, nil)
+		So(isEqualObjects(afterKeepKeys.(*runtime.Object), resultObj), ShouldEqual, true)
+	})
+
+	Convey("KeepKeys empty array", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+		keys := runtime.NewArray(0)
+		resultObj := runtime.NewObject()
+
+		afterKeepKeys, err := objects.KeepKeys(callCtx, obj, keys)
+
+		So(err, ShouldEqual, nil)
+		So(isEqualObjects(afterKeepKeys.(*runtime.Object), resultObj), ShouldEqual, true)
+	})
+
+	Convey("KeepKeys when there are more keys than object properties", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+		keys := runtime.NewArrayWith(
+			runtime.NewString("a"), runtime.NewString("b"), runtime.NewString("c"),
+		)
+		resultObj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+
+		afterKeepKeys, err := objects.KeepKeys(callCtx, obj, keys)
+
+		So(err, ShouldEqual, nil)
+		So(isEqualObjects(afterKeepKeys.(*runtime.Object), resultObj), ShouldEqual, true)
+	})
+
+	Convey("When there is not string key", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"a": runtime.NewInt(1),
+				"b": runtime.NewString("string"),
+			},
+		)
+		keys := runtime.NewArrayWith(
+			runtime.NewString("a"),
+			runtime.NewInt(0),
+		)
+
+		afterKeepKeys, err := objects.KeepKeys(callCtx, obj, keys)
+
+		So(err, ShouldBeError)
+		So(afterKeepKeys, ShouldEqual, runtime.None)
+	})
+}
+
+func isEqualObjects(obj1, obj2 runtime.Map) bool {
+	// Use the built-in Compare method
+	return compareValues(obj1, obj2) == 0
+}

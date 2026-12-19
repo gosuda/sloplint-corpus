@@ -1,0 +1,341 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+
+	"github.com/compozy/compozy/internal/api/contract"
+	"github.com/compozy/compozy/internal/session"
+	"github.com/compozy/compozy/internal/store"
+	"github.com/gin-gonic/gin"
+)
+
+var errSessionListWorkspaceResolution = errors.New("api: session list workspace resolution failed")
+
+// ListSessions returns one bounded page from the shared public session catalog.
+func (h *BaseHandlers) ListSessions(c *gin.Context) {
+	c.Request = c.Request.WithContext(h.toolReadContext(c.Request.Context()))
+	if !h.requireOperatorOrGrantedAgent(c, "session catalog") {
+		return
+	}
+	query, includeHealth, err := h.parseSessionListQuery(c)
+	if err != nil {
+		if isProfileDomainError(err) {
+			respondProfileError(c, err)
+			return
+		}
+		status := http.StatusBadRequest
+		if isSessionListWorkspaceError(err) {
+			status = StatusForWorkspaceError(err)
+		}
+		h.respondError(c, status, err)
+		return
+	}
+	pager, ok := h.Sessions.(SessionPageManager)
+	if !ok {
+		h.respondError(c, http.StatusServiceUnavailable, errors.New("api: paged session catalog is required"))
+		return
+	}
+	query.ExcludeInstanceMain, err = parseBoolQuery(c, "exclude_instance_main")
+	if err != nil {
+		h.respondError(c, http.StatusBadRequest, err)
+		return
+	}
+	if query.Labels.Enabled() && !h.requireLabelListGrant(c) {
+		return
+	}
+	if _, err := h.instanceFacets(c, &query, false); err != nil {
+		if !c.Writer.Written() {
+			h.instanceError(c, err)
+		}
+		return
+	}
+	query.Folder = strings.TrimSpace(c.Query("folder"))
+	page, err := h.AgentInstances.CatalogPage(c.Request.Context(), pager, &query)
+	if err != nil {
+		if _, ok := errors.AsType[*store.LabelError](err); ok {
+			respondLabelError(c, err)
+			return
+		}
+		status := http.StatusInternalServerError
+		if errors.Is(err, session.ErrListQueryInvalid) || errors.Is(err, session.ErrListCursorInvalid) {
+			status = http.StatusBadRequest
+		}
+		h.respondError(c, status, err)
+		return
+	}
+	response, err := h.sessionCatalogPageResponse(c.Request.Context(), page, query.SkipTotal, includeHealth)
+	if err != nil {
+		h.respondError(c, StatusForHeartbeatError(err), err)
+		return
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+func (h *BaseHandlers) sessionCatalogPageResponse(
+	ctx context.Context,
+	page session.ListPage,
+	skipTotal, includeHealth bool,
+) (contract.SessionCatalogResponse, error) {
+	project := func(infos []*session.Info) ([]contract.SessionPayload, error) {
+		result := make([]contract.SessionPayload, 0, len(infos))
+		for chunk := range slices.Chunk(infos, session.MaxListLimit) {
+			rows, err := h.sessionPayloadsWithOptionalHealth(ctx, chunk, includeHealth)
+			if err != nil {
+				return nil, err
+			}
+			ApplySessionPlacements(rows, page.Placements)
+			result = append(result, rows...)
+		}
+		return result, nil
+	}
+	payloads, err := project(page.Sessions)
+	if err != nil {
+		return contract.SessionCatalogResponse{}, err
+	}
+	ancestors, err := project(page.Ancestors)
+	if err != nil {
+		return contract.SessionCatalogResponse{}, err
+	}
+	var total *int
+	if !skipTotal {
+		total = &page.Total
+	}
+	ApplySessionLabels(payloads, page.Labels)
+	ApplySessionLabels(ancestors, page.Labels)
+	return contract.SessionCatalogResponse{
+		LabelCatalogRevision: page.Labels.Revision, LabelBuckets: page.Labels.Buckets,
+		Sessions:  payloads,
+		Ancestors: ancestors,
+		Page: contract.SessionCatalogPagePayload{
+			Unit: page.Labels.Unit, NextCursor: page.NextCursor,
+			HasMore:  page.HasMore,
+			Total:    total,
+			Working:  page.Working,
+			NeedsYou: page.NeedsYou,
+			Limit:    page.Limit,
+		},
+	}, nil
+}
+
+func isSessionListWorkspaceError(err error) bool {
+	return errors.Is(err, errSessionListWorkspaceResolution)
+}
+
+func (h *BaseHandlers) parseSessionListQuery(c *gin.Context) (session.ListQuery, bool, error) {
+	readScope, allWorkspaces, workspaceID, err := h.parseSessionCatalogReadScope(c)
+	if err != nil {
+		if errors.Is(err, session.ErrCatalogScopeInvalid) {
+			return session.ListQuery{}, false, fmt.Errorf("%w: %v", session.ErrListQueryInvalid, err)
+		}
+		if isProfileDomainError(err) {
+			return session.ListQuery{}, false, err
+		}
+		return session.ListQuery{}, false, fmt.Errorf("%w: %w", errSessionListWorkspaceResolution, err)
+	}
+	workspaceIDs, err := h.parseSessionListWorkspaceIDs(c, allWorkspaces)
+	if err != nil {
+		return session.ListQuery{}, false, err
+	}
+	flags, err := parseSessionListFlags(c)
+	if err != nil {
+		return session.ListQuery{}, false, err
+	}
+	badges, err := session.ParseBadgeFilters(c.QueryArray("badge"))
+	if err != nil {
+		return session.ListQuery{}, false, fmt.Errorf("%w: %w", session.ErrListQueryInvalid, err)
+	}
+	limit, err := ParseOptionalInt(c.Query("limit"))
+	if err != nil {
+		return session.ListQuery{}, false, err
+	}
+	sessionType, err := parseSessionListType(c.Query("type"))
+	if err != nil {
+		return session.ListQuery{}, false, err
+	}
+	subagents, err := parseSessionListSubagents(c.Query("subagents"))
+	if err != nil {
+		return session.ListQuery{}, false, err
+	}
+	board, err := parseSessionListBoardFilters(c)
+	if err != nil {
+		return session.ListQuery{}, false, err
+	}
+	query := session.ListQuery{
+		Folder:                    strings.TrimSpace(c.Query("folder")),
+		ExcludeFinishedAutomation: board.excludeFinishedAutomation,
+		ExcludeAutomation:         board.excludeAutomation,
+
+		Columns:          board.columns,
+		HideChildren:     board.hideChildren,
+		Subagents:        subagents,
+		SkipTotal:        flags.skipTotal,
+		IncludeAncestors: flags.includeAncestors,
+		ReadScope:        readScope,
+		WorkspaceID:      workspaceID,
+		AllWorkspaces:    allWorkspaces,
+		WorkspaceIDs:     workspaceIDs,
+		WorktreeID:       strings.TrimSpace(c.Query("worktree")),
+		State:            strings.TrimSpace(c.Query("state")),
+		SessionType:      sessionType,
+		AgentName:        strings.TrimSpace(c.Query("agent")),
+		ParentSessionID:  strings.TrimSpace(c.Query("parent")),
+		RootSessionID:    strings.TrimSpace(c.Query("root")),
+		// Lists every session outside one tree, such as the parents a session may move under.
+		ExcludeRootSessionID: strings.TrimSpace(c.Query("exclude_root")),
+		SearchFields:         strings.TrimSpace(c.Query("search_fields")),
+		Search:               strings.TrimSpace(c.Query("q")),
+		Resumable:            flags.resumable,
+		AttentionOnly:        flags.attentionOnly,
+		Badges:               badges,
+		Archive:              store.SessionArchiveFilter(strings.TrimSpace(c.Query("archive"))),
+		Later:                store.SessionLaterFilter(strings.TrimSpace(c.Query("later"))),
+		Pinned:               store.SessionPinnedFilter(strings.TrimSpace(c.Query("pinned"))),
+		Sort:                 strings.TrimSpace(c.Query("sort")),
+		Cursor:               strings.TrimSpace(c.Query("cursor")),
+		Limit:                limit,
+		AnnotationFilter: &store.SessionAnnotationFilter{
+			Namespace: c.Query("annotation_namespace"), Key: c.Query("annotation_key"),
+		},
+	}
+	if err := h.applySessionListFacets(c, &query); err != nil {
+		return session.ListQuery{}, false, err
+	}
+	return query, flags.includeHealth, nil
+}
+
+func (h *BaseHandlers) applySessionListFacets(c *gin.Context, query *session.ListQuery) error {
+	labels, err := parseLabelQuery(c)
+	if err != nil {
+		return err
+	}
+	if labels.Enabled() {
+		query.Labels = &labels
+	}
+	params := c.Request.URL.Query()
+	if params.Has("agent") && params.Has("agents") {
+		return fmt.Errorf("%w: agent and agents cannot be combined", session.ErrListQueryInvalid)
+	}
+	if params.Has("workspace_match") && !params.Has("workspace_ids") {
+		return fmt.Errorf("%w: workspace_match requires workspace_ids", session.ErrListQueryInvalid)
+	}
+	query.AncestorScope = session.AncestorScope(params.Get("ancestor_scope"))
+	query.Facets = &store.SessionListFacets{
+		Kinds: params["kind"], KindMatch: store.SessionFacetMatch(params.Get("kind_match")),
+		Agents: params["agents"], AgentsMatch: store.SessionFacetMatch(params.Get("agents_match")),
+		Models: params["model"], ModelMatch: store.SessionFacetMatch(params.Get("model_match")),
+		WorkspaceMatch: store.SessionFacetMatch(params.Get("workspace_match")),
+	}
+	if err := query.NormalizeFacets(); err != nil {
+		return err
+	}
+	if query.Facets != nil && query.Facets.WorkspaceMatch == store.SessionFacetIsNot {
+		var err error
+		query.Facets.WorkspaceScopeIDs, err = defaultActiveWorkspaceIDs(c.Request.Context(), h.Workspaces, nil)
+		if err != nil {
+			return fmt.Errorf("%w: %w", errSessionListWorkspaceResolution, err)
+		}
+	}
+	return nil
+}
+
+type sessionListFlags struct {
+	skipTotal        bool
+	includeHealth    bool
+	includeAncestors bool
+	resumable        bool
+	attentionOnly    bool
+}
+
+func parseSessionListFlags(c *gin.Context) (sessionListFlags, error) {
+	var flags sessionListFlags
+	for _, flag := range []struct {
+		name   string
+		target *bool
+	}{
+		{"skip_total", &flags.skipTotal},
+		{"include_health", &flags.includeHealth},
+		{"include_ancestors", &flags.includeAncestors},
+		{"resumable", &flags.resumable},
+		{"attention", &flags.attentionOnly},
+	} {
+		value, err := parseBoolQuery(c, flag.name)
+		if err != nil {
+			return sessionListFlags{}, err
+		}
+		*flag.target = value
+	}
+	return flags, nil
+}
+
+type sessionListBoardFilters struct {
+	columns                   []string
+	hideChildren              bool
+	excludeFinishedAutomation bool
+	excludeAutomation         bool
+}
+
+func parseSessionListBoardFilters(c *gin.Context) (sessionListBoardFilters, error) {
+	columns, err := session.ParseBoardColumns(c.QueryArray("board_column"))
+	if err != nil {
+		return sessionListBoardFilters{}, err
+	}
+	hideChildren, err := session.ParseChildrenFilter(c.Query("children"))
+	if err != nil {
+		return sessionListBoardFilters{}, err
+	}
+	excludeFinished, err := parseBoolQuery(c, "exclude_finished_automation")
+	if err != nil {
+		return sessionListBoardFilters{}, err
+	}
+	excludeAutomation, err := parseBoolQuery(c, "exclude_automation")
+	if err != nil {
+		return sessionListBoardFilters{}, err
+	}
+	return sessionListBoardFilters{columns, hideChildren, excludeFinished, excludeAutomation}, nil
+}
+
+// parseSessionListWorkspaceIDs resolves the All projects narrowing, mapping the legacy global alias.
+func (h *BaseHandlers) parseSessionListWorkspaceIDs(c *gin.Context, allWorkspaces bool) ([]string, error) {
+	raw := c.QueryArray("workspace_ids")
+	for index, value := range raw {
+		resolved, err := resolveLegacyGlobalSelector(c, strings.TrimSpace(value), h.Workspaces)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", session.ErrWorkspaceSelectionReserved, err)
+		}
+		raw[index] = resolved
+	}
+	if allWorkspaces {
+		var err error
+		raw, err = defaultActiveWorkspaceIDs(c.Request.Context(), h.Workspaces, raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return session.NormalizeWorkspaceIDs(raw, allWorkspaces)
+}
+
+func parseSessionListSubagents(raw string) (string, error) {
+	subagents := strings.TrimSpace(raw)
+	switch subagents {
+	case "", "include", "exclude", "only":
+		return subagents, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported subagents %q", session.ErrListQueryInvalid, subagents)
+	}
+}
+
+func parseSessionListType(raw string) (session.Type, error) {
+	sessionType := session.Type(strings.TrimSpace(raw))
+	switch sessionType {
+	case "", session.SessionTypeUser, session.SessionTypeSystem,
+		session.SessionTypeCoordinator, session.SessionTypeSpawned:
+		return sessionType, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported type %q", session.ErrListQueryInvalid, sessionType)
+	}
+}

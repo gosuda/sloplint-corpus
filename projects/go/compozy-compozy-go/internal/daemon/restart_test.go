@@ -1,0 +1,2433 @@
+package daemon
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/compozy/compozy/internal/admission"
+	core "github.com/compozy/compozy/internal/api/core"
+	compozyconfig "github.com/compozy/compozy/internal/config"
+	"github.com/compozy/compozy/internal/session"
+	"github.com/compozy/compozy/internal/store/globaldb"
+	"github.com/compozy/compozy/internal/testutil"
+)
+
+func TestRestartStoreRoundTripAndReadyTransition(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	oldStartedAt := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	times := []time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 5, 0, 0, time.UTC),
+	}
+	store := newRestartStore(homePaths, sequentialTime(times))
+
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-roundtrip",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       oldStartedAt,
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 3,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	if got, want := operation.StartedAt, times[0]; !got.Equal(want) {
+		t.Fatalf("Create() started_at = %v, want %v", got, want)
+	}
+	if got, want := operation.UpdatedAt, times[0]; !got.Equal(want) {
+		t.Fatalf("Create() updated_at = %v, want %v", got, want)
+	}
+
+	for _, status := range []RestartStatus{
+		RestartStatusStopping,
+		RestartStatusWaitingRelease,
+		RestartStatusStarting,
+	} {
+		operation, err = store.Transition(operation.OperationID, restartTransition{status: status})
+		if err != nil {
+			t.Fatalf("Transition(%s) error = %v", status, err)
+		}
+	}
+
+	ready, err := store.Transition(operation.OperationID, restartTransition{
+		status: RestartStatusReady,
+		newPID: 9393,
+	})
+	if err != nil {
+		t.Fatalf("Transition(ready) error = %v", err)
+	}
+	if ready.CompletedAt == nil {
+		t.Fatal("ready.CompletedAt = nil, want populated completion timestamp")
+	}
+	if got, want := ready.NewPID, 9393; got != want {
+		t.Fatalf("ready.NewPID = %d, want %d", got, want)
+	}
+
+	loaded, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got, want := loaded.Status, RestartStatusReady; got != want {
+		t.Fatalf("loaded.Status = %q, want %q", got, want)
+	}
+	if got, want := loaded.OldPID, 4242; got != want {
+		t.Fatalf("loaded.OldPID = %d, want %d", got, want)
+	}
+	if got, want := loaded.ActiveSessionCount, 3; got != want {
+		t.Fatalf("loaded.ActiveSessionCount = %d, want %d", got, want)
+	}
+	if got, want := loaded.NewPID, 9393; got != want {
+		t.Fatalf("loaded.NewPID = %d, want %d", got, want)
+	}
+	if got, want := loaded.StartedAt, times[0]; !got.Equal(want) {
+		t.Fatalf("loaded.StartedAt = %v, want %v", got, want)
+	}
+	if got, want := loaded.UpdatedAt, times[4]; !got.Equal(want) {
+		t.Fatalf("loaded.UpdatedAt = %v, want %v", got, want)
+	}
+	if loaded.CompletedAt == nil || !loaded.CompletedAt.Equal(times[4]) {
+		t.Fatalf("loaded.CompletedAt = %v, want %v", loaded.CompletedAt, times[4])
+	}
+}
+
+// TestRestartMigrationProgress verifies that a migrating replacement publishes observable progress
+// through the restart journal without outliving the operation it reports for.
+func TestRestartMigrationProgress(t *testing.T) {
+	t.Parallel()
+
+	startingOperation := func(t *testing.T, store *restartStore, homePaths compozyconfig.HomePaths) {
+		t.Helper()
+		operation, err := store.Create(RestartOperation{
+			OperationID:   "restart-migrating",
+			OldPID:        4242,
+			OldStartedAt:  time.Date(2026, 11, 4, 13, 0, 0, 0, time.UTC),
+			OldSocketPath: homePaths.DaemonSocket,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, status := range []RestartStatus{
+			RestartStatusStopping,
+			RestartStatusWaitingRelease,
+			RestartStatusStarting,
+		} {
+			if _, err := store.Transition(operation.OperationID, restartTransition{status: status}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	replacement := func(homePaths compozyconfig.HomePaths, now func() time.Time) *Daemon {
+		return &Daemon{
+			homePaths: homePaths,
+			now:       now,
+			getenv: func(key string) string {
+				if key == RestartOperationEnvKey {
+					return "restart-migrating"
+				}
+				return ""
+			},
+		}
+	}
+
+	t.Run("Should publish throttled progress while starting and clear it when finished", func(t *testing.T) {
+		t.Parallel()
+		homePaths := testHomePaths(t)
+		clock := time.Date(2026, 11, 4, 13, 1, 0, 0, time.UTC)
+		now := func() time.Time { return clock }
+		store := newRestartStore(homePaths, now)
+		startingOperation(t, store, homePaths)
+		report := replacement(homePaths, now).migrationProgressReporter()
+		if report == nil {
+			t.Fatal("migrationProgressReporter() = nil for a restart replacement")
+		}
+		journal := func() *RestartProgress {
+			t.Helper()
+			operation, err := store.Get("restart-migrating")
+			if err != nil {
+				t.Fatal(err)
+			}
+			return operation.Progress
+		}
+
+		report(globaldb.MigrationProgress{Stage: globaldb.MigrationStageTelemetryRelocation, Total: 3000})
+		clock = clock.Add(100 * time.Millisecond)
+		report(
+			globaldb.MigrationProgress{Stage: globaldb.MigrationStageTelemetryRelocation, Completed: 1024, Total: 3000},
+		)
+		if got := journal(); got == nil || got.Completed != 0 || got.Phase != RestartPhaseMigrating {
+			t.Fatalf("throttled progress = %#v, want the first 0/3000 report", got)
+		}
+		clock = clock.Add(restartProgressWriteInterval)
+		report(
+			globaldb.MigrationProgress{Stage: globaldb.MigrationStageTelemetryRelocation, Completed: 2048, Total: 3000},
+		)
+		if got := journal(); got == nil || got.Completed != 2048 || !got.UpdatedAt.Equal(clock) {
+			t.Fatalf("advanced progress = %#v, want 2048/3000 at %v", got, clock)
+		}
+		clock = clock.Add(time.Millisecond)
+		report(
+			globaldb.MigrationProgress{Stage: globaldb.MigrationStageTelemetryRelocation, Completed: 3000, Total: 3000},
+		)
+		if got := journal(); got == nil || got.Completed != 3000 {
+			t.Fatalf("completed progress = %#v, want an unthrottled 3000/3000 report", got)
+		}
+
+		clock = clock.Add(time.Millisecond)
+		report(globaldb.MigrationProgress{Stage: globaldb.MigrationStageTelemetryRelocation, Done: true})
+		if operation, err := store.Get("restart-migrating"); err != nil || operation.Progress != nil ||
+			operation.Status != RestartStatusStarting {
+			t.Fatalf("finished migration = %#v, %v; want progress cleared while still starting", operation, err)
+		}
+
+		if _, err := store.RecordProgress("restart-migrating", &RestartProgress{
+			Stage: globaldb.MigrationStageTelemetryRelocation, Completed: 1, Total: 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ready, err := store.Transition("restart-migrating", restartTransition{status: RestartStatusReady, newPID: 99})
+		if err != nil || ready.Progress != nil {
+			t.Fatalf("ready transition = %#v, %v; want progress cleared", ready.Progress, err)
+		}
+		report(
+			globaldb.MigrationProgress{Stage: globaldb.MigrationStageTelemetryRelocation, Completed: 3000, Total: 3000},
+		)
+		if got := journal(); got != nil {
+			t.Fatalf("progress after readiness = %#v, want none", got)
+		}
+	})
+
+	t.Run("Should leave a terminal operation untouched", func(t *testing.T) {
+		t.Parallel()
+		homePaths := testHomePaths(t)
+		now := func() time.Time { return time.Date(2026, 11, 4, 13, 1, 0, 0, time.UTC) }
+		store := newRestartStore(homePaths, now)
+		startingOperation(t, store, homePaths)
+		failed, err := store.Transition("restart-migrating", restartTransition{
+			status:        RestartStatusFailed,
+			failureReason: "superseded",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacement(homePaths, now).migrationProgressReporter()(
+			globaldb.MigrationProgress{Stage: globaldb.MigrationStageTelemetryRelocation, Total: 10},
+		)
+		loaded, err := store.Get("restart-migrating")
+		if err != nil || loaded.Progress != nil || !loaded.UpdatedAt.Equal(failed.UpdatedAt) {
+			t.Fatalf("terminal operation = %#v, %v; want unchanged", loaded, err)
+		}
+	})
+
+	t.Run("Should not report outside a coordinated restart", func(t *testing.T) {
+		t.Parallel()
+		daemon := &Daemon{homePaths: testHomePaths(t), getenv: func(string) string { return "" }}
+		if report := daemon.migrationProgressReporter(); report != nil {
+			t.Fatal("migrationProgressReporter() reported without a restart operation")
+		}
+	})
+}
+
+func TestRestartOperationValidateRejectsInvalidShapes(t *testing.T) {
+	t.Parallel()
+
+	validBase := RestartOperation{
+		OperationID:        "restart-validate",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      "/tmp/compozy.sock",
+		ActiveSessionCount: 1,
+		StartedAt:          time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		UpdatedAt:          time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+	}
+
+	testCases := []struct {
+		name      string
+		mutate    func(*RestartOperation)
+		wantError string
+	}{
+		{
+			name: "Should reject blank operation id",
+			mutate: func(op *RestartOperation) {
+				op.OperationID = ""
+			},
+			wantError: "restart operation id is required",
+		},
+		{
+			name: "Should reject path separator in operation id",
+			mutate: func(op *RestartOperation) {
+				op.OperationID = "bad/id"
+			},
+			wantError: "contains path separators",
+		},
+		{
+			name: "Should reject blank old socket path",
+			mutate: func(op *RestartOperation) {
+				op.OldSocketPath = ""
+			},
+			wantError: "old socket path is required",
+		},
+		{
+			name: "Should reject non terminal new pid",
+			mutate: func(op *RestartOperation) {
+				op.NewPID = 9393
+			},
+			wantError: "must not set new_pid before ready",
+		},
+		{
+			name: "Should reject ready without completed_at",
+			mutate: func(op *RestartOperation) {
+				op.Status = RestartStatusReady
+				op.NewPID = 9393
+			},
+			wantError: "ready restart operation requires completed_at",
+		},
+		{
+			name: "Should reject failed without reason",
+			mutate: func(op *RestartOperation) {
+				now := time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC)
+				op.Status = RestartStatusFailed
+				op.CompletedAt = &now
+			},
+			wantError: "failed restart operation requires failure_reason",
+		},
+		{
+			name: "Should reject unknown status",
+			mutate: func(op *RestartOperation) {
+				op.Status = RestartStatus("mystery")
+			},
+			wantError: "unsupported restart status",
+		},
+		{
+			name: "Should reject migration progress without a stage",
+			mutate: func(op *RestartOperation) {
+				op.Status = RestartStatusStarting
+				op.Progress = &RestartProgress{Phase: RestartPhaseMigrating, UpdatedAt: op.UpdatedAt}
+			},
+			wantError: "restart progress stage is required",
+		},
+		{
+			name: "Should reject migration progress on a ready operation",
+			mutate: func(op *RestartOperation) {
+				now := time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC)
+				op.Status = RestartStatusReady
+				op.NewPID = 9393
+				op.CompletedAt = &now
+				op.Progress = &RestartProgress{
+					Phase: RestartPhaseMigrating, Stage: "telemetry_relocation", UpdatedAt: now,
+				}
+			},
+			wantError: "must not carry migration progress",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			operation := validBase
+			tc.mutate(&operation)
+			err := operation.Validate()
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("Validate() error = %v, want substring %q", err, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestRestartStoreRejectsRegressionsAndDoubleTerminalTransitions(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	oldStartedAt := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+	}))
+
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-invalid-transition",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       oldStartedAt,
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusStopping})
+	if err != nil {
+		t.Fatalf("Transition(stopping) error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusWaitingRelease})
+	if err != nil {
+		t.Fatalf("Transition(waiting_release) error = %v", err)
+	}
+	if _, err := store.Transition(
+		operation.OperationID,
+		restartTransition{status: RestartStatusStopping},
+	); !errors.Is(
+		err,
+		errInvalidRestartTransition,
+	) {
+		t.Fatalf("Transition(regression) error = %v, want errInvalidRestartTransition", err)
+	}
+
+	failed, err := store.Transition(operation.OperationID, restartTransition{
+		status:        RestartStatusFailed,
+		failureReason: "replacement crashed",
+	})
+	if err != nil {
+		t.Fatalf("Transition(failed) error = %v", err)
+	}
+	if got, want := failed.Status, RestartStatusFailed; got != want {
+		t.Fatalf("failed.Status = %q, want %q", got, want)
+	}
+
+	if _, err := store.Transition(operation.OperationID, restartTransition{
+		status: RestartStatusReady,
+		newPID: 9393,
+	}); !errors.Is(err, errInvalidRestartTransition) {
+		t.Fatalf("Transition(double terminal) error = %v, want errInvalidRestartTransition", err)
+	}
+}
+
+func TestRestartStoreDefaultsAndLookupErrors(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	store := newRestartStore(homePaths, nil)
+	if store.now == nil {
+		t.Fatal("newRestartStore(nil now) left now function nil")
+	}
+
+	_, err := store.Get("missing-restart")
+	if !errors.Is(err, ErrRestartOperationNotFound) {
+		t.Fatalf("Get(missing) error = %v, want ErrRestartOperationNotFound", err)
+	}
+
+	if _, err := store.operationPath("bad/id"); err == nil || !strings.Contains(err.Error(), "path separators") {
+		t.Fatalf("operationPath(bad/id) error = %v, want path separator validation", err)
+	}
+
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-duplicate",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if _, err := store.Create(operation); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("Create(duplicate) error = %v, want duplicate guard", err)
+	}
+}
+
+func TestRequestRestartPersistsHelperLaunchFailure(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	cfg := testConfig(t, homePaths)
+	d := newTestDaemon(t, homePaths, &cfg)
+	d.config = cfg
+	d.startedAt = time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	d.pid = func() int { return 4242 }
+	d.sessions = &fakeSessionManager{
+		infos: []*session.Info{{ID: "sess-a"}, {ID: "sess-b"}},
+	}
+	d.executable = func() (string, error) { return "/usr/bin/compozy", nil }
+	d.startDetached = func(context.Context, detachedStartRequest) (restartProcess, error) {
+		return nil, errors.New("helper exploded")
+	}
+	var missingContext context.Context
+	if _, err := d.RequestRestart(missingContext); err == nil || !strings.Contains(err.Error(), "context is required") {
+		t.Fatalf("RequestRestart(nil context) error = %v", err)
+	}
+	entries, readErr := os.ReadDir(homePaths.RestartsDir)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		t.Fatalf("os.ReadDir(restarts after rejected request) error = %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("restart artifacts after rejected request = %d, want 0", len(entries))
+	}
+
+	operation, err := d.RequestRestart(testutil.Context(t))
+	if err == nil || !strings.Contains(err.Error(), "spawn relaunch helper") {
+		t.Fatalf("RequestRestart() error = %v, want helper spawn failure", err)
+	}
+	if got, want := operation.Status, RestartStatusFailed; got != want {
+		t.Fatalf("operation.Status = %q, want %q", got, want)
+	}
+
+	persisted, err := d.GetRestartOperation(testutil.Context(t), operation.OperationID)
+	if err != nil {
+		t.Fatalf("GetRestartOperation() error = %v", err)
+	}
+	if got, want := persisted.OldPID, 4242; got != want {
+		t.Fatalf("persisted.OldPID = %d, want %d", got, want)
+	}
+	if got, want := persisted.ActiveSessionCount, 2; got != want {
+		t.Fatalf("persisted.ActiveSessionCount = %d, want %d", got, want)
+	}
+	if got := persisted.NewPID; got != 0 {
+		t.Fatalf("persisted.NewPID = %d, want 0 before successful replacement boot", got)
+	}
+	if !strings.Contains(persisted.FailureReason, "helper exploded") {
+		t.Fatalf("persisted.FailureReason = %q, want helper spawn context", persisted.FailureReason)
+	}
+	if persisted.CompletedAt == nil {
+		t.Fatal("persisted.CompletedAt = nil, want terminal failure timestamp")
+	}
+}
+
+func TestRequestRestartExecutableFailurePersistsFailedOperation(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	cfg := testConfig(t, homePaths)
+	d := newTestDaemon(t, homePaths, &cfg)
+	d.config = cfg
+	d.startedAt = time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	d.pid = func() int { return 4242 }
+	d.executable = func() (string, error) { return "", errors.New("no executable") }
+
+	operation, err := d.RequestRestart(testutil.Context(t))
+	if err == nil || !strings.Contains(err.Error(), "resolve relaunch helper executable") {
+		t.Fatalf("RequestRestart() error = %v, want executable failure", err)
+	}
+	if got, want := operation.Status, RestartStatusFailed; got != want {
+		t.Fatalf("operation.Status = %q, want %q", got, want)
+	}
+	if !strings.Contains(operation.FailureReason, "no executable") {
+		t.Fatalf("operation.FailureReason = %q, want executable failure", operation.FailureReason)
+	}
+}
+
+func TestFailRestartOperationSurfacesPersistenceFailures(t *testing.T) {
+	t.Parallel()
+
+	store := newRestartStore(testHomePaths(t), sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+	}))
+	actionErr := errors.New("signal failed")
+
+	_, err := failRestartOperation(store, RestartOperation{OperationID: "bad/id"}, "signal daemon shutdown", actionErr)
+	if err == nil {
+		t.Fatal("failRestartOperation() error = nil, want joined action and persistence failures")
+	}
+	if !errors.Is(err, actionErr) {
+		t.Fatalf("failRestartOperation() error = %v, want wrapped action error", err)
+	}
+	if !strings.Contains(err.Error(), `persist failed restart operation "bad/id"`) {
+		t.Fatalf("failRestartOperation() error = %q, want persistence failure context", err.Error())
+	}
+}
+
+func TestRequestRestartWritesOperationBeforeShutdownSignal(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	cfg := testConfig(t, homePaths)
+	d := newTestDaemon(t, homePaths, &cfg)
+	d.config = cfg
+	d.startedAt = time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	d.pid = func() int { return 4242 }
+	d.sessions = &fakeSessionManager{
+		infos: []*session.Info{{ID: "sess-a"}, {ID: "sess-b"}, {ID: "sess-c"}},
+	}
+	d.executable = func() (string, error) { return "/usr/bin/compozy", nil }
+
+	var helperRequest detachedStartRequest
+	d.startDetached = func(_ context.Context, req detachedStartRequest) (restartProcess, error) {
+		helperRequest = req
+		return restartProcessStub{pid: 9001}, nil
+	}
+
+	signalObserved := false
+	d.signalProcess = func(pid int, sig syscall.Signal) error {
+		signalObserved = true
+		if got, want := pid, 4242; got != want {
+			t.Fatalf("signal pid = %d, want %d", got, want)
+		}
+		if got, want := sig, syscall.SIGTERM; got != want {
+			t.Fatalf("signal = %v, want %v", got, want)
+		}
+
+		store := newRestartStore(homePaths, d.now)
+		operationID := envValue(helperRequest.sandbox, RestartOperationEnvKey)
+		if strings.TrimSpace(operationID) == "" {
+			t.Fatal("helper launch env did not include restart operation id")
+		}
+		persisted, err := store.Get(operationID)
+		if err != nil {
+			t.Fatalf("store.Get(%q) error = %v", operationID, err)
+		}
+		if got, want := persisted.Status, RestartStatusStopping; got != want {
+			t.Fatalf("persisted.Status = %q, want %q before shutdown signal", got, want)
+		}
+		if got, want := persisted.OldPID, 4242; got != want {
+			t.Fatalf("persisted.OldPID = %d, want %d before shutdown signal", got, want)
+		}
+		if got, want := persisted.ActiveSessionCount, 3; got != want {
+			t.Fatalf("persisted.ActiveSessionCount = %d, want %d", got, want)
+		}
+		if got, want := persisted.OldSocketPath, cfg.Daemon.Socket; got != want {
+			t.Fatalf("persisted.OldSocketPath = %q, want %q", got, want)
+		}
+		return nil
+	}
+
+	operation, err := d.RequestRestart(testutil.Context(t))
+	if err != nil {
+		t.Fatalf("RequestRestart() error = %v", err)
+	}
+	if !signalObserved {
+		t.Fatal("signalProcess() was not called")
+	}
+	if got, want := operation.Status, RestartStatusStopping; got != want {
+		t.Fatalf("operation.Status = %q, want %q", got, want)
+	}
+}
+
+func TestRequestRestartSignalFailurePersistsFailedOperation(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	cfg := testConfig(t, homePaths)
+	d := newTestDaemon(t, homePaths, &cfg)
+	d.config = cfg
+	d.startedAt = time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	d.pid = func() int { return 4242 }
+	d.sessions = &fakeSessionManager{
+		infos: []*session.Info{{ID: "sess-a"}},
+	}
+	d.executable = func() (string, error) { return "/usr/bin/compozy", nil }
+	d.startDetached = func(context.Context, detachedStartRequest) (restartProcess, error) {
+		return restartProcessStub{pid: 9001}, nil
+	}
+	d.signalProcess = func(int, syscall.Signal) error {
+		return errors.New("signal failed")
+	}
+
+	operation, err := d.RequestRestart(testutil.Context(t))
+	if err == nil || !strings.Contains(err.Error(), "signal daemon shutdown") {
+		t.Fatalf("RequestRestart() error = %v, want signal failure", err)
+	}
+	if got, want := operation.Status, RestartStatusFailed; got != want {
+		t.Fatalf("operation.Status = %q, want %q", got, want)
+	}
+	if !strings.Contains(operation.FailureReason, "signal failed") {
+		t.Fatalf("operation.FailureReason = %q, want signal failure", operation.FailureReason)
+	}
+}
+
+func TestRelaunchHelperWaitsForReleaseBeforeLaunchingReplacement(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	oldStartedAt := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+	}))
+
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-release-wait",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       oldStartedAt,
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusStopping})
+	if err != nil {
+		t.Fatalf("Transition(stopping) error = %v", err)
+	}
+
+	lock, err := AcquireLock(homePaths.DaemonLock, operation.OldPID)
+	if err != nil {
+		t.Fatalf("AcquireLock() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if releaseErr := lock.Release(); releaseErr != nil {
+			t.Errorf("lock.Release() cleanup error = %v", releaseErr)
+		}
+	})
+	if err := WriteInfo(homePaths.DaemonInfo, Info{
+		PID:       operation.OldPID,
+		Port:      2123,
+		StartedAt: operation.OldStartedAt,
+	}); err != nil {
+		t.Fatalf("WriteInfo() error = %v", err)
+	}
+	if err := os.WriteFile(operation.OldSocketPath, []byte("busy"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(old socket marker) error = %v", err)
+	}
+
+	var oldAlive atomic.Bool
+	oldAlive.Store(true)
+
+	launchStarted := make(chan struct{})
+	observedOldAlive := make(chan struct{})
+	var observedOldAliveOnce atomic.Bool
+	allowExit := make(chan struct{})
+	helper := newRelaunchHelper(&RelaunchHelperConfig{
+		HomePaths:      homePaths,
+		OperationID:    operation.OperationID,
+		PollInterval:   10 * time.Millisecond,
+		ReleaseTimeout: time.Second,
+		ReadyTimeout:   time.Second,
+	})
+	helper.processAlive = func(int) bool {
+		if !oldAlive.Load() {
+			return false
+		}
+		if observedOldAliveOnce.CompareAndSwap(false, true) {
+			close(observedOldAlive)
+		}
+		return true
+	}
+	helper.startDetached = func(context.Context, detachedStartRequest) (restartProcess, error) {
+		close(launchStarted)
+		if _, err := store.Transition(operation.OperationID, restartTransition{
+			status: RestartStatusReady,
+			newPID: 9393,
+		}); err != nil {
+			return nil, err
+		}
+		return restartProcessStub{
+			pid: 9393,
+			wait: func() error {
+				<-allowExit
+				return nil
+			},
+		}, nil
+	}
+
+	runCtx, cancel := context.WithTimeout(testutil.Context(t), 2*time.Second)
+	defer cancel()
+	resultCh := make(chan error, 1)
+	go func() {
+		resultCh <- helper.run(runCtx)
+	}()
+
+	select {
+	case <-observedOldAlive:
+	case <-runCtx.Done():
+		t.Fatalf("helper.run() did not observe the old daemon before timeout: %v", runCtx.Err())
+	}
+
+	select {
+	case <-launchStarted:
+		t.Fatal("replacement launch started before singleton resources were released")
+	default:
+	}
+
+	oldAlive.Store(false)
+	if err := os.Remove(operation.OldSocketPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("os.Remove(old socket) error = %v", err)
+	}
+	if err := RemoveInfo(homePaths.DaemonInfo); err != nil {
+		t.Fatalf("RemoveInfo() error = %v", err)
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatalf("lock.Release() error = %v", err)
+	}
+
+	if err := <-resultCh; err != nil {
+		t.Fatalf("helper.run() error = %v", err)
+	}
+	close(allowExit)
+
+	persisted, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("store.Get() error = %v", err)
+	}
+	if got, want := persisted.Status, RestartStatusReady; got != want {
+		t.Fatalf("persisted.Status = %q, want %q", got, want)
+	}
+}
+
+func TestRelaunchHelperReturnsWithoutWorkForTerminalFailure(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+	}))
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-terminal-failure",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 0,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	_, err = store.Transition(operation.OperationID, restartTransition{
+		status:        RestartStatusFailed,
+		failureReason: "already failed",
+	})
+	if err != nil {
+		t.Fatalf("Transition(failed) error = %v", err)
+	}
+
+	helper := newRelaunchHelper(&RelaunchHelperConfig{
+		HomePaths:   homePaths,
+		OperationID: operation.OperationID,
+	})
+	helper.startDetached = func(context.Context, detachedStartRequest) (restartProcess, error) {
+		t.Fatal("helper.startDetached() was called for an already-terminal operation")
+		return nil, nil
+	}
+	var missingContext context.Context
+	if err := helper.run(missingContext); err == nil || !strings.Contains(err.Error(), "context is required") {
+		t.Fatalf("helper.run(nil context) error = %v", err)
+	}
+
+	if err := helper.run(testutil.Context(t)); err != nil {
+		t.Fatalf("helper.run() error = %v, want nil for terminal operation", err)
+	}
+}
+
+func TestRelaunchHelperExecutableFailurePersistsFailedOperation(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+	}))
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-helper-exec-failure",
+		Status:             RestartStatusPending,
+		OldPID:             999999,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 0,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusStopping})
+	if err != nil {
+		t.Fatalf("Transition(stopping) error = %v", err)
+	}
+
+	helper := newRelaunchHelper(&RelaunchHelperConfig{
+		HomePaths:      homePaths,
+		OperationID:    operation.OperationID,
+		PollInterval:   10 * time.Millisecond,
+		ReleaseTimeout: 200 * time.Millisecond,
+		ReadyTimeout:   200 * time.Millisecond,
+		Executable: func() (string, error) {
+			return "", errors.New("missing replacement binary")
+		},
+	})
+	helper.processAlive = func(int) bool { return false }
+
+	err = helper.run(testutil.Context(t))
+	if err == nil || !strings.Contains(err.Error(), "resolve replacement executable") {
+		t.Fatalf("helper.run() error = %v, want executable failure", err)
+	}
+
+	persisted, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("store.Get() error = %v", err)
+	}
+	if got, want := persisted.Status, RestartStatusFailed; got != want {
+		t.Fatalf("persisted.Status = %q, want %q", got, want)
+	}
+}
+
+func TestRelaunchHelperReleaseTimeoutPersistsFailure(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+	}))
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-release-timeout",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 0,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusStopping})
+	if err != nil {
+		t.Fatalf("Transition(stopping) error = %v", err)
+	}
+
+	helper := newRelaunchHelper(&RelaunchHelperConfig{
+		HomePaths:      homePaths,
+		OperationID:    operation.OperationID,
+		PollInterval:   10 * time.Millisecond,
+		ReleaseTimeout: 50 * time.Millisecond,
+		ReadyTimeout:   50 * time.Millisecond,
+	})
+	helper.processAlive = func(int) bool { return true }
+	helper.startDetached = func(context.Context, detachedStartRequest) (restartProcess, error) {
+		t.Fatal("helper.startDetached() was called before release conditions were met")
+		return nil, nil
+	}
+
+	err = helper.run(testutil.Context(t))
+	if err == nil || !strings.Contains(err.Error(), "release wait timed out") {
+		t.Fatalf("helper.run() error = %v, want release timeout", err)
+	}
+
+	persisted, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("store.Get() error = %v", err)
+	}
+	if got, want := persisted.Status, RestartStatusFailed; got != want {
+		t.Fatalf("persisted.Status = %q, want %q", got, want)
+	}
+}
+
+func TestRelaunchHelperStoppingTimeoutPersistsFailure(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+	}))
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-stopping-timeout",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 0,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	helper := newRelaunchHelper(&RelaunchHelperConfig{
+		HomePaths:      homePaths,
+		OperationID:    operation.OperationID,
+		PollInterval:   10 * time.Millisecond,
+		ReleaseTimeout: 50 * time.Millisecond,
+		ReadyTimeout:   50 * time.Millisecond,
+	})
+	helper.startDetached = func(context.Context, detachedStartRequest) (restartProcess, error) {
+		t.Fatal("helper.startDetached() was called before restart entered stopping")
+		return nil, nil
+	}
+
+	err = helper.run(testutil.Context(t))
+	if err == nil || !strings.Contains(err.Error(), "restart operation did not enter stopping before timeout") {
+		t.Fatalf("helper.run() error = %v, want stopping timeout", err)
+	}
+
+	persisted, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("store.Get() error = %v", err)
+	}
+	if got, want := persisted.Status, RestartStatusFailed; got != want {
+		t.Fatalf("persisted.Status = %q, want %q", got, want)
+	}
+	if !strings.Contains(persisted.FailureReason, "did not enter stopping before timeout") {
+		t.Fatalf("persisted.FailureReason = %q, want stopping timeout", persisted.FailureReason)
+	}
+}
+
+func TestRelaunchHelperReleaseConditionsMetBranches(t *testing.T) {
+	t.Parallel()
+
+	baseOperation := RestartOperation{
+		OperationID:   "restart-release-branches",
+		OldPID:        4242,
+		OldStartedAt:  time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath: filepath.Join(t.TempDir(), "daemon.sock"),
+	}
+
+	t.Run("Should Socket still exists", func(t *testing.T) {
+		t.Parallel()
+
+		homePaths := testHomePaths(t)
+		operation := baseOperation
+		operation.OldSocketPath = filepath.Join(t.TempDir(), "daemon.sock")
+		if err := os.WriteFile(operation.OldSocketPath, []byte("busy"), 0o600); err != nil {
+			t.Fatalf("os.WriteFile(socket) error = %v", err)
+		}
+
+		helper := newRelaunchHelper(&RelaunchHelperConfig{HomePaths: homePaths})
+		helper.processAlive = func(int) bool { return false }
+		helper.acquireLock = func(string, int) (*Lock, error) {
+			t.Fatal("helper.acquireLock() was called before old socket release")
+			return nil, nil
+		}
+
+		released, err := helper.releaseConditionsMet(operation)
+		if err != nil {
+			t.Fatalf("releaseConditionsMet() error = %v", err)
+		}
+		if released {
+			t.Fatal("releaseConditionsMet() = true, want false while socket exists")
+		}
+	})
+
+	t.Run("Should Daemon info still exists", func(t *testing.T) {
+		t.Parallel()
+
+		homePaths := testHomePaths(t)
+		helper := newRelaunchHelper(&RelaunchHelperConfig{HomePaths: homePaths})
+		helper.processAlive = func(int) bool { return false }
+		helper.acquireLock = func(string, int) (*Lock, error) {
+			t.Fatal("helper.acquireLock() was called before daemon info release")
+			return nil, nil
+		}
+		if err := WriteInfo(homePaths.DaemonInfo, Info{
+			PID:       7777,
+			Port:      4123,
+			StartedAt: time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		}); err != nil {
+			t.Fatalf("WriteInfo() error = %v", err)
+		}
+
+		released, err := helper.releaseConditionsMet(baseOperation)
+		if err != nil {
+			t.Fatalf("releaseConditionsMet() error = %v", err)
+		}
+		if released {
+			t.Fatal("releaseConditionsMet() = true, want false while daemon info exists")
+		}
+	})
+
+	t.Run("Should Daemon lock still held", func(t *testing.T) {
+		t.Parallel()
+
+		homePaths := testHomePaths(t)
+		helper := newRelaunchHelper(&RelaunchHelperConfig{HomePaths: homePaths})
+		helper.processAlive = func(int) bool { return false }
+		helper.acquireLock = func(string, int) (*Lock, error) {
+			return nil, errAlreadyRunning{pid: 5151}
+		}
+
+		released, err := helper.releaseConditionsMet(baseOperation)
+		if err != nil {
+			t.Fatalf("releaseConditionsMet() error = %v", err)
+		}
+		if released {
+			t.Fatal("releaseConditionsMet() = true, want false while lock is held")
+		}
+	})
+
+	t.Run("Should Lock probe release failure", func(t *testing.T) {
+		t.Parallel()
+
+		homePaths := testHomePaths(t)
+		helper := newRelaunchHelper(&RelaunchHelperConfig{HomePaths: homePaths})
+		helper.processAlive = func(int) bool { return false }
+		helper.acquireLock = func(string, int) (*Lock, error) {
+			return &Lock{
+				path: homePaths.DaemonLock,
+				releaseFn: func() error {
+					return errors.New("lock release probe failed")
+				},
+			}, nil
+		}
+
+		released, err := helper.releaseConditionsMet(baseOperation)
+		if err == nil || !strings.Contains(err.Error(), "lock release probe failed") {
+			t.Fatalf("releaseConditionsMet() error = %v, want release probe failure", err)
+		}
+		if released {
+			t.Fatal("releaseConditionsMet() = true, want false on release probe failure")
+		}
+	})
+
+	t.Run("Should Unexpected lock probe error", func(t *testing.T) {
+		t.Parallel()
+
+		homePaths := testHomePaths(t)
+		helper := newRelaunchHelper(&RelaunchHelperConfig{HomePaths: homePaths})
+		helper.processAlive = func(int) bool { return false }
+		helper.acquireLock = func(string, int) (*Lock, error) {
+			return nil, errors.New("probe blew up")
+		}
+
+		released, err := helper.releaseConditionsMet(baseOperation)
+		if err == nil || !strings.Contains(err.Error(), "probe blew up") {
+			t.Fatalf("releaseConditionsMet() error = %v, want probe failure", err)
+		}
+		if released {
+			t.Fatal("releaseConditionsMet() = true, want false on probe failure")
+		}
+	})
+}
+
+func TestMarkRestartReadyRequiresFreshDaemonInfo(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	cfg := testConfig(t, homePaths)
+	d := newTestDaemon(t, homePaths, &cfg)
+	d.config = cfg
+
+	oldStartedAt := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+	}))
+
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-ready-freshness",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       oldStartedAt,
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusStopping})
+	if err != nil {
+		t.Fatalf("Transition(stopping) error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusWaitingRelease})
+	if err != nil {
+		t.Fatalf("Transition(waiting_release) error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusStarting})
+	if err != nil {
+		t.Fatalf("Transition(starting) error = %v", err)
+	}
+
+	d.getenv = func(key string) string {
+		if key == RestartOperationEnvKey {
+			return operation.OperationID
+		}
+		return ""
+	}
+
+	sameInfo := Info{
+		PID:       operation.OldPID,
+		Port:      2123,
+		StartedAt: operation.OldStartedAt,
+	}
+	if err := d.markRestartReadyIfRequested(sameInfo); err == nil {
+		t.Fatal("markRestartReadyIfRequested() error = nil, want stale discovery rejection")
+	}
+
+	stillStarting, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("store.Get() after stale info error = %v", err)
+	}
+	if got, want := stillStarting.Status, RestartStatusStarting; got != want {
+		t.Fatalf("stillStarting.Status = %q, want %q", got, want)
+	}
+	if got := stillStarting.NewPID; got != 0 {
+		t.Fatalf("stillStarting.NewPID = %d, want 0 before success", got)
+	}
+
+	freshInfo := Info{
+		PID:       9393,
+		Port:      2123,
+		StartedAt: operation.OldStartedAt.Add(time.Second),
+	}
+	if err := d.markRestartReadyIfRequested(freshInfo); err != nil {
+		t.Fatalf("markRestartReadyIfRequested(fresh) error = %v", err)
+	}
+
+	ready, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("store.Get() ready error = %v", err)
+	}
+	if got, want := ready.Status, RestartStatusReady; got != want {
+		t.Fatalf("ready.Status = %q, want %q", got, want)
+	}
+	if got, want := ready.NewPID, 9393; got != want {
+		t.Fatalf("ready.NewPID = %d, want %d", got, want)
+	}
+	t.Run("Should withhold ready while booting", func(t *testing.T) {
+		d.admission.BeginBoot(t.Context())
+		if _, err := d.GetRestartOperation(t.Context(), operation.OperationID); !errors.Is(err, admission.ErrStarting) {
+			t.Fatalf("booting responder reported ready: %v", err)
+		}
+	})
+	t.Run("Should withhold ready while draining", func(t *testing.T) {
+		d.admission.FinishBoot()
+		d.admission.Drain()
+		if _, err := d.GetRestartOperation(t.Context(), operation.OperationID); !errors.Is(err, admission.ErrDraining) {
+			t.Fatalf("draining responder reported ready: %v", err)
+		}
+	})
+	t.Run("Should report ready while accepting work", func(t *testing.T) {
+		d.admission.Undrain()
+		if got, err := d.GetRestartOperation(
+			t.Context(),
+			operation.OperationID,
+		); err != nil ||
+			got.Status != RestartStatusReady {
+			t.Fatalf("active responder readiness=%+v err=%v", got, err)
+		}
+	})
+}
+
+func TestWaitForReadyReturnsFailureContextWhenPollingReadBreaks(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+	}))
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-read-failure",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	for _, status := range []RestartStatus{
+		RestartStatusStopping,
+		RestartStatusWaitingRelease,
+		RestartStatusStarting,
+	} {
+		operation, err = store.Transition(operation.OperationID, restartTransition{status: status})
+		if err != nil {
+			t.Fatalf("Transition(%s) error = %v", status, err)
+		}
+	}
+
+	if err := os.RemoveAll(homePaths.RestartsDir); err != nil {
+		t.Fatalf("os.RemoveAll(%q) error = %v", homePaths.RestartsDir, err)
+	}
+	if err := os.WriteFile(homePaths.RestartsDir, []byte("broken"), 0o600); err != nil {
+		t.Fatalf("os.WriteFile(%q) error = %v", homePaths.RestartsDir, err)
+	}
+
+	waitBlocked := make(chan struct{})
+	helper := newRelaunchHelper(&RelaunchHelperConfig{
+		HomePaths:    homePaths,
+		OperationID:  operation.OperationID,
+		PollInterval: 5 * time.Millisecond,
+		ReadyTimeout: 100 * time.Millisecond,
+	})
+	err = helper.waitForReady(testutil.Context(t), store, operation.OperationID, restartProcessStub{
+		pid: 9393,
+		wait: func() error {
+			<-waitBlocked
+			return nil
+		},
+	})
+	close(waitBlocked)
+
+	if err == nil || !strings.Contains(err.Error(), `load restart operation "restart-read-failure"`) {
+		t.Fatalf("waitForReady() error = %v, want restart-operation read failure context", err)
+	}
+}
+
+// TestWaitForReadyPreservesCancellationCause verifies canceling an observer does not claim the replacement failed.
+func TestWaitForReadyPreservesCancellationCause(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should preserve cancellation without failing a live replacement", func(t *testing.T) {
+		t.Parallel()
+		homePaths := testHomePaths(t)
+		store := newRestartStore(homePaths, sequentialTime([]time.Time{
+			time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+			time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+			time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+			time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+		}))
+		operation, err := store.Create(RestartOperation{
+			OperationID:        "restart-ready-canceled",
+			Status:             RestartStatusPending,
+			OldPID:             4242,
+			OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+			OldSocketPath:      homePaths.DaemonSocket,
+			ActiveSessionCount: 1,
+		})
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		for _, status := range []RestartStatus{
+			RestartStatusStopping,
+			RestartStatusWaitingRelease,
+			RestartStatusStarting,
+		} {
+			operation, err = store.Transition(operation.OperationID, restartTransition{status: status})
+			if err != nil {
+				t.Fatalf("Transition(%s) error = %v", status, err)
+			}
+		}
+
+		waitBlocked := make(chan struct{})
+		helper := newRelaunchHelper(&RelaunchHelperConfig{
+			HomePaths:     homePaths,
+			OperationID:   operation.OperationID,
+			PollInterval:  5 * time.Millisecond,
+			ReadyTimeout:  time.Second,
+			ExitDrainWait: 50 * time.Millisecond,
+		})
+		var missingContext context.Context
+		if err := helper.waitForReady(missingContext, store, operation.OperationID, restartProcessStub{
+			pid: 9393,
+			wait: func() error {
+				return errors.New("replacement should not be observed without context")
+			},
+		}); err == nil || !strings.Contains(err.Error(), "context is required") {
+			t.Fatalf("waitForReady(nil context) error = %v", err)
+		}
+		ctx, cancel := context.WithCancelCause(testutil.Context(t))
+		cancel(errors.New("operator canceled restart"))
+
+		err = helper.waitForReady(ctx, store, operation.OperationID, restartProcessStub{
+			pid: 9393,
+			wait: func() error {
+				<-waitBlocked
+				return nil
+			},
+		})
+		close(waitBlocked)
+
+		if err == nil {
+			t.Fatal("waitForReady(canceled) error = nil, want cancellation error")
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitForReady(canceled) error = %v, want context.Canceled", err)
+		}
+		if !strings.Contains(err.Error(), "operator canceled restart") ||
+			!strings.Contains(err.Error(), "replacement daemon readiness canceled") {
+			t.Fatalf("waitForReady(canceled) error = %v, want cancellation cause", err)
+		}
+		if strings.Contains(err.Error(), "did not become ready before timeout") {
+			t.Fatalf("waitForReady(canceled) error = %v, want cancellation instead of timeout", err)
+		}
+
+		persisted, err := store.Get(operation.OperationID)
+		if err != nil {
+			t.Fatalf("store.Get() error = %v", err)
+		}
+		if got, want := persisted.Status, RestartStatusStarting; got != want {
+			t.Fatalf("persisted.Status = %q, want %q", got, want)
+		}
+		if persisted.FailureReason != "" {
+			t.Fatalf(
+				"persisted.FailureReason = %q, want no persisted failure for an observation cancellation",
+				persisted.FailureReason,
+			)
+		}
+	})
+}
+
+func TestRestartOperationFreshInfoCheck(t *testing.T) {
+	t.Parallel()
+
+	operation := RestartOperation{
+		OldPID:       4242,
+		OldStartedAt: time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+	}
+
+	if operation.hasFreshDaemonInfo(Info{}) {
+		t.Fatal("hasFreshDaemonInfo(invalid info) = true, want false")
+	}
+	if !operation.hasFreshDaemonInfo(Info{
+		PID:       4242,
+		Port:      2123,
+		StartedAt: operation.OldStartedAt.Add(time.Second),
+	}) {
+		t.Fatal("hasFreshDaemonInfo(same pid new start time) = false, want true")
+	}
+}
+
+func TestRestartOperationIDFromEnvTrimsWhitespace(t *testing.T) {
+	t.Parallel()
+
+	got := restartOperationIDFromEnv(func(string) string { return "  restart-op  " })
+	if want := "restart-op"; got != want {
+		t.Fatalf("restartOperationIDFromEnv() = %q, want %q", got, want)
+	}
+}
+
+func TestRestartOperationIDFromEnvHandlesNilGetter(t *testing.T) {
+	t.Parallel()
+
+	if got := restartOperationIDFromEnv(nil); got != "" {
+		t.Fatalf("restartOperationIDFromEnv(nil) = %q, want empty string", got)
+	}
+}
+
+type restartProcessStub struct {
+	pid  int
+	wait func() error
+}
+
+func (p restartProcessStub) PID() int {
+	if p.pid <= 0 {
+		return 1
+	}
+	return p.pid
+}
+
+func (p restartProcessStub) Wait() error {
+	if p.wait != nil {
+		return p.wait()
+	}
+	return nil
+}
+
+func envValue(sandbox []string, key string) string {
+	prefix := key + "="
+	for _, entry := range sandbox {
+		if after, ok := strings.CutPrefix(entry, prefix); ok {
+			return after
+		}
+	}
+	return ""
+}
+
+func TestWithRestartOperationEnvReplacesAndAppends(t *testing.T) {
+	t.Parallel()
+
+	updated := withRestartOperationEnv([]string{"A=1", RestartOperationEnvKey + "=old"}, "new")
+	if got, want := envValue(updated, RestartOperationEnvKey), "new"; got != want {
+		t.Fatalf("envValue(updated) = %q, want %q", got, want)
+	}
+
+	appended := withRestartOperationEnv([]string{"A=1"}, "new")
+	if got, want := envValue(appended, RestartOperationEnvKey), "new"; got != want {
+		t.Fatalf("envValue(appended) = %q, want %q", got, want)
+	}
+}
+
+func sequentialTime(values []time.Time) func() time.Time {
+	var index atomic.Int64
+	return func() time.Time {
+		i := max(int(index.Add(1))-1, 0)
+		if i >= len(values) {
+			return values[len(values)-1]
+		}
+		return values[i]
+	}
+}
+
+func TestWithTimeoutCapHonorsEarlierDeadlineAndShortensLongerParent(t *testing.T) {
+	t.Parallel()
+
+	baseCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	sameCtx, sameCancel := withTimeoutCap(baseCtx, time.Second)
+	defer sameCancel()
+	if sameCtx != baseCtx {
+		t.Fatal("withTimeoutCap(later timeout) returned a different context")
+	}
+
+	shortenedCtx, shortenedCancel := withTimeoutCap(baseCtx, 10*time.Millisecond)
+	defer shortenedCancel()
+	if shortenedCtx == baseCtx {
+		t.Fatal("withTimeoutCap(shorter timeout) returned the parent context")
+	}
+	shortenedDeadline, ok := shortenedCtx.Deadline()
+	if !ok {
+		t.Fatal("withTimeoutCap(shorter timeout) did not add a deadline")
+	}
+	parentDeadline, ok := baseCtx.Deadline()
+	if !ok {
+		t.Fatal("baseCtx.Deadline() missing")
+	}
+	if !shortenedDeadline.Before(parentDeadline) {
+		t.Fatalf("shortened deadline %v is not earlier than parent deadline %v", shortenedDeadline, parentDeadline)
+	}
+
+	derivedCtx, derivedCancel := withTimeoutCap(t.Context(), 50*time.Millisecond)
+	defer derivedCancel()
+	deadline, ok := derivedCtx.Deadline()
+	if !ok {
+		t.Fatal("withTimeoutCap(background) did not add a deadline")
+	}
+	if time.Until(deadline) <= 0 {
+		t.Fatalf("derived deadline %v is not in the future", deadline)
+	}
+}
+
+func TestRunRelaunchHelperReplacementFailurePersistsFailedOperation(t *testing.T) {
+	t.Parallel()
+
+	homePaths, err := compozyconfig.ResolveHomePathsFrom(t.TempDir())
+	if err != nil {
+		t.Fatalf("ResolveHomePathsFrom() error = %v", err)
+	}
+	if err := compozyconfig.EnsureHomeLayout(homePaths); err != nil {
+		t.Fatalf("EnsureHomeLayout() error = %v", err)
+	}
+
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+	}))
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-helper-failure",
+		Status:             RestartStatusPending,
+		OldPID:             4242,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 4,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusStopping})
+	if err != nil {
+		t.Fatalf("Transition(stopping) error = %v", err)
+	}
+
+	helper := newRelaunchHelper(&RelaunchHelperConfig{
+		HomePaths:      homePaths,
+		OperationID:    operation.OperationID,
+		PollInterval:   10 * time.Millisecond,
+		ReleaseTimeout: 500 * time.Millisecond,
+		ReadyTimeout:   500 * time.Millisecond,
+	})
+	helper.processAlive = func(int) bool { return false }
+	helper.startDetached = func(context.Context, detachedStartRequest) (restartProcess, error) {
+		return restartProcessStub{
+			pid: 9393,
+			wait: func() error {
+				return errors.New("replacement boot failed")
+			},
+		}, nil
+	}
+
+	if err := helper.run(testutil.Context(t)); err == nil || !errors.Is(err, errReplacementDaemonExitedBeforeReady) {
+		t.Fatalf("helper.run() error = %v, want replacement-daemon exit sentinel", err)
+	}
+
+	persisted, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("store.Get() error = %v", err)
+	}
+	if got, want := persisted.Status, RestartStatusFailed; got != want {
+		t.Fatalf("persisted.Status = %q, want %q", got, want)
+	}
+	if got := persisted.NewPID; got != 0 {
+		t.Fatalf("persisted.NewPID = %d, want 0 when replacement never became ready", got)
+	}
+	if !strings.Contains(persisted.FailureReason, "replacement boot failed") {
+		t.Fatalf("persisted.FailureReason = %q, want replacement failure", persisted.FailureReason)
+	}
+}
+
+func TestRunRelaunchHelperWrapperUsesDefaultLauncherAndPersistsFailure(t *testing.T) {
+	t.Parallel()
+
+	homePaths := testHomePaths(t)
+	store := newRestartStore(homePaths, sequentialTime([]time.Time{
+		time.Date(2026, 4, 17, 12, 1, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 2, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 3, 0, 0, time.UTC),
+		time.Date(2026, 4, 17, 12, 4, 0, 0, time.UTC),
+	}))
+	operation, err := store.Create(RestartOperation{
+		OperationID:        "restart-wrapper-defaults",
+		Status:             RestartStatusPending,
+		OldPID:             999999,
+		OldStartedAt:       time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC),
+		OldSocketPath:      homePaths.DaemonSocket,
+		ActiveSessionCount: 0,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	operation, err = store.Transition(operation.OperationID, restartTransition{status: RestartStatusStopping})
+	if err != nil {
+		t.Fatalf("Transition(stopping) error = %v", err)
+	}
+
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "compozy-helper.sh")
+	script := "#!/bin/sh\nexit 0\n"
+	mode := os.FileMode(0o755)
+	if runtime.GOOS == "windows" {
+		scriptPath = filepath.Join(dir, "compozy-helper.cmd")
+		script = "@echo off\r\nexit /b 0\r\n"
+		mode = 0o600
+	}
+	if err := os.WriteFile(scriptPath, []byte(script), mode); err != nil {
+		t.Fatalf("os.WriteFile(script) error = %v", err)
+	}
+
+	err = RunRelaunchHelper(testutil.Context(t), &RelaunchHelperConfig{
+		HomePaths:      homePaths,
+		OperationID:    operation.OperationID,
+		Executable:     func() (string, error) { return scriptPath, nil },
+		Sandbox:        []string{"PATH=" + os.Getenv("PATH")},
+		PollInterval:   10 * time.Millisecond,
+		ReleaseTimeout: 200 * time.Millisecond,
+		ReadyTimeout:   200 * time.Millisecond,
+	})
+	if err == nil || !errors.Is(err, errReplacementDaemonExitedBeforeReady) {
+		t.Fatalf("RunRelaunchHelper() error = %v, want replacement-daemon exit sentinel", err)
+	}
+
+	persisted, err := store.Get(operation.OperationID)
+	if err != nil {
+		t.Fatalf("store.Get() error = %v", err)
+	}
+	if got, want := persisted.Status, RestartStatusFailed; got != want {
+		t.Fatalf("persisted.Status = %q, want %q", got, want)
+	}
+}
+
+// Invariant: an atomic update does not redirect relaunch to the renamed old executable.
+func TestRestartExecutableSurvivesBinarySwap(t *testing.T) {
+	if binary := os.Getenv("COMPOZY_RESTART_EXECUTABLE_PROBE"); binary != "" {
+		d := &Daemon{}
+		d.applySystemDefaults()
+		helper := newRelaunchHelper(&RelaunchHelperConfig{Executable: os.Executable})
+		if err := os.Rename(binary, binary+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(binary, []byte("replacement"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := d.executable()
+		if err != nil || got != binary {
+			t.Fatalf("restart executable after swap = %q, %v; want %q", got, err, binary)
+		}
+		if got, err := helper.cfg.Executable(); err != nil || got != binary {
+			t.Fatalf("replacement executable after swap = %q, %v; want %q", got, err, binary)
+		}
+		return
+	}
+	t.Run("Should retain the installation path after the running executable is renamed", func(t *testing.T) {
+		t.Parallel()
+		binary, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents, err := os.ReadFile(binary)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe := filepath.Join(root, "restart-probe"+filepath.Ext(binary))
+		if err := os.WriteFile(probe, contents, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), probe, "-test.run=^TestRestartExecutableSurvivesBinarySwap$")
+		cmd.Env = append(os.Environ(), "COMPOZY_RESTART_EXECUTABLE_PROBE="+probe)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("binary swap probe: %v\n%s", err, output)
+		}
+	})
+
+	t.Run("Should report and relaunch the installed version when the backup is gone", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("the version probe fixture uses a POSIX shell")
+		}
+		installPath := filepath.Join(t.TempDir(), "compozy")
+		backupPath := filepath.Join(filepath.Dir(installPath), ".compozy.compozy-backup-123")
+		if err := os.WriteFile(installPath, []byte("#!/bin/sh\nprintf 'compozy 1.2.3\\n'\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		homePaths := testHomePaths(t)
+		d := newTestDaemon(t, homePaths, testConfigPtr(t, homePaths))
+		d.executable = func() (string, error) { return backupPath, nil }
+		d.runtimeInstall = newRuntimeInstall(backupPath, backupPath, nil)
+		d.startedAt = time.Now().UTC()
+		d.pid = func() int { return 4242 }
+		d.signalProcess = func(int, syscall.Signal) error { return nil }
+		d.preflightReplacement = func(_ context.Context, req restartPreflightRequest) restartPreflightOutcome {
+			if req.binary != installPath {
+				t.Fatalf("preflight binary = %q, want %q", req.binary, installPath)
+			}
+			return restartPreflightOutcome{status: restartPreflightPassed}
+		}
+		d.startDetached = func(_ context.Context, req detachedStartRequest) (restartProcess, error) {
+			if req.binary != installPath {
+				t.Fatalf("relaunch binary = %q, want %q", req.binary, installPath)
+			}
+			return restartProcessStub{pid: 9001}, nil
+		}
+
+		status := d.RuntimeRestartStatus(t.Context())
+		if status == nil || !status.ReplacementAvailable || status.InstalledVersion != "1.2.3" {
+			t.Fatalf("restart status = %#v, want installed version 1.2.3", status)
+		}
+		if _, err := d.RequestRestart(t.Context()); err != nil {
+			t.Fatalf("RequestRestart() error = %v", err)
+		}
+	})
+
+	t.Run("Should detect a replacement at the same path and clear after a fresh launch", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("the version probe fixture uses a POSIX shell")
+		}
+		path := filepath.Join(t.TempDir(), "compozy")
+		if err := os.WriteFile(path, []byte("running executable"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		running, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		install := newRuntimeInstall(path, path, running)
+		if got := install.restartStatus(t.Context()); got != nil {
+			t.Fatalf("initial restart status = %#v, want nil", got)
+		}
+		if err := os.Rename(path, path+".old"); err != nil {
+			t.Fatal(err)
+		}
+		if got := install.restartStatus(t.Context()); got == nil || got.ReplacementAvailable {
+			t.Fatalf("missing replacement status = %#v, want pending with no replacement", got)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nprintf 'compozy 1.2.3\\n'\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got := install.restartStatus(t.Context()); got == nil || got.InstalledVersion != "1.2.3" {
+			t.Fatalf("replacement restart status = %#v, want installed version 1.2.3", got)
+		}
+		replacement, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := newRuntimeInstall(path, path, replacement).restartStatus(t.Context()); got != nil {
+			t.Fatalf("fresh daemon restart status = %#v, want nil", got)
+		}
+	})
+
+	t.Run("Should select a replacement after the original launch symlink changes", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("the test fixture requires a POSIX shell and symlink support")
+		}
+		root := t.TempDir()
+		launchPath := filepath.Join(root, "compozy")
+		oldPath := filepath.Join(root, "compozy-1.2.2")
+		replacement := filepath.Join(root, "compozy-1.2.3")
+		if err := os.WriteFile(oldPath, []byte("running executable"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(replacement, []byte("#!/bin/sh\nprintf 'compozy 1.2.3\\n'\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(oldPath, launchPath); err != nil {
+			t.Fatal(err)
+		}
+		running, err := os.Stat(oldPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		relative, err := filepath.Rel(cwd, launchPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		install := newRuntimeInstall(oldPath, relative, running)
+		if err := os.Remove(launchPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(replacement, launchPath); err != nil {
+			t.Fatal(err)
+		}
+		if got := newRuntimeInstall(oldPath, relative, running).installPath; got != oldPath {
+			t.Fatalf("unrelated launch path selected %q, want %q", got, oldPath)
+		}
+		if got := install.restartStatus(t.Context()); got == nil || got.InstalledVersion != "1.2.3" {
+			t.Fatalf("replacement restart status = %#v, want installed version 1.2.3", got)
+		}
+	})
+}
+
+// stubRestartPreflight keeps restart tests from executing a replacement binary.
+func stubRestartPreflight(status restartPreflightStatus) restartPreflightFunc {
+	return func(context.Context, restartPreflightRequest) restartPreflightOutcome {
+		return restartPreflightOutcome{status: status}
+	}
+}
+
+func TestRequestRestartPreflightsReplacementBeforeSignal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should refuse an unlaunchable managed replacement", func(t *testing.T) {
+		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("service-managed restart requires systemd or launchd")
+		}
+		missing := filepath.Join(t.TempDir(), "missing-compozy")
+		probe := restartRequestRuntime{
+			executable: func() (string, error) { return missing, nil },
+			preflight:  defaultRestartPreflight,
+		}
+		err := probe.preflightReplacement(t.Context(), "missing-replacement", true)
+		if !errors.Is(err, ErrRestartPreflightFailed) || !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pre-flight error = %v, want an unavailable executable", err)
+		}
+	})
+
+	type restartProbe struct {
+		daemon      *Daemon
+		homePaths   compozyconfig.HomePaths
+		preflighted []restartPreflightRequest
+		launched    int
+		signaled    int
+	}
+	newProbe := func(t *testing.T, outcome restartPreflightOutcome) *restartProbe {
+		t.Helper()
+		homePaths := testHomePaths(t)
+		cfg := testConfig(t, homePaths)
+		d := newTestDaemon(t, homePaths, &cfg)
+		d.config = cfg
+		d.startedAt = time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+		d.pid = func() int { return 4242 }
+		d.executable = func() (string, error) { return "/usr/bin/compozy", nil }
+		probe := &restartProbe{daemon: d, homePaths: homePaths}
+		d.preflightReplacement = func(_ context.Context, req restartPreflightRequest) restartPreflightOutcome {
+			if probe.launched != 0 || probe.signaled != 0 {
+				t.Errorf("pre-flight ran after launch=%d signal=%d, want before both", probe.launched, probe.signaled)
+			}
+			probe.preflighted = append(probe.preflighted, req)
+			return outcome
+		}
+		d.startDetached = func(context.Context, detachedStartRequest) (restartProcess, error) {
+			probe.launched++
+			return restartProcessStub{pid: 9001}, nil
+		}
+		d.signalProcess = func(int, syscall.Signal) error {
+			probe.signaled++
+			return nil
+		}
+		return probe
+	}
+
+	t.Run("Should keep the daemon unsignaled and record the failure when pre-flight fails", func(t *testing.T) {
+		t.Parallel()
+		reason := "config: daemon: load global config: unknown key"
+		probe := newProbe(t, restartPreflightOutcome{status: restartPreflightFailed, reason: reason})
+
+		_, err := settingsRestartController{daemon: probe.daemon}.RequestRestart(testutil.Context(t))
+		if !errors.Is(err, ErrRestartPreflightFailed) || !strings.Contains(err.Error(), reason) {
+			t.Fatalf("RequestRestart() error = %v, want pre-flight failure carrying %q", err, reason)
+		}
+		if got, want := core.StatusForSettingsError(err), http.StatusConflict; got != want {
+			t.Fatalf("StatusForSettingsError() = %d, want %d so transports do not mask the reason", got, want)
+		}
+		if probe.launched != 0 || probe.signaled != 0 {
+			t.Fatalf("launched=%d signaled=%d, want the running daemon untouched", probe.launched, probe.signaled)
+		}
+		probe.daemon.mu.Lock()
+		restartRequested := probe.daemon.restartRequested
+		probe.daemon.mu.Unlock()
+		if restartRequested {
+			t.Fatal("restartRequested = true, want the daemon to keep serving")
+		}
+		if got := len(probe.preflighted); got != 1 {
+			t.Fatalf("pre-flight runs = %d, want 1", got)
+		}
+		request := probe.preflighted[0]
+		if request.binary != "/usr/bin/compozy" ||
+			strings.Join(request.args, " ") != "daemon "+RestartPreflightCommand {
+			t.Fatalf("pre-flight request = %q %q, want the daemon pre-flight", request.binary, request.args)
+		}
+		if got := envValue(request.sandbox, RestartOperationEnvKey); got != "" {
+			t.Fatalf("pre-flight env restart operation id = %q, want no internal handoff state", got)
+		}
+
+		entries, err := os.ReadDir(probe.homePaths.RestartsDir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("restart journal entries = %d, %v; want exactly one failed operation", len(entries), err)
+		}
+		operationID := strings.TrimSuffix(entries[0].Name(), ".json")
+		persisted, err := ReadRestartOperation(probe.homePaths, operationID)
+		if err != nil {
+			t.Fatalf("ReadRestartOperation() error = %v", err)
+		}
+		if got, want := persisted.Status, RestartStatusFailed; got != want {
+			t.Fatalf("persisted.Status = %q, want %q", got, want)
+		}
+		if !strings.Contains(persisted.FailureReason, reason) {
+			t.Fatalf("persisted.FailureReason = %q, want %q", persisted.FailureReason, reason)
+		}
+	})
+
+	// Invariant: one restart owns the daemon at a time; the claim is held through pre-flight and
+	// helper launch and returned by a request that fails. Owner: daemon restart request.
+	t.Run("Should refuse an overlapping request and accept one after a failed request", func(t *testing.T) {
+		t.Parallel()
+		probe := newProbe(t, restartPreflightOutcome{status: restartPreflightPassed})
+		inPreflight, releasePreflight := make(chan struct{}), make(chan struct{})
+		failing := restartPreflightOutcome{status: restartPreflightFailed, reason: "config: bad key"}
+		outcomes := []restartPreflightOutcome{failing, {status: restartPreflightPassed}}
+		probe.daemon.preflightReplacement = func(
+			_ context.Context,
+			req restartPreflightRequest,
+		) restartPreflightOutcome {
+			probe.preflighted = append(probe.preflighted, req)
+			if len(probe.preflighted) == len(outcomes) {
+				close(inPreflight)
+				<-releasePreflight
+			}
+			return outcomes[len(probe.preflighted)-1]
+		}
+
+		if _, err := probe.daemon.RequestRestart(testutil.Context(t)); !errors.Is(err, ErrRestartPreflightFailed) {
+			t.Fatalf("RequestRestart(failing) error = %v, want pre-flight failure", err)
+		}
+		type result struct {
+			operation RestartOperation
+			err       error
+		}
+		owner := make(chan result, 1)
+		go func() {
+			operation, err := probe.daemon.RequestRestart(testutil.Context(t))
+			owner <- result{operation: operation, err: err}
+		}()
+		<-inPreflight
+		if _, err := probe.daemon.RequestRestart(testutil.Context(t)); !errors.Is(err, ErrRestartInProgress) {
+			t.Fatalf("RequestRestart(overlapping) error = %v, want %v", err, ErrRestartInProgress)
+		}
+		close(releasePreflight)
+		owned := <-owner
+		if owned.err != nil || owned.operation.Status != RestartStatusStopping {
+			t.Fatalf("RequestRestart(owner) = %q, %v; want a stopping operation", owned.operation.Status, owned.err)
+		}
+		if _, err := probe.daemon.RequestRestart(testutil.Context(t)); !errors.Is(err, ErrRestartInProgress) {
+			t.Fatalf("RequestRestart(after signal) error = %v, want %v", err, ErrRestartInProgress)
+		}
+		if len(probe.preflighted) != 2 || probe.launched != 1 || probe.signaled != 1 {
+			t.Fatalf("preflight=%d launched=%d signaled=%d, want two pre-flights and one launch and signal",
+				len(probe.preflighted), probe.launched, probe.signaled)
+		}
+		entries, err := os.ReadDir(probe.homePaths.RestartsDir)
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("restart journal entries = %d, %v; want none for the refused requests", len(entries), err)
+		}
+	})
+
+	proceeding := []struct {
+		name   string
+		status restartPreflightStatus
+	}{
+		{name: "Should restart when the replacement passes pre-flight", status: restartPreflightPassed},
+		{
+			name:   "Should restart as before when the replacement does not support pre-flight",
+			status: restartPreflightUnavailable,
+		},
+		{name: "Should restart as before when pre-flight times out", status: restartPreflightTimedOut},
+	}
+	for _, tc := range proceeding {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			probe := newProbe(t, restartPreflightOutcome{status: tc.status, reason: "not conclusive"})
+
+			operation, err := probe.daemon.RequestRestart(testutil.Context(t))
+			if err != nil {
+				t.Fatalf("RequestRestart() error = %v", err)
+			}
+			if got, want := operation.Status, RestartStatusStopping; got != want {
+				t.Fatalf("operation.Status = %q, want %q", got, want)
+			}
+			if len(probe.preflighted) != 1 || probe.launched != 1 || probe.signaled != 1 {
+				t.Fatalf(
+					"preflight=%d launched=%d signaled=%d, want one of each",
+					len(probe.preflighted), probe.launched, probe.signaled,
+				)
+			}
+		})
+	}
+}
+
+func TestClassifyRestartPreflight(t *testing.T) {
+	t.Parallel()
+
+	failedReport := `{"schema":"` + RestartPreflightSchema + `","ok":false,"stage":"config","error":"bad key"}`
+	passedReport := `{"schema":"` + RestartPreflightSchema + `","ok":true,"warnings":["plan not conclusive"]}`
+	cases := []struct {
+		name       string
+		stdout     string
+		waitErr    error
+		ctxErr     error
+		wantStatus restartPreflightStatus
+		wantReason string
+	}{
+		{
+			name:       "Should fail on a positive failure report",
+			stdout:     "noise\n" + failedReport + "\n",
+			waitErr:    errors.New("exit status 1"),
+			wantStatus: restartPreflightFailed,
+			wantReason: "config: bad key",
+		},
+		{
+			name:       "Should fail on a positive failure report even after the timeout",
+			stdout:     failedReport,
+			waitErr:    errors.New("signal: killed"),
+			ctxErr:     context.DeadlineExceeded,
+			wantStatus: restartPreflightFailed,
+			wantReason: "config: bad key",
+		},
+		{
+			name:       "Should pass on a passing report",
+			stdout:     passedReport + "\n",
+			wantStatus: restartPreflightPassed,
+			wantReason: "plan not conclusive",
+		},
+		{
+			name:       "Should be unavailable when an older binary prints help and exits zero",
+			stdout:     "Manage the CompozyOS daemon\n\nUsage:\n  compozy daemon [command]\n",
+			wantStatus: restartPreflightUnavailable,
+		},
+		{
+			name:       "Should be unavailable when an older binary rejects the unknown command",
+			waitErr:    errors.New("exit status 1"),
+			wantStatus: restartPreflightUnavailable,
+			wantReason: "exit status 1",
+		},
+		{
+			name:       "Should be unavailable for a report of another schema",
+			stdout:     `{"schema":"compozy.daemon.preflight/v9","ok":false,"error":"future"}`,
+			waitErr:    errors.New("exit status 1"),
+			wantStatus: restartPreflightUnavailable,
+		},
+		{
+			name:       "Should time out when nothing was reported before the deadline",
+			waitErr:    errors.New("signal: killed"),
+			ctxErr:     context.DeadlineExceeded,
+			wantStatus: restartPreflightTimedOut,
+		},
+		{
+			name:       "Should be unavailable when the request was canceled",
+			waitErr:    errors.New("signal: killed"),
+			ctxErr:     context.Canceled,
+			wantStatus: restartPreflightUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			outcome := classifyRestartPreflight([]byte(tc.stdout), tc.waitErr, tc.ctxErr)
+			if outcome.status != tc.wantStatus {
+				t.Fatalf("status = %q (%s), want %q", outcome.status, outcome.reason, tc.wantStatus)
+			}
+			if !strings.Contains(outcome.reason, tc.wantReason) {
+				t.Fatalf("reason = %q, want it to contain %q", outcome.reason, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestDefaultRestartPreflightRunsReplacementCommand(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell as the replacement command")
+	}
+
+	failedReport := `{"schema":"` + RestartPreflightSchema + `","ok":false,"stage":"migration_plan","error":"ahead"}`
+	passedReport := `{"schema":"` + RestartPreflightSchema + `","ok":true}`
+	cases := []struct {
+		name       string
+		binary     string
+		script     string
+		timeout    time.Duration
+		wantStatus restartPreflightStatus
+		wantReason string
+	}{
+		{
+			name:       "Should report the failure the replacement printed before exiting non-zero",
+			binary:     "/bin/sh",
+			script:     "printf '%s\\n' '" + failedReport + "'; exit 1",
+			wantStatus: restartPreflightFailed,
+			wantReason: "migration_plan: ahead",
+		},
+		{
+			name:       "Should pass when the replacement reports it can boot",
+			binary:     "/bin/sh",
+			script:     "printf '%s\\n' '" + passedReport + "'",
+			wantStatus: restartPreflightPassed,
+		},
+		{
+			name:       "Should be unavailable when the replacement prints no report",
+			binary:     "/bin/sh",
+			script:     "echo usage; exit 0",
+			wantStatus: restartPreflightUnavailable,
+		},
+		{
+			name:       "Should be unavailable when the replacement cannot be started",
+			binary:     filepath.Join(t.TempDir(), "missing-compozy"),
+			wantStatus: restartPreflightUnavailable,
+		},
+		{
+			name:       "Should fail when a failing replacement prints more than the capture keeps",
+			binary:     "/bin/sh",
+			script:     "head -c 70000 /dev/zero | tr '\\0' 'x'; exit 1",
+			wantStatus: restartPreflightFailed,
+			wantReason: "report larger than",
+		},
+		{
+			name:       "Should not read oversized output without a report as a missing command",
+			binary:     "/bin/sh",
+			script:     "head -c 70000 /dev/zero | tr '\\0' 'x'; exit 0",
+			wantStatus: restartPreflightUnavailable,
+			wantReason: "held no readable report",
+		},
+		{
+			name:       "Should time out without blocking on a replacement that never reports",
+			binary:     "/bin/sh",
+			script:     "sleep 30",
+			timeout:    300 * time.Millisecond,
+			wantStatus: restartPreflightTimedOut,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := testutil.Context(t)
+			if tc.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+				defer cancel()
+			}
+			outcome := defaultRestartPreflight(ctx, restartPreflightRequest{
+				binary:  tc.binary,
+				args:    []string{"-c", tc.script},
+				sandbox: os.Environ(),
+			})
+			if outcome.status != tc.wantStatus {
+				t.Fatalf("status = %q (%s), want %q", outcome.status, outcome.reason, tc.wantStatus)
+			}
+			if !strings.Contains(outcome.reason, tc.wantReason) {
+				t.Fatalf("reason = %q, want it to contain %q", outcome.reason, tc.wantReason)
+			}
+		})
+	}
+}
+
+func TestRunRestartPreflightReportsBootReadiness(t *testing.T) {
+	t.Parallel()
+
+	noEnv := func(string) string { return "" }
+	run := func(t *testing.T, homePaths compozyconfig.HomePaths, loadLaunchConfig func() error) RestartPreflightReport {
+		t.Helper()
+		report := RunRestartPreflight(testutil.Context(t), &RestartPreflightConfig{
+			HomePaths:        homePaths,
+			Getenv:           noEnv,
+			LoadLaunchConfig: loadLaunchConfig,
+		})
+		if got, want := report.Schema, RestartPreflightSchema; got != want {
+			t.Fatalf("report.Schema = %q, want %q", got, want)
+		}
+		return report
+	}
+
+	t.Run("Should plan a fresh home without creating its database", func(t *testing.T) {
+		t.Parallel()
+		homePaths := testHomePaths(t)
+
+		report := run(t, homePaths, nil)
+		if !report.OK || len(report.Migrations) != 1 || report.Migrations[0].Pending == 0 {
+			t.Fatalf("report = %+v, want a passing plan with pending migrations", report)
+		}
+		if _, err := os.Stat(homePaths.DatabaseFile); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Stat(database) error = %v, want pre-flight to leave it absent", err)
+		}
+	})
+
+	t.Run("Should pass with nothing pending on a database at this binary's head", func(t *testing.T) {
+		t.Parallel()
+		homePaths := testHomePaths(t)
+		if err := daemonTestStoreSeed.Clone(homePaths.DatabaseFile); err != nil {
+			t.Fatalf("daemon store seed Clone() error = %v", err)
+		}
+
+		report := run(t, homePaths, nil)
+		if !report.OK || len(report.Migrations) != 1 {
+			t.Fatalf("report = %+v, want a passing plan", report)
+		}
+		plan := report.Migrations[0]
+		if plan.Pending != 0 || plan.Version != plan.HeadVersion || plan.HeadVersion == 0 {
+			t.Fatalf("plan = %+v, want the database at head with nothing pending", plan)
+		}
+	})
+
+	t.Run("Should fail on a configuration the replacement cannot load", func(t *testing.T) {
+		t.Parallel()
+		homePaths := testHomePaths(t)
+		if err := os.WriteFile(homePaths.ConfigFile, []byte("[daemon\n"), 0o600); err != nil {
+			t.Fatalf("os.WriteFile(config) error = %v", err)
+		}
+
+		report := run(t, homePaths, nil)
+		if report.OK || report.Stage != RestartPreflightStageConfig || strings.TrimSpace(report.Error) == "" {
+			t.Fatalf("report = %+v, want a config failure with its reason", report)
+		}
+	})
+
+	t.Run("Should fail when the launch configuration cannot be loaded", func(t *testing.T) {
+		t.Parallel()
+		report := run(t, testHomePaths(t), func() error { return errors.New("config: unknown key agents.bogus") })
+		if report.OK || report.Stage != RestartPreflightStageConfig ||
+			!strings.Contains(report.FailureReason(), "unknown key agents.bogus") {
+			t.Fatalf("report = %+v, want the launch config failure", report)
+		}
+	})
+
+	// Invariant: a failure report always fits the capture of the daemon that reads it, so an
+	// oversized reason still refuses the restart. Owner: restart pre-flight report.
+	t.Run("Should bound an oversized failure reason so the report stays readable", func(t *testing.T) {
+		t.Parallel()
+		report := run(t, testHomePaths(t), func() error {
+			return errors.New("config: unknown key " + strings.Repeat("\u00e9\x01", restartPreflightOutputLimit))
+		})
+		if report.OK || len(report.Error) > restartPreflightTextLimit || !utf8.ValidString(report.Error) ||
+			!strings.HasSuffix(report.Error, restartPreflightTextTruncation) {
+			t.Fatalf("report.Error is %d bytes, want a valid reason bounded to %d", len(report.Error),
+				restartPreflightTextLimit)
+		}
+		payload, err := json.Marshal(report)
+		if err != nil {
+			t.Fatalf("json.Marshal(report) error = %v", err)
+		}
+		output := &restartPreflightOutput{limit: restartPreflightOutputLimit}
+		if _, err := output.Write(append(payload, '\n')); err != nil {
+			t.Fatalf("output.Write() error = %v", err)
+		}
+		outcome := classifyRestartPreflightOutput(output, errors.New("exit status 1"), nil)
+		if output.truncated || outcome.status != restartPreflightFailed ||
+			!strings.Contains(outcome.reason, "config: unknown key") {
+			t.Fatalf("outcome = %q (%.80s), truncated=%t; want the bounded failure report", outcome.status,
+				outcome.reason, output.truncated)
+		}
+	})
+
+	t.Run("Should fail on a global database ahead of this binary without changing it", func(t *testing.T) {
+		t.Parallel()
+		homePaths := testHomePaths(t)
+		if err := daemonTestStoreSeed.Clone(homePaths.DatabaseFile); err != nil {
+			t.Fatalf("daemon store seed Clone() error = %v", err)
+		}
+		const aheadVersion = int64(99990101000000)
+		db, err := sql.Open("sqlite", homePaths.DatabaseFile)
+		if err != nil {
+			t.Fatalf("sql.Open() error = %v", err)
+		}
+		if _, err := db.ExecContext(
+			testutil.Context(t),
+			`INSERT INTO goose_db_version_global (version_id, is_applied) VALUES (?, 1)`,
+			aheadVersion,
+		); err != nil {
+			t.Fatalf("record ahead migration version: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("db.Close() error = %v", err)
+		}
+
+		report := run(t, homePaths, nil)
+		if report.OK || report.Stage != RestartPreflightStageMigrations || !strings.Contains(report.Error, "ahead") {
+			t.Fatalf("report = %+v, want an ahead-schema refusal", report)
+		}
+	})
+}
+
+// Invariant: concurrent ReadRestartOperation calls observe only complete, valid restart records
+// while restartStore repeatedly replaces restarts/<id>.json via fileutil.AtomicWriteFile.
+// Owner: internal/daemon restart journal; canonical suite: restart_test.go.
+func TestRestartStoreConcurrentReadDuringProgressUpdates(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should read valid snapshots concurrently with repeated progress writes", func(t *testing.T) {
+		t.Parallel()
+
+		homePaths := testHomePaths(t)
+		now := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+		store := newRestartStore(homePaths, func() time.Time { return now })
+
+		const operationID = "restart-concurrent-read"
+		if _, err := store.Create(RestartOperation{
+			OperationID:        operationID,
+			Status:             RestartStatusPending,
+			OldPID:             4242,
+			OldStartedAt:       now,
+			OldSocketPath:      homePaths.DaemonSocket,
+			ActiveSessionCount: 1,
+		}); err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		for _, status := range []RestartStatus{
+			RestartStatusStopping,
+			RestartStatusWaitingRelease,
+			RestartStatusStarting,
+		} {
+			if _, err := store.Transition(operationID, restartTransition{status: status}); err != nil {
+				t.Fatalf("Transition(%s) error = %v", status, err)
+			}
+		}
+
+		const updates int64 = 40
+		ctx, cancel := context.WithCancel(t.Context())
+		readErr := make(chan error, 1)
+		readerStarted := make(chan struct{})
+		intermediateRead := make(chan struct{})
+		readyRead := make(chan struct{})
+		readerDone := make(chan struct{})
+		go func() {
+			defer close(readerDone)
+			started, sawIntermediate, sawReady := false, false, false
+			for {
+				select {
+				case <-ctx.Done():
+					readErr <- nil
+					return
+				default:
+				}
+				op, err := ReadRestartOperation(homePaths, operationID)
+				if err != nil {
+					readErr <- fmt.Errorf("ReadRestartOperation() error = %w", err)
+					return
+				}
+				if op.OperationID != operationID {
+					readErr <- fmt.Errorf("ReadRestartOperation().OperationID = %q, want %q", op.OperationID, operationID)
+					return
+				}
+				if !started {
+					started = true
+					close(readerStarted)
+				}
+				if !sawIntermediate && op.Progress != nil &&
+					op.Progress.Stage == "migrate_global" &&
+					op.Progress.Completed > 0 && op.Progress.Completed < updates &&
+					op.Progress.Total == updates {
+					sawIntermediate = true
+					close(intermediateRead)
+				}
+				if !sawReady && op.Status == RestartStatusReady && op.NewPID == 9900 {
+					sawReady = true
+					close(readyRead)
+				}
+			}
+		}()
+		var readerJoined atomic.Bool
+		stopReader := func() error {
+			cancel()
+			if !readerJoined.CompareAndSwap(false, true) {
+				return nil
+			}
+			return <-readErr
+		}
+		defer func() {
+			if err := stopReader(); err != nil {
+				t.Errorf("concurrent restart reader failed: %v", err)
+			}
+		}()
+
+		waitSignal := func(label string, ch <-chan struct{}) {
+			t.Helper()
+			timer := time.NewTimer(5 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-ch:
+			case <-readerDone:
+				t.Fatalf("concurrent restart reader exited before %s: %v", label, stopReader())
+			case <-timer.C:
+				t.Fatalf("concurrent restart reader did not %s", label)
+			case <-t.Context().Done():
+				t.Fatalf("concurrent restart reader canceled before %s: %v", label, t.Context().Err())
+			}
+		}
+
+		waitSignal("start", readerStarted)
+
+		for step := int64(1); step <= updates; step++ {
+			recorded, err := store.RecordProgress(operationID, &RestartProgress{
+				Stage:     "migrate_global",
+				Completed: step,
+				Total:     updates,
+			})
+			if err != nil || !recorded {
+				t.Fatalf("RecordProgress(%d) = %t, %v; want true, nil", step, recorded, err)
+			}
+			if step == updates/2 {
+				waitSignal("observe intermediate progress update", intermediateRead)
+			}
+		}
+		if _, err := store.Transition(operationID, restartTransition{
+			status: RestartStatusReady,
+			newPID: 9900,
+		}); err != nil {
+			t.Fatalf("Transition(ready) error = %v", err)
+		}
+		waitSignal("observe ready transition", readyRead)
+
+		if err := stopReader(); err != nil {
+			t.Fatal(err)
+		}
+
+		final, err := ReadRestartOperation(homePaths, operationID)
+		if err != nil {
+			t.Fatalf("ReadRestartOperation(final) error = %v", err)
+		}
+		if final.Status != RestartStatusReady || final.NewPID != 9900 {
+			t.Fatalf("final operation = %+v, want ready with PID 9900", final)
+		}
+	})
+}

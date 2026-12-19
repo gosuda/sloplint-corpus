@@ -1,0 +1,356 @@
+package session
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strconv"
+
+	"github.com/Gaurav-Gosain/tuios/internal/review"
+	"github.com/Gaurav-Gosain/tuios/internal/worktree"
+)
+
+// ErrVerbNoCheckpoint reports a checkpoint number the pane does not have.
+// Nothing was read or changed.
+const ErrVerbNoCheckpoint = "no_checkpoint"
+
+func checkpointVerbs() map[string]verbEntry {
+	return map[string]verbEntry{
+		"list-checkpoints": {
+			scope: scopeRead,
+			link:  needList,
+			params: []verbParam{
+				sessionParam,
+				windowParam,
+			},
+			returns: []verbParam{
+				{Name: "session", Type: "string"},
+				{Name: "window", Type: "string"},
+				{Name: "worktree", Type: "string"},
+				{Name: "enabled", Type: "bool"},
+				{Name: "keep", Type: "int"},
+				{Name: "checkpoints", Type: "[]object"},
+				{Name: "untrusted", Type: "bool"},
+			},
+			handler: (*Daemon).verbListCheckpoints,
+		},
+		"checkpoint-diff": {
+			scope: scopeRead,
+			link:  needWrite,
+			params: []verbParam{
+				sessionParam,
+				windowParam,
+				{Name: "n", Type: "int"},
+				{Name: "paths", Type: "[]string"},
+				{Name: "context", Type: "int", Default: "3"},
+			},
+			returns: []verbParam{
+				{Name: "session", Type: "string"},
+				{Name: "window", Type: "string"},
+				{Name: "worktree", Type: "string"},
+				{Name: "checkpoint", Type: "object"},
+				{Name: "base", Type: "string"},
+				{Name: "base_tree", Type: "string"},
+				{Name: "files", Type: "[]object"},
+				{Name: "totals", Type: "object"},
+				{Name: "truncated", Type: "bool"},
+				{Name: "untrusted", Type: "bool"},
+			},
+			handler: (*Daemon).verbCheckpointDiff,
+		},
+		"restore-checkpoint": {
+			scope: scopeWrite,
+			link:  needWrite,
+			params: []verbParam{
+				sessionParam,
+				windowParam,
+				{Name: "n", Type: "int", Required: true},
+				{Name: "force", Type: "bool", Default: "false"},
+			},
+			returns: []verbParam{
+				{Name: "session", Type: "string"},
+				{Name: "window", Type: "string"},
+				{Name: "worktree", Type: "string"},
+				{Name: "restored", Type: "object"},
+				{Name: "safety", Type: "object"},
+				{Name: "written", Type: "[]string"},
+				{Name: "removed", Type: "[]string"},
+				{Name: "skipped", Type: "[]string"},
+			},
+			handler: (*Daemon).verbRestoreCheckpoint,
+		},
+	}
+}
+
+func (d *Daemon) checkpointTarget(cs *connState, sessionName, window string) (*Session, WindowState, reviewRepo, *verbError) {
+	sess, target, verr := d.resolveVerbPane(cs, sessionName, window)
+	if verr != nil {
+		return nil, WindowState{}, reviewRepo{}, verr
+	}
+	if target.Host != "" {
+		return nil, WindowState{}, reviewRepo{}, hintedVerbError(ErrVerbNotRepo, "window "+shortWindowID(target.ID)+" runs on "+echoName(target.Host)+", and its checkpoints are there, not here", &VerbHint{
+			Detail: "Nothing was read or changed. Checkpoints of a pane on another machine are not supported yet. Attach to that machine and use them there.",
+		})
+	}
+	repo, verr := d.paneRepo(sess, target)
+	if verr != nil {
+		return nil, WindowState{}, reviewRepo{}, verr
+	}
+	return sess, target, repo, nil
+}
+
+func checkpointGitFailed(err error, changed bool) *verbError {
+	detail := "Nothing in the work tree was changed."
+	if changed {
+		detail = "The restore stopped part of the way. The safety checkpoint holds the work tree as it was before. Restore it to go back."
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		detail = "git took longer than " + checkpointTimeout.String() + ". " + detail
+	}
+	return hintedVerbError(ErrVerbGitFailed, err.Error(), &VerbHint{Detail: detail})
+}
+
+func noCheckpoint(sess *Session, target WindowState, n int, list []worktree.Checkpoint) *verbError {
+	avail := make([]string, 0, len(list))
+	for _, cp := range list {
+		avail = append(avail, strconv.Itoa(cp.N))
+	}
+	msg := "window " + shortWindowID(target.ID) + " has no checkpoint " + strconv.Itoa(n)
+	if n == 0 {
+		msg = "window " + shortWindowID(target.ID) + " has no checkpoints"
+	}
+	return hintedVerbError(ErrVerbNoCheckpoint, msg, &VerbHint{
+		Param:     "n",
+		Available: avail,
+		Command:   "tuios checkpoint list -s " + sess.Name() + " -w " + shortWindowID(target.ID),
+		Detail:    "Nothing was read or changed. A checkpoint is taken when the pane's agent finishes a turn that changed a file in its git work tree.",
+	})
+}
+
+func checkpointsOfPane(ctx context.Context, repo reviewRepo, window string) ([]worktree.Checkpoint, error) {
+	list, err := worktree.ListCheckpoints(ctx, repo.root, window)
+	if err != nil {
+		return nil, err
+	}
+	if list == nil {
+		list = []worktree.Checkpoint{}
+	}
+	return list, nil
+}
+
+func (d *Daemon) verbListCheckpoints(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Session string `json:"session"`
+		Window  string `json:"window"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	sess, target, repo, verr := d.checkpointTarget(cs, p.Session, p.Window)
+	if verr != nil {
+		return nil, verr
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, checkpointTimeout)
+	defer cancel()
+	list, err := checkpointsOfPane(ctx, repo, target.ID)
+	if err != nil {
+		return nil, checkpointGitFailed(err, false)
+	}
+	return map[string]any{
+		"type":        "checkpoint_list",
+		"session":     sess.Name(),
+		"window":      target.ID,
+		"worktree":    repo.root,
+		"enabled":     !d.checkpoints.off.Load(),
+		"keep":        d.checkpointKeep(),
+		"checkpoints": list,
+		"untrusted":   true,
+	}, nil
+}
+
+func (d *Daemon) verbCheckpointDiff(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Session string   `json:"session"`
+		Window  string   `json:"window"`
+		N       int      `json:"n"`
+		Paths   []string `json:"paths"`
+		Context *int     `json:"context"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if p.N < 0 {
+		return nil, invalidParam("n", "n is a checkpoint number from 1")
+	}
+	if p.Context != nil && (*p.Context < 0 || *p.Context > 20) {
+		return nil, invalidParam("context", "context is 0 to 20 lines")
+	}
+	lines := 3
+	if p.Context != nil {
+		lines = *p.Context
+	}
+	if len(p.Paths) > reviewMaxPaths {
+		return nil, invalidParam("paths", "paths holds at most "+strconv.Itoa(reviewMaxPaths)+" paths")
+	}
+	for _, path := range p.Paths {
+		if err := review.ValidPath(path); err != nil {
+			return nil, invalidParam("paths", err.Error())
+		}
+	}
+	sess, target, repo, verr := d.checkpointTarget(cs, p.Session, p.Window)
+	if verr != nil {
+		return nil, verr
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, checkpointTimeout)
+	defer cancel()
+	list, err := checkpointsOfPane(ctx, repo, target.ID)
+	if err != nil {
+		return nil, checkpointGitFailed(err, false)
+	}
+	var cp worktree.Checkpoint
+	var ok bool
+	if p.N == 0 && len(list) > 0 {
+		cp, ok = list[len(list)-1], true
+	} else {
+		cp, ok = worktree.FindCheckpoint(list, p.N)
+	}
+	if !ok {
+		return nil, noCheckpoint(sess, target, p.N, list)
+	}
+	baseTree, baseName, err := worktree.CheckpointBase(ctx, repo.root, list, cp)
+	if err != nil {
+		return nil, checkpointGitFailed(err, false)
+	}
+	diff, err := review.Build(ctx, review.Options{
+		Dir:     repo.root,
+		Base:    review.Base{Name: baseName, SHA: baseTree},
+		Tree:    cp.Tree,
+		Paths:   p.Paths,
+		Context: lines,
+	})
+	if err != nil {
+		return nil, checkpointGitFailed(err, false)
+	}
+	return map[string]any{
+		"type":       "checkpoint_diff",
+		"session":    sess.Name(),
+		"window":     target.ID,
+		"worktree":   repo.root,
+		"checkpoint": cp,
+		"base":       baseName,
+		"base_tree":  baseTree,
+		"files":      diff.Files,
+		"totals":     diff.Totals,
+		"truncated":  diff.Truncated,
+		"untrusted":  true,
+	}, nil
+}
+
+func (d *Daemon) verbRestoreCheckpoint(cs *connState, params json.RawMessage) (any, *verbError) {
+	var p struct {
+		Session string `json:"session"`
+		Window  string `json:"window"`
+		N       int    `json:"n"`
+		Force   bool   `json:"force"`
+	}
+	if verr := decodeParams(params, &p); verr != nil {
+		return nil, verr
+	}
+	if p.N < 1 {
+		return nil, invalidParam("n", "n is required: the checkpoint to restore, from 1")
+	}
+	sess, target, repo, verr := d.checkpointTarget(cs, p.Session, p.Window)
+	if verr != nil {
+		return nil, verr
+	}
+	if pa := d.paneAuthority(cs); pa != nil && !pa.hosted && !pa.grants.Has(GrantAdmin) {
+		if why := d.typingRefusal(pa, target, true); why != "" {
+			return nil, grantForbidden("restore-checkpoint", pa, why+". A restore writes the files that pane's agent works on")
+		}
+	}
+	if !p.Force && (target.AgentState == AgentStateWorking || target.AgentState == AgentStateNeedsInput) {
+		return nil, hintedVerbError(ErrVerbNotReady, "the agent in window "+shortWindowID(target.ID)+" is "+target.AgentState.Name()+", and would go on writing over the restored files", &VerbHint{
+			Param:   "force",
+			Command: "tuios checkpoint restore -s " + sess.Name() + " -w " + shortWindowID(target.ID) + " " + strconv.Itoa(p.N) + " --force",
+			Detail:  "Nothing was changed. Wait for the agent to finish its turn, or pass force to restore now.",
+		})
+	}
+
+	ctx, cancel := context.WithTimeout(d.ctx, checkpointTimeout)
+	defer cancel()
+	d.checkpoints.gitMu.Lock()
+	defer d.checkpoints.gitMu.Unlock()
+	list, err := checkpointsOfPane(ctx, repo, target.ID)
+	if err != nil {
+		return nil, checkpointGitFailed(err, false)
+	}
+	cp, ok := worktree.FindCheckpoint(list, p.N)
+	if !ok {
+		return nil, noCheckpoint(sess, target, p.N, list)
+	}
+	if cp.Worktree != "" && cp.Worktree != repo.root {
+		return nil, hintedVerbError(ErrVerbInvalidParams, "checkpoint "+strconv.Itoa(cp.N)+" was taken in "+cp.Worktree+", and the pane is now in "+repo.root, &VerbHint{
+			Param:  "n",
+			Detail: "Nothing was changed. Restore a checkpoint taken in the work tree the pane is in now.",
+		})
+	}
+	safety, _, err := worktree.SaveCheckpoint(ctx, repo.root, worktree.CheckpointMeta{
+		Kind:         worktree.CheckpointSafety,
+		Pane:         target.ID,
+		Session:      sess.Name(),
+		Turn:         target.CompletionSeq,
+		State:        target.AgentState.Name(),
+		Label:        "before restoring checkpoint " + strconv.Itoa(cp.N),
+		MaxUntracked: d.checkpoints.maxUntracked.Load(),
+	}, 0)
+	if err != nil {
+		return nil, checkpointGitFailed(err, false)
+	}
+	res, err := worktree.RestoreTree(ctx, repo.root, safety.Tree, cp.Tree)
+	var blocked *worktree.OverwriteError
+	switch {
+	case errors.As(err, &blocked):
+		if derr := worktree.DeleteCheckpoints(ctx, repo.root, []worktree.Checkpoint{safety}); derr != nil {
+			LogBasic("Could not remove safety checkpoint %d of window %s after a refused restore: %v", safety.N, shortWindowID(target.ID), derr)
+		}
+		return nil, hintedVerbError(ErrVerbInvalidParams, err.Error(), &VerbHint{
+			Param:     "n",
+			Available: blocked.Paths,
+			Detail:    "Nothing in the work tree was changed. These files are ignored or new, so no checkpoint holds them, and the restore would lose them. Move them out of the way, then restore again.",
+		})
+	case err != nil:
+		return nil, checkpointGitFailed(err, true)
+	}
+	if keep := d.checkpointKeep(); len(list)+1 > keep {
+		if all, err := worktree.ListCheckpoints(ctx, repo.root, target.ID); err == nil && len(all) > keep {
+			var drop []worktree.Checkpoint
+			for _, old := range all[:len(all)-keep] {
+				if old.N != cp.N && old.N != safety.N {
+					drop = append(drop, old)
+				}
+			}
+			_ = worktree.DeleteCheckpoints(ctx, repo.root, drop)
+		}
+	}
+	if res.Written == nil {
+		res.Written = []string{}
+	}
+	if res.Removed == nil {
+		res.Removed = []string{}
+	}
+	if res.Skipped == nil {
+		res.Skipped = []string{}
+	}
+	LogBasic("Restored checkpoint %d of window %s in %s (safety checkpoint %d)", cp.N, shortWindowID(target.ID), repo.root, safety.N)
+	return map[string]any{
+		"type":     "checkpoint_restored",
+		"session":  sess.Name(),
+		"window":   target.ID,
+		"worktree": repo.root,
+		"restored": cp,
+		"safety":   safety,
+		"written":  res.Written,
+		"removed":  res.Removed,
+		"skipped":  res.Skipped,
+	}, nil
+}

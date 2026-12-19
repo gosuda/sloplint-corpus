@@ -1,0 +1,155 @@
+package inspect
+
+import (
+	"fmt"
+	"sort"
+
+	mesh_proto "github.com/kumahq/kuma/v3/api/mesh/v1alpha1"
+	core_model "github.com/kumahq/kuma/v3/pkg/core/resources/model"
+	"github.com/kumahq/kuma/v3/pkg/core/xds"
+)
+
+type AttachmentType int64
+
+const (
+	Inbound AttachmentType = iota
+	Outbound
+	Service
+	Dataplane
+)
+
+func (s AttachmentType) String() string {
+	switch s {
+	case Inbound:
+		return "inbound"
+	case Outbound:
+		return "outbound"
+	case Service:
+		return "service"
+	case Dataplane:
+		return "dataplane"
+	default:
+		return "unknown"
+	}
+}
+
+type Attachment struct {
+	Type AttachmentType
+	Name string
+	// Service indicates service for the attachments.
+	// For Dataplane AttachmentType it's empty since we are not matching to a specific service.
+	Service string
+}
+
+type PolicyKey struct {
+	Type core_model.ResourceType
+	Key  core_model.ResourceKey
+}
+
+type (
+	AttachmentList []Attachment
+	Attachments    map[Attachment][]core_model.Resource
+)
+
+type AttachmentsByPolicy map[PolicyKey]AttachmentList
+
+func (a AttachmentList) Len() int           { return len(a) }
+func (a AttachmentList) Less(i, j int) bool { return fmt.Sprintf("%s", a[i]) < fmt.Sprintf("%s", a[j]) }
+func (a AttachmentList) Swap(i, j int)      { a[i], a[j] = a[j], a[i] }
+
+func BuildAttachments(matchedPolicies *xds.MatchedPolicies) Attachments {
+	attachments := Attachments{}
+
+	for inbound, policies := range getInboundMatchedPolicies(matchedPolicies) {
+		attachment := Attachment{
+			Type: Inbound,
+			Name: inbound.String(),
+		}
+		attachments[attachment] = append(attachments[attachment], policies...)
+	}
+
+	for outbound, policies := range getOutboundMatchedPolicies(matchedPolicies) {
+		attachment := Attachment{
+			Type: Outbound,
+			Name: outbound.String(),
+		}
+		attachments[attachment] = append(attachments[attachment], policies...)
+	}
+
+	for service, policies := range getServiceMatchedPolicies(matchedPolicies) {
+		attachment := Attachment{
+			Type:    Service,
+			Name:    service,
+			Service: service,
+		}
+		attachments[attachment] = append(attachments[attachment], policies...)
+	}
+
+	attachments[Attachment{Type: Dataplane, Name: ""}] = getDataplaneMatchedPolicies(matchedPolicies)
+
+	return attachments
+}
+
+func GroupByPolicy(matchedPolicies *xds.MatchedPolicies) AttachmentsByPolicy {
+	result := AttachmentsByPolicy{}
+
+	for attachment, policies := range BuildAttachments(matchedPolicies) {
+		for _, policy := range policies {
+			key := PolicyKey{
+				Type: policy.Descriptor().Name,
+				Key:  core_model.MetaToResourceKey(policy.GetMeta()),
+			}
+			result[key] = append(result[key], attachment)
+		}
+	}
+
+	for policyKey := range result {
+		sort.Stable(result[policyKey])
+	}
+
+	return result
+}
+
+func getInboundMatchedPolicies(matchedPolicies *xds.MatchedPolicies) map[mesh_proto.InboundInterface][]core_model.Resource {
+	result := map[mesh_proto.InboundInterface][]core_model.Resource{}
+
+	for _, tpe := range matchedPolicies.OrderedDynamicPolicies() {
+		for inbound, elts := range matchedPolicies.Dynamic[tpe].InboundPolicies {
+			result[inbound] = append(result[inbound], elts...)
+		}
+	}
+
+	return result
+}
+
+func getOutboundMatchedPolicies(matchedPolicies *xds.MatchedPolicies) map[mesh_proto.OutboundInterface][]core_model.Resource {
+	result := map[mesh_proto.OutboundInterface][]core_model.Resource{}
+
+	for _, tpe := range matchedPolicies.OrderedDynamicPolicies() {
+		for outbound, elts := range matchedPolicies.Dynamic[tpe].OutboundPolicies {
+			result[outbound] = append(result[outbound], elts...)
+		}
+	}
+
+	return result
+}
+
+func getServiceMatchedPolicies(matchedPolicies *xds.MatchedPolicies) map[xds.ServiceName][]core_model.Resource {
+	result := map[xds.ServiceName][]core_model.Resource{}
+
+	for _, tpe := range matchedPolicies.OrderedDynamicPolicies() {
+		for serviceName, elts := range matchedPolicies.Dynamic[tpe].ServicePolicies {
+			result[serviceName] = append(result[serviceName], elts...)
+		}
+	}
+
+	return result
+}
+
+func getDataplaneMatchedPolicies(matchedPolicies *xds.MatchedPolicies) []core_model.Resource {
+	var resources []core_model.Resource
+	for _, tpe := range matchedPolicies.OrderedDynamicPolicies() {
+		resources = append(resources, matchedPolicies.Dynamic[tpe].DataplanePolicies...)
+	}
+	return resources
+}

@@ -1,0 +1,969 @@
+package dyld
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	mtypes "github.com/blacktop/go-macho/types"
+)
+
+func TestReadCacheCodeSignatureBounds(t *testing.T) {
+	data := make([]byte, 32)
+	if _, err := binary.Encode(data[16:], binary.BigEndian, fakeCodeSignature); err != nil {
+		t.Fatal(err)
+	}
+	for _, length := range []uint64{0, 12, 16} {
+		if _, err := readCacheCodeSignature(bytes.NewReader(data), 16, length, int64(len(data))); err != nil {
+			t.Errorf("valid extent %d: %v", length, err)
+		}
+	}
+	for _, tc := range []struct {
+		name           string
+		offset, length uint64
+		size           int64
+		blobLength     uint32
+		count          uint32
+	}{
+		{"unknown EOF", 16, 0, -1, 12, 0},
+		{"offset past EOF", 33, 0, 32, 12, 0},
+		{"extent past EOF", 16, 17, 32, 12, 0},
+		{"overflow", math.MaxInt64, 12, -1, 12, 0},
+		{"truncated header", 16, 11, 32, 12, 0},
+		{"short superblob", 16, 16, 32, 8, 0},
+		{"long superblob", 16, 16, 32, 17, 0},
+		{"oversized index", 16, 16, 32, 12, math.MaxUint32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blob := bytes.Clone(data)
+			binary.BigEndian.PutUint32(blob[20:], tc.blobLength)
+			binary.BigEndian.PutUint32(blob[24:], tc.count)
+			if _, err := readCacheCodeSignature(bytes.NewReader(blob), tc.offset, tc.length, tc.size); err == nil {
+				t.Fatal("accepted invalid code-signature extent")
+			}
+		})
+	}
+	cache := syntheticPrimaryBytes(t, layoutSelfContained, func(h *CacheHeader) { h.CodeSignatureSize = 0 })
+	f, err := NewFile(bytes.NewReader(cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.Headers[f.UUID].CodeSignatureSize != 0 || f.CodeSignatures[f.UUID] == nil {
+		t.Fatal("zero-size signature was not parsed without changing the header")
+	}
+	if _, err := NewFile(struct{ io.ReaderAt }{bytes.NewReader(cache)}); err == nil || !strings.Contains(err.Error(), "known size") {
+		t.Fatalf("unsized reader error = %v", err)
+	}
+}
+
+func writeLegacyMachO(t *testing.T, dst []byte, offset, address, textSize uint64, is64 bool) {
+	t.Helper()
+	header := mtypes.FileHeader{Magic: mtypes.Magic32, CPU: mtypes.CPUArm, Type: mtypes.MH_DYLIB, NCommands: 2}
+	var name [16]byte
+	copy(name[:], "__TEXT")
+	var segment any = mtypes.Segment32{LoadCmd: mtypes.LC_SEGMENT, Len: uint32(binary.Size(mtypes.Segment32{})), Name: name,
+		Addr: uint32(address), Memsz: uint32(textSize), Offset: uint32(offset), Filesz: uint32(textSize), Maxprot: 5, Prot: 5}
+	if is64 {
+		header.Magic, header.CPU = mtypes.Magic64, mtypes.CPUArm64
+		segment = mtypes.Segment64{LoadCmd: mtypes.LC_SEGMENT_64, Len: uint32(binary.Size(mtypes.Segment64{})), Name: name,
+			Addr: address, Memsz: textSize, Offset: offset, Filesz: textSize, Maxprot: 5, Prot: 5}
+	}
+	uuid := mtypes.UUIDCmd{LoadCmd: mtypes.LC_UUID, Len: uint32(binary.Size(mtypes.UUIDCmd{})), UUID: mtypes.UUID{0x91}}
+	header.SizeCommands = uint32(binary.Size(segment) + binary.Size(uuid))
+	pos := header.Put(dst, binary.LittleEndian)
+	for _, cmd := range []any{segment, uuid} {
+		n, err := binary.Encode(dst[pos:], binary.LittleEndian, cmd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pos += n
+	}
+}
+
+func TestReadLegacyImageTextInfoBounds(t *testing.T) {
+	data := make([]byte, 0x200)
+	writeLegacyMachO(t, data, 0, 0x1000, 0x200, true)
+	for _, tc := range []struct {
+		name   string
+		mutate func([]byte)
+	}{
+		{"load commands past mapping", func(b []byte) { binary.LittleEndian.PutUint32(b[20:], 0x201) }},
+		{"too many commands", func(b []byte) { binary.LittleEndian.PutUint32(b[16:], math.MaxUint32) }},
+		{"short command", func(b []byte) { binary.LittleEndian.PutUint32(b[36:], 7) }},
+		{"long command", func(b []byte) { binary.LittleEndian.PutUint32(b[36:], 0x200) }},
+		{"wrong text address", func(b []byte) { binary.LittleEndian.PutUint64(b[56:], 0x1001) }},
+		{"text past mapping", func(b []byte) { binary.LittleEndian.PutUint64(b[64:], 0x201) }},
+		{"text too short", func(b []byte) { binary.LittleEndian.PutUint64(b[64:], 32) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := bytes.Clone(data)
+			tc.mutate(bad)
+			f := &File{ByteOrder: binary.LittleEndian,
+				Mappings: map[mtypes.UUID]cacheMappings{{}: {{Address: 0x1000, Size: 0x200}}},
+				r:        map[mtypes.UUID]io.ReaderAt{{}: bytes.NewReader(bad)}}
+			if _, err := f.readLegacyImageTextInfo(mtypes.UUID{}, CacheImageInfo{Address: 0x1000}, int64(len(bad))); err == nil {
+				t.Fatal("accepted malformed legacy text metadata")
+			}
+		})
+	}
+}
+
+func TestReadCacheHeaderBounds(t *testing.T) {
+	want := CacheHeader{MappingOffset: 0x58, MappingCount: 3, ImagesOffsetOld: 0xb8,
+		ImagesCountOld: 1, DyldBaseAddress: 0x20000000, CodeSignatureOffset: 0x400,
+		CodeSignatureSize: 12, LocalSymbolsOffset: 0x300, LocalSymbolsSize: 0x80}
+	copy(want.Magic[:], "dyld_v1   armv7")
+	encoded := make([]byte, binary.Size(want))
+	if _, err := binary.Encode(encoded, binary.LittleEndian, want); err != nil {
+		t.Fatal(err)
+	}
+	data := bytes.Repeat([]byte{0xff}, len(encoded))
+	copy(data[:want.MappingOffset], encoded[:want.MappingOffset])
+	got, err := readCacheHeader(bytes.NewReader(data))
+	if err != nil || got != want {
+		t.Fatalf("bounded header = %+v, %v; want %+v", got, err, want)
+	}
+	if uuid, err := getUUID(bytes.NewReader(data)); err != nil || !uuid.IsNull() {
+		t.Fatalf("absent UUID = %s, %v", uuid, err)
+	}
+
+	want.MappingOffset = uint32(len(encoded) + 64)
+	want.UUID[0] = 1
+	if _, err := binary.Encode(encoded, binary.LittleEndian, want); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readCacheHeader(bytes.NewReader(encoded)); err != nil || got != want {
+		t.Fatalf("future header prefix = %+v, %v", got, err)
+	}
+	if _, err := readCacheHeader(bytes.NewReader(encoded[:0x60])); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated header error = %v", err)
+	}
+	binary.LittleEndian.PutUint32(encoded[0x10:], 0x24)
+	if _, err := readCacheHeader(bytes.NewReader(encoded)); err == nil {
+		t.Fatal("accepted a header shorter than the fixed prefix")
+	}
+	emptyUUID := syntheticPrimaryBytes(t, layoutSelfContained, func(h *CacheHeader) { h.UUID = mtypes.UUID{} })
+	if _, err := getUUID(bytes.NewReader(emptyUUID)); err == nil {
+		t.Fatal("accepted a present empty UUID")
+	}
+}
+
+func TestParseCacheWithPreUUIDHeader(t *testing.T) {
+	const imageAddr = 0x10000200
+	const signatureOffset = 0xc00
+	header := CacheHeader{MappingOffset: 0x58, MappingCount: 3, ImagesOffsetOld: 0xb8,
+		ImagesCountOld: 1, CodeSignatureOffset: signatureOffset, CodeSignatureSize: 12}
+	copy(header.Magic[:], "dyld_v1   armv7")
+	encoded := make([]byte, binary.Size(header))
+	if _, err := binary.Encode(encoded, binary.LittleEndian, header); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, signatureOffset+12)
+	copy(data, encoded[:header.MappingOffset])
+	for idx, mapping := range []CacheMappingInfo{
+		{Address: 0x10000000, Size: 0x400, MaxProt: 5, InitProt: 5},
+		{Address: 0x10000400, Size: 0x400, FileOffset: 0x400, MaxProt: 3, InitProt: 3},
+		{Address: 0x10000800, Size: 0x400, FileOffset: 0x800, MaxProt: 1, InitProt: 1},
+	} {
+		if _, err := binary.Encode(data[0x58+idx*32:], binary.LittleEndian, mapping); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := binary.Encode(data[0xb8:], binary.LittleEndian, CacheImageInfo{Address: imageAddr, PathFileOffset: 0x100}); err != nil {
+		t.Fatal(err)
+	}
+	copy(data[0x100:], "/usr/lib/libsynthetic.dylib\x00")
+	writeLegacyMachO(t, data[0x200:], 0x200, imageAddr, 0x180, false)
+	if _, err := binary.Encode(data[signatureOffset:], binary.BigEndian, fakeCodeSignature); err != nil {
+		t.Fatal(err)
+	}
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if !f.UUID.IsNull() || f.Headers[f.UUID] != header || len(f.BranchPools) != 0 || len(f.SubCacheInfo) != 0 {
+		t.Fatalf("mapping bytes escaped into header fields: %+v", f.Headers[f.UUID])
+	}
+	if len(f.Images) != 1 || f.Images[0].LoadAddress != imageAddr || f.Images[0].TextSegmentSize != 0x180 || f.Images[0].UUID != (mtypes.UUID{0x91}) {
+		t.Fatalf("images = %+v, want load address %#x", f.Images, imageAddr)
+	}
+	path := filepath.Join(t.TempDir(), "dyld_shared_cache_armv7")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadHeader(path); err != nil || *got != header {
+		t.Fatalf("ReadHeader = %+v, %v", got, err)
+	}
+	opened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	img := opened.Images[0]
+	if m, err := img.GetMacho(); err != nil || m.Segment("__TEXT").Memsz != 0x180 {
+		t.Fatalf("GetMacho = %v, %v", m, err)
+	}
+	for _, lookup := range []func(uint64) (*CacheImage, error){opened.GetImageContainingTextAddr, opened.GetImageContainingVMAddr} {
+		for _, address := range []uint64{imageAddr, imageAddr + 0x17f} {
+			if got, err := lookup(address); err != nil || got != img {
+				t.Errorf("lookup(%#x) = %v, %v", address, got, err)
+			}
+		}
+		if _, err := lookup(imageAddr + 0x180); err == nil {
+			t.Error("lookup includes the end of __TEXT")
+		}
+	}
+}
+
+func TestImageAmbiguityWithoutTerminal(t *testing.T) {
+	input, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	output, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	stdin, stdout := os.Stdin, os.Stdout
+	os.Stdin, os.Stdout = input, output
+	defer func() { os.Stdin, os.Stdout = stdin, stdout }()
+	f := &File{Images: cacheImages{
+		{Name: "/System/Library/Frameworks/Synthetic.framework/Synthetic"},
+		{Name: "/System/Library/AccessibilityBundles/Synthetic.axbundle/Synthetic"},
+	}}
+	_, err = f.Image("Synthetic")
+	if err == nil || !strings.Contains(err.Error(), "multiple images") || !strings.Contains(err.Error(), "full") {
+		t.Fatalf("expected actionable ambiguity error, got %v", err)
+	}
+	for _, image := range f.Images {
+		if !strings.Contains(err.Error(), image.Name) {
+			t.Fatalf("missing candidate %s: %v", image.Name, err)
+		}
+		got, err := f.Image(image.Name)
+		if err != nil || got != image {
+			t.Fatalf("exact lookup = %v, %v", got, err)
+		}
+	}
+	data, err := os.ReadFile(output.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) != 0 {
+		t.Fatalf("nonterminal lookup printed a prompt: %q", data)
+	}
+}
+
+func TestSlidePagesForRangeHelper(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		offset, size       uint64
+		wantStart, wantEnd uint64
+	}{
+		{name: "first byte", offset: 0, size: 1, wantStart: 0, wantEnd: 1},
+		{name: "exactly one page", offset: 0, size: 0x1000, wantStart: 0, wantEnd: 1},
+		{name: "one byte into the next page", offset: 0, size: 0x1001, wantStart: 0, wantEnd: 2},
+		{name: "unaligned start and end", offset: 0x1800, size: 0x1000, wantStart: 1, wantEnd: 3},
+		{name: "aligned end excludes the next page", offset: 0x3000, size: 0x2000, wantStart: 3, wantEnd: 5},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			start, end := slidePagesForRange(tt.offset, tt.size, 0x1000)
+			if start != tt.wantStart || end != tt.wantEnd {
+				t.Fatalf("slidePagesForRange(%#x, %#x) = [%d, %d), want [%d, %d)",
+					tt.offset, tt.size, start, end, tt.wantStart, tt.wantEnd)
+			}
+		})
+	}
+}
+
+func TestClampSlidePages(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		start, end         uint64
+		count              int
+		wantStart, wantEnd uint64
+		wantErr            bool
+	}{
+		{name: "zero end selects every page", start: 0, end: 0, count: 4, wantStart: 0, wantEnd: 4},
+		{name: "last page is kept", start: 3, end: 4, count: 4, wantStart: 3, wantEnd: 4},
+		{name: "end past the table is clamped", start: 1, end: 9, count: 4, wantStart: 1, wantEnd: 4},
+		{name: "start past the table", start: 5, end: 6, count: 4, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			start, end, err := clampSlidePages(tt.start, tt.end, tt.count)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("clampSlidePages(%d, %d, %d) = [%d, %d), want error", tt.start, tt.end, tt.count, start, end)
+				}
+				return
+			}
+			if err != nil || start != tt.wantStart || end != tt.wantEnd {
+				t.Fatalf("clampSlidePages(%d, %d, %d) = [%d, %d), %v; want [%d, %d)",
+					tt.start, tt.end, tt.count, start, end, err, tt.wantStart, tt.wantEnd)
+			}
+		})
+	}
+}
+
+func TestSlideV4RebaseAddresses(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		page   uint64
+		extras bool
+	}{
+		{name: "first page"},
+		{name: "later page", page: 1},
+		{name: "multiple chains", page: 1, extras: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mapping := &CacheMappingWithSlideInfo{
+				Address: 0x10000000, Size: 0x2000, FileOffset: 0x1000, SlideInfoOffset: 0x100}
+			hdr := CacheSlideInfo4{
+				Version: 4, PageSize: 0x1000, PageStartsOffset: 40, PageStartsCount: 2,
+				PageExtrasOffset: 44, DeltaMask: 0xc0000000, ValueAdd: mapping.Address,
+			}
+			starts := []uint16{DYLD_CACHE_SLIDE4_PAGE_NO_REBASE, DYLD_CACHE_SLIDE4_PAGE_NO_REBASE}
+			starts[tt.page] = 0x18 / 4
+			var extras []uint16
+			if tt.extras {
+				starts[tt.page] = DYLD_CACHE_SLIDE4_PAGE_USE_EXTRA
+				extras = []uint16{0x18 / 4, DYLD_CACHE_SLIDE4_PAGE_EXTRA_END | 0x38/4}
+				hdr.PageExtrasCount = uint32(len(extras))
+			}
+			var info bytes.Buffer
+			for _, value := range []any{hdr, starts, extras} {
+				if err := binary.Write(&info, binary.LittleEndian, value); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mapping.SlideInfoSize = uint64(info.Len())
+			data := make([]byte, 0x3000)
+			copy(data[mapping.SlideInfoOffset:], info.Bytes())
+			// Nonzero chain offsets distinguish pointer locations within the VM page
+			pointers := []struct {
+				offset uint64
+				raw    uint32
+				target uint64
+			}{
+				{offset: 0x18, raw: 0x80018000, target: 0x10018000},
+				{offset: 0x20, raw: 0x00018010, target: 0x10018010},
+				{offset: 0x38, raw: 0x00018020, target: 0x10018020},
+			}
+			if !tt.extras {
+				pointers = pointers[:2]
+			}
+			pageOffset := tt.page * uint64(hdr.PageSize)
+			for _, p := range pointers {
+				binary.LittleEndian.PutUint32(data[mapping.FileOffset+pageOffset+p.offset:], p.raw)
+			}
+			f := fileReading(data)
+			rebases, err := f.GetRebaseInfoForPages(f.UUID, mapping, tt.page, tt.page+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rebases) != len(pointers) {
+				t.Fatalf("got %d rebases, want %d", len(rebases), len(pointers))
+			}
+			for i, p := range pointers {
+				got := rebases[i]
+				wantAddr := mapping.Address + pageOffset + p.offset
+				wantOffset := mapping.FileOffset + pageOffset + p.offset
+				if got.CacheVMAddress != wantAddr || got.CacheFileOffset != wantOffset || got.Target != p.target {
+					t.Errorf("rebase %d = VM %#x, file offset %#x, target %#x; want VM %#x, file offset %#x, target %#x",
+						i, got.CacheVMAddress, got.CacheFileOffset, got.Target, wantAddr, wantOffset, p.target)
+				}
+			}
+		})
+	}
+}
+
+func TestSlideV5PointerTargets(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		raw, want uint64
+	}{
+		{name: "regular", raw: 0x1234, want: 0x180001234},
+		{name: "high byte", raw: 0x80<<34 | 0x1234, want: 0x8000000180001234},
+		{name: "all high bits", raw: 0xff<<34 | 0x1234, want: 0xff00000180001234},
+		{name: "maximum offset", raw: 0x3ffffffff, want: 0x57fffffff},
+		{name: "high byte and maximum offset", raw: 0xff<<34 | 0x3ffffffff, want: 0xff0000057fffffff},
+		{name: "unused bits", raw: 0x3ff<<42 | 0x1234, want: 0x180001234},
+		{name: "authenticated", raw: 1<<63 | 0xffff<<34 | 3<<50 | 0x1234, want: 0x180001234},
+		{name: "authenticated maximum offset", raw: 1<<63 | 0xffff<<34 | 3<<50 | 0x3ffffffff, want: 0x57fffffff},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hdr := CacheSlideInfo5{Version: 5, PageSize: 0x1000, PageStartsCount: 2, ValueAdd: 0x180000000}
+			var info bytes.Buffer
+			if err := binary.Write(&info, binary.LittleEndian, hdr); err != nil {
+				t.Fatal(err)
+			}
+			if err := binary.Write(&info, binary.LittleEndian, []uint16{0x18, DYLD_CACHE_SLIDE_V5_PAGE_ATTR_NO_REBASE}); err != nil {
+				t.Fatal(err)
+			}
+			mapping := &CacheMappingWithSlideInfo{
+				Address: hdr.ValueAdd, Size: 0x2000, FileOffset: 0x1000,
+				SlideInfoOffset: 0x100, SlideInfoSize: uint64(info.Len())}
+			data := make([]byte, 0x3000)
+			copy(data[mapping.SlideInfoOffset:], info.Bytes())
+			// Both pointers have the same target; only the first has a next link
+			binary.LittleEndian.PutUint64(data[0x1018:], tt.raw|1<<52)
+			binary.LittleEndian.PutUint64(data[0x1020:], tt.raw)
+			f := fileReading(data)
+			rebases, err := f.GetRebaseInfoForPages(f.UUID, mapping, 0, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rebases) != 2 {
+				t.Fatalf("got %d rebases, want 2", len(rebases))
+			}
+			for i, got := range rebases {
+				offset := uint64(0x18 + i*8)
+				wantAddr := mapping.Address + offset
+				wantOffset := mapping.FileOffset + offset
+				if got.Target != tt.want || got.CacheVMAddress != wantAddr || got.CacheFileOffset != wantOffset {
+					t.Errorf("rebase %d = target %#x, VM %#x, file offset %#x; want target %#x, VM %#x, file offset %#x",
+						i, got.Target, got.CacheVMAddress, got.CacheFileOffset, tt.want, wantAddr, wantOffset)
+				}
+			}
+			if got := hdr.SlidePointer(tt.raw | 0x7ff<<52); got != tt.want {
+				t.Errorf("SlidePointer() = %#x, want %#x", got, tt.want)
+			}
+		})
+	}
+}
+
+// strtabPool is a synthetic LC_SYMTAB string table: NUL at offset 0,
+// NUL-terminated names, and a final name that runs to the end of the table
+// with no terminator.
+const strtabPool = "\x00_main\x00_foo\x00tail"
+
+const strtabOff = 16
+
+// strtabFile lays strtabPool at strtabOff inside a larger cache file, with
+// bytes after the table so that a name running to the table's end must stop
+// there rather than at the next NUL in the file.
+func strtabFile() []byte {
+	file := make([]byte, strtabOff)
+	file = append(file, strtabPool...)
+	return append(file, "ZZZZ\x00"...)
+}
+
+// countingReaderAt is a cache file that is not mmap'd. It counts the reads
+// that touch [watchOff, watchEnd).
+type countingReaderAt struct {
+	data               []byte
+	watchOff, watchEnd int64
+	reads              int
+	bytesRead          int64
+}
+
+func (c *countingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off < c.watchEnd && off+int64(len(p)) > c.watchOff {
+		c.reads++
+		c.bytesRead += min(off+int64(len(p)), c.watchEnd) - max(off, c.watchOff)
+	}
+	return bytes.NewReader(c.data).ReadAt(p, off)
+}
+
+func strtabReader() *countingReaderAt {
+	return &countingReaderAt{data: strtabFile(), watchOff: strtabOff, watchEnd: strtabOff + int64(len(strtabPool))}
+}
+
+// strtabTestFile builds a File whose single cache file is r.
+func strtabTestFile(r io.ReaderAt) (*File, mtypes.UUID) {
+	uuid := mtypes.UUID{7}
+	return &File{r: map[mtypes.UUID]io.ReaderAt{uuid: r}}, uuid
+}
+
+func checkStrtabNames(t *testing.T, nameAt func(uint64) string) {
+	t.Helper()
+	for _, tc := range []struct {
+		off  uint64
+		want string
+	}{
+		{0, ""},
+		{1, "_main"},
+		{3, "ain"},
+		{7, "_foo"},
+		{12, "tail"}, // stops at the table's end, not at the file's next NUL
+		{uint64(len(strtabPool)), ""},
+		{1 << 40, ""},
+	} {
+		if got := nameAt(tc.off); got != tc.want {
+			t.Errorf("name at %#x = %q, want %q", tc.off, got, tc.want)
+		}
+	}
+}
+
+func TestStringTableLookupCopyPath(t *testing.T) {
+	r := strtabReader()
+	f, uuid := strtabTestFile(r)
+
+	nameAt, err := f.stringTableLookup(uuid, strtabOff, uint64(len(strtabPool)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStrtabNames(t, nameAt)
+	if r.reads == 0 {
+		t.Fatal("first lookup did not read the pool")
+	}
+
+	// A second dylib pointing at the same pool, and one whose table is a
+	// sub-range of it, are both served from the cached copy.
+	reads := r.reads
+	if _, err := f.stringTableLookup(uuid, strtabOff, uint64(len(strtabPool))); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := f.stringTableLookup(uuid, strtabOff+7, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sub(0); got != "_fo" {
+		t.Errorf("sub-range name at 0 = %q, want %q (bounded by the sub-range)", got, "_fo")
+	}
+	if r.reads != reads {
+		t.Fatalf("cached lookups read the pool %d more times, want 0", r.reads-reads)
+	}
+
+	// A table that starts before the cached range is read as the union, and
+	// still leaves exactly one buffer pinned for this cache file.
+	wider, err := f.stringTableLookup(uuid, strtabOff-8, uint64(len(strtabPool))+8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := wider(8 + 1); got != "_main" {
+		t.Errorf("wider-range name at 9 = %q, want %q", got, "_main")
+	}
+	if r.reads == reads {
+		t.Fatal("widening did not read the pool")
+	}
+	if len(f.strtabs) != 1 {
+		t.Fatalf("%d buffers pinned, want 1", len(f.strtabs))
+	}
+	if c := f.strtabs[uuid]; c.off != strtabOff-8 || len(c.buf) != len(strtabPool)+8 {
+		t.Fatalf("pinned range is %#x+%d, want %#x+%d", c.off, len(c.buf), strtabOff-8, len(strtabPool)+8)
+	}
+	reads = r.reads
+	if _, err := f.stringTableLookup(uuid, strtabOff, uint64(len(strtabPool))); err != nil {
+		t.Fatal(err)
+	}
+	if r.reads != reads {
+		t.Fatalf("lookup inside the widened range read the pool %d more times, want 0", r.reads-reads)
+	}
+}
+
+// strtabEOFReader also reports EOF for a complete read ending at the file boundary.
+type strtabEOFReader struct{ *countingReaderAt }
+
+func (r strtabEOFReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.countingReaderAt.ReadAt(p, off)
+	if off+int64(n) == int64(len(r.data)) {
+		err = io.EOF
+	}
+	return n, err
+}
+
+func TestStringTableLookupCopyPathEOF(t *testing.T) {
+	r := strtabReader()
+	r.data = r.data[:strtabOff+len(strtabPool)]
+	f, uuid := strtabTestFile(strtabEOFReader{r})
+
+	nameAt, err := f.stringTableLookup(uuid, strtabOff, uint64(len(strtabPool)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStrtabNames(t, nameAt)
+	// Both the one-byte probe and the full pool read end exactly at EOF.
+	if r.reads != 2 || r.bytesRead != int64(1+len(strtabPool)) {
+		t.Fatalf("pool reads = %d (%d bytes), want 2 (%d bytes)", r.reads, r.bytesRead, 1+len(strtabPool))
+	}
+	if c := f.strtabs[uuid]; len(f.strtabs) != 1 || c.off != strtabOff || string(c.buf) != strtabPool {
+		t.Fatalf("complete EOF read did not cache the pool: %+v", f.strtabs)
+	}
+	cached, err := f.stringTableLookup(uuid, strtabOff, uint64(len(strtabPool)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStrtabNames(t, cached)
+	if r.reads != 2 {
+		t.Fatalf("cached lookup made %d additional reads, want 0", r.reads-2)
+	}
+
+	// The same reader returns a short read with EOF for a pool one byte longer.
+	if _, err := f.stringTableLookup(uuid, strtabOff, uint64(len(strtabPool)+1)); err == nil || !strings.Contains(err.Error(), "extends past the end") {
+		t.Fatalf("oversized pool error = %v, want extends past the end", err)
+	}
+}
+
+func TestStringTableLookupPartiallyOverlappingRanges(t *testing.T) {
+	r := strtabReader()
+	r.watchEnd = int64(len(r.data))
+	f, uuid := strtabTestFile(r)
+	first, err := f.stringTableLookup(uuid, strtabOff, uint64(len(strtabPool)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkStrtabNames(t, first)
+	reads := r.reads
+
+	// [A+7, B+4) overlaps the first pool and extends its unterminated tail.
+	overlap, err := f.stringTableLookup(uuid, strtabOff+7, uint64(len(strtabPool)-7+4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := overlap(0); got != "_foo" {
+		t.Errorf("overlapping name = %q, want _foo", got)
+	}
+	if got := overlap(5); got != "tailZZZZ" {
+		t.Errorf("extended name = %q, want tailZZZZ", got)
+	}
+	if r.reads != reads+2 {
+		t.Fatalf("union made %d reads, want probe and full read", r.reads-reads)
+	}
+	if c := f.strtabs[uuid]; len(f.strtabs) != 1 || c.off != strtabOff || string(c.buf) != strtabPool+"ZZZZ" {
+		t.Fatalf("cached union = %+v, want one pool at %d containing %q", f.strtabs, strtabOff, strtabPool+"ZZZZ")
+	}
+	reads = r.reads
+	// This range includes bytes before the second range, so it needs the union.
+	inside, err := f.stringTableLookup(uuid, strtabOff+1, uint64(len(strtabPool)+2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := inside(0); got != "_main" {
+		t.Errorf("contained name = %q, want _main", got)
+	}
+	if got := inside(11); got != "tailZZZ" {
+		t.Errorf("contained tail = %q, want tailZZZ", got)
+	}
+	if r.reads != reads {
+		t.Fatalf("contained lookup made %d additional reads, want 0", r.reads-reads)
+	}
+	// The original closure still owns its original extent after replacement.
+	checkStrtabNames(t, first)
+}
+
+// virtualStrtabReader serves an 8 GiB file without storing it. Oversized reads
+// fail before touching the destination, exposing accidental gap-spanning reads.
+type virtualStrtabReader struct{}
+
+func (virtualStrtabReader) ReadAt(p []byte, off int64) (int, error) {
+	const span = int64(8 << 30)
+	if len(p) > 1<<20 {
+		return 0, errors.New("string table read exceeds 1 MiB")
+	}
+	if off < 0 || off > span || int64(len(p)) > span-off {
+		return 0, io.EOF
+	}
+	clear(p)
+	for _, table := range []struct {
+		off  int64
+		name string
+	}{
+		{strtabOff, "_first\x00"},
+		{strtabOff + 4<<30, "_second\x00"},
+	} {
+		start := max(off, table.off)
+		end := min(off+int64(len(p)), table.off+int64(len(table.name)))
+		if start < end {
+			copy(p[start-off:end-off], table.name[start-table.off:end-table.off])
+		}
+	}
+	return len(p), nil
+}
+
+func TestStringTableLookupDistantRanges(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
+			offsets := []int64{strtabOff, strtabOff + 4<<30}
+			wants := []string{"_first", "_second"}
+			if reverse {
+				offsets[0], offsets[1] = offsets[1], offsets[0]
+				wants[0], wants[1] = wants[1], wants[0]
+			}
+			f, uuid := strtabTestFile(virtualStrtabReader{})
+			first, err := f.stringTableLookup(uuid, offsets[0], 4<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := first(0)
+			if saved != wants[0] {
+				t.Fatalf("first name = %q, want %q", saved, wants[0])
+			}
+			second, err := f.stringTableLookup(uuid, offsets[1], 4<<10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := second(0); got != wants[1] {
+				t.Errorf("second name = %q, want %q", got, wants[1])
+			}
+			if c := f.strtabs[uuid]; c.off != offsets[1] || len(c.buf) > 1<<20 {
+				t.Errorf("cached range = %#x+%d, want requested offset and at most 1 MiB", c.off, len(c.buf))
+			}
+			if saved != wants[0] || first(0) != wants[0] {
+				t.Error("replacement invalidated the first name or lookup")
+			}
+		})
+	}
+}
+
+func TestSharedStringTableBounds(t *testing.T) {
+	f, uuid := strtabTestFile(strtabReader())
+
+	if _, err := f.sharedStringTable(uuid, strtabOff, uint64(len(strtabFile()))); err == nil {
+		t.Error("table past the end of the cache file was accepted")
+	} else if !strings.Contains(err.Error(), "extends past the end") {
+		t.Errorf("unexpected error for oversized table: %v", err)
+	}
+	if len(f.strtabs) != 0 {
+		t.Errorf("rejected table pinned %d buffers", len(f.strtabs))
+	}
+
+	empty, err := f.stringTableLookup(uuid, strtabOff, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := empty(0); got != "" {
+		t.Errorf("empty table yielded %q", got)
+	}
+
+	if _, err := f.sharedStringTable(mtypes.UUID{9}, strtabOff, 1); err == nil {
+		t.Error("unknown cache UUID was accepted")
+	}
+}
+
+// TestSharedStringTableRejectsOversizedWithoutAllocating advertises a table far
+// larger than the cache file; rejecting it must not allocate the advertised
+// size first. TotalAlloc is process-wide, so the threshold is a tolerance.
+func TestSharedStringTableRejectsOversizedWithoutAllocating(t *testing.T) {
+	const advertised = 16 << 20
+	f, uuid := strtabTestFile(strtabReader())
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := f.sharedStringTable(uuid, strtabOff, advertised)
+	runtime.ReadMemStats(&after)
+	if err == nil {
+		t.Fatal("oversized table accepted")
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > advertised/16 {
+		t.Fatalf("rejecting a %d-byte table allocated %d bytes", advertised, got)
+	}
+}
+
+// failingReaderAt serves its first ok reads from data and fails every later
+// read with err.
+type failingReaderAt struct {
+	data []byte
+	ok   int
+	err  error
+}
+
+func (r *failingReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if r.ok == 0 {
+		return 0, r.err
+	}
+	r.ok--
+	return bytes.NewReader(r.data).ReadAt(p, off)
+}
+
+func TestSharedStringTableReportsReadErrors(t *testing.T) {
+	errDisk := errors.New("synthetic I/O error")
+	for _, tc := range []struct {
+		name string
+		ok   int
+	}{
+		{"bounds probe fails", 0},
+		{"table read fails", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, uuid := strtabTestFile(&failingReaderAt{data: strtabFile(), ok: tc.ok, err: errDisk})
+			if _, err := f.sharedStringTable(uuid, strtabOff, uint64(len(strtabPool))); !errors.Is(err, errDisk) {
+				t.Fatalf("error = %v, want it to wrap the reader's error", err)
+			}
+			if len(f.strtabs) != 0 {
+				t.Fatalf("failed read pinned %d buffers", len(f.strtabs))
+			}
+		})
+	}
+}
+
+func TestCloseDropsStringTableCopies(t *testing.T) {
+	data := syntheticPrimaryBytes(t, layoutSelfContained)
+	poolOff := int64(len(data))
+	data = append(data, strtabPool...)
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nameAt, err := f.stringTableLookup(f.UUID, poolOff, uint64(len(strtabPool)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := nameAt(1); got != "_main" {
+		t.Fatalf("name at 1 = %q, want %q", got, "_main")
+	}
+	if c := f.strtabs[f.UUID]; len(c.buf) == 0 {
+		t.Fatal("lookup did not keep a copy of the string table")
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.strtabs) != 0 {
+		t.Fatalf("Close kept %d string table copies", len(f.strtabs))
+	}
+}
+
+// TestHasImagePathFallsBackToImageNames covers headers that predate the dylibs
+// trie fields: HasImagePath matches image names and never reads a trie.
+func TestHasImagePathFallsBackToImageNames(t *testing.T) {
+	f, r := trieTestFile(t, testDylibPaths)
+	h := f.Headers[f.UUID]
+	h.MappingOffset = dylibsTrieFieldEnd() - 1
+	f.Headers[f.UUID] = h
+	f.Images = cacheImages{
+		{Name: "/usr/lib/libA.dylib", Index: 0},
+		{Name: "/usr/lib/libB.dylib", Index: 1},
+	}
+
+	if idx, err := f.HasImagePath("/usr/lib/libB.dylib"); err != nil || idx != 1 {
+		t.Fatalf("HasImagePath(libB) = %d, %v; want 1", idx, err)
+	}
+	if _, err := f.HasImagePath("/usr/lib/libAlias.dylib"); err == nil {
+		t.Error("an alias resolved without a dylibs trie")
+	}
+	if r.reads != 0 {
+		t.Fatalf("legacy header read the trie %d times, want 0", r.reads)
+	}
+}
+
+func TestCloseDropsDylibsTrie(t *testing.T) {
+	f, _ := trieTestFile(t, testDylibPaths)
+	if _, err := f.GetDylibIndex("/usr/lib/libA.dylib"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.dylibsTrieData) == 0 {
+		t.Fatal("lookup did not keep the dylibs trie")
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if f.dylibsTrieData != nil {
+		t.Fatal("Close kept the dylibs trie")
+	}
+}
+
+func TestNewFileStartsWithAnEmptyBuildTable(t *testing.T) {
+	f, err := NewFile(bytes.NewReader(syntheticPrimaryBytes(t, layoutSelfContained)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := f.AddressToSymbol.Len(); n != 0 {
+		t.Fatalf("new address-to-symbol table holds %d entries, want 0", n)
+	}
+
+	path := filepath.Join(t.TempDir(), "empty.a2s")
+	out, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.AddressToSymbol.Save(out); err != nil {
+		t.Fatalf("saving the empty table: %v", err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	fi, err := in.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded := NewA2STable(0)
+	if err := loaded.Load(in, fi.Size()); err != nil {
+		t.Fatalf("loading the saved empty table: %v", err)
+	}
+	defer loaded.Close()
+	if n := loaded.Len(); n != 0 {
+		t.Fatalf("reloaded empty table holds %d entries", n)
+	}
+
+	f.AddressToSymbol.Set(0x180001000, "_first")
+	if name, ok := f.AddressToSymbol.Get(0x180001000); !ok || name != "_first" {
+		t.Fatalf("first entry = %q, %v; want _first", name, ok)
+	}
+}
+
+func TestImageRejectsMalformedTrieIndex(t *testing.T) {
+	for _, index := range []uint64{1, 1 << 63, ^uint64(0)} {
+		f, _ := trieTestFile(t, map[string]uint64{"/lib/alias": index})
+		f.Images = cacheImages{{Name: "/lib/real"}}
+		if _, err := f.Image("/lib/alias"); err == nil {
+			t.Fatalf("index %d accepted", index)
+		}
+	}
+	f, _ := trieTestFile(t, map[string]uint64{"/lib/alias": 0})
+	f.Images = cacheImages{{Name: "/lib/real"}}
+	if got, err := f.Image("/lib/alias"); err != nil || got != f.Images[0] {
+		t.Fatalf("valid alias: %v", err)
+	}
+}
+
+func TestHasImagePathRejectsIndexOverflow(t *testing.T) {
+	for _, index := range []uint64{uint64(^uint(0)>>1) + 1, ^uint64(0)} {
+		f, _ := trieTestFile(t, map[string]uint64{"/lib/test": index})
+		if got, err := f.HasImagePath("/lib/test"); err == nil || got != -1 {
+			t.Fatalf("index %d: got %d err=%v", index, got, err)
+		}
+	}
+}
+
+func TestParseCacheBackfillsLoadAddressWithoutTextInfo(t *testing.T) {
+	const imageAddr = 0x100001200
+	data := syntheticPrimaryBytes(t, layoutSelfContained, func(h *CacheHeader) {
+		h.MappingOffset = 0x70
+		h.MappingCount = 1
+		h.ImagesOffsetOld = 0x1000
+		h.ImagesCountOld = 1
+		h.SharedRegionStart = 0x100000000
+		// A 0x70 header ends before text_info; these bytes are not a table.
+		h.ImagesTextOffset = 0x300000003
+		h.ImagesTextCount = 0x1c000
+	})
+	data = append(data, make([]byte, 0x2000-len(data))...)
+	if _, err := binary.Encode(data[0x70:], binary.LittleEndian, CacheMappingInfo{
+		Address: 0x100000000,
+		Size:    uint64(len(data)),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := binary.Encode(data[0x1000:], binary.LittleEndian, CacheImageInfo{
+		Address:        imageAddr,
+		PathFileOffset: 0x1100,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	copy(data[0x1100:], "/usr/lib/libsynthetic.dylib\x00")
+	writeLegacyMachO(t, data[0x1200:], 0x1200, imageAddr, 0x400, true)
+
+	f, err := NewFile(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if len(f.Images) != 1 || f.Images[0].LoadAddress != imageAddr || f.Images[0].TextSegmentSize != 0x400 {
+		t.Fatalf("images = %+v, want one image with LoadAddress %#x", f.Images, uint64(imageAddr))
+	}
+}

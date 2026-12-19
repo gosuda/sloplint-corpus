@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/IUCompilerCourse/public-student-support-code
+rev: 42aebe84b6ef3be9876741ab6d219c15a85ff15f
+retrieved: 2026-12-19
+spdx: MIT
+subset: arch.rkt, casts.rkt, compiler.rkt, graph-printing.rkt, heap.rkt, interp-Cany-proxy-closure.rkt, interp-Cany.rkt, interp-Cfun.rkt, interp-Cif.rkt, interp-Clambda.rkt, interp-Creg.rkt, interp-Cvar.rkt, interp-Cvec.rkt, interp-Cvecof.rkt, interp-Cwhile-proxy-closure.rkt, interp-Cwhile.rkt, interp-Lany-prime.rkt, interp-Lany-proxy-closure.rkt, interp-Lany-proxy.rkt, interp-Lany.rkt, interp-Lcast.rkt, interp-Ldyn.rkt, interp-Lfun-prime.rkt, interp-Lfun.rkt, interp-Lif.rkt, interp-Lint.rkt, interp-Llambda-prime.rkt, interp-Llambda.rkt, interp-Lvar.rkt, interp-Lvec-prime.rkt, interp-Lvec.rkt, interp-Lvecof-prime.rkt, interp-Lvecof-proxy-closure.rkt, interp-Lvecof.rkt, interp-Lwhile-prime-old.rkt, interp-Lwhile-proxy-closure-old.rkt, interp-Lwhile-proxy-old.rkt, interp-Lwhile.rkt, interp-poly.rkt, interp.rkt, multigraph.rkt, priority_queue.rkt, run-tests.rkt, runtime-config.rkt, tests/cond_test_1.rkt, tests/cond_test_2.rkt, tests/cond_test_3.rkt, tests/dynamic_test_1.rkt, tests/dynamic_test_2.rkt, tests/dynamic_test_3.rkt, tests/functions_test_1.rkt, tests/functions_test_2.rkt, tests/int_test_1.rkt, tests/int_test_2.rkt, tests/int_test_3.rkt, tests/lambda_test_1.rkt, tests/lambda_test_2.rkt, tests/lambda_test_3.rkt, tests/var_test_2.rkt, tests/var_test_3.rkt, tests/vectors_test_1.rkt, tests/vectors_test_2.rkt, type-check-Cany.rkt, type-check-Cfun.rkt, type-check-Cif.rkt, type-check-Clambda.rkt, type-check-Cvar.rkt, type-check-Cvec.rkt, type-check-Cvecof.rkt, type-check-Cwhile.rkt, type-check-Lany.rkt, type-check-Lfun.rkt, type-check-Lif.rkt, type-check-Llambda.rkt, type-check-Lvar.rkt, type-check-Lvec.rkt, type-check-Lvecof.rkt, type-check-Lwhile.rkt, type-check-gradual.rkt, type-check-poly.rkt
+added_by: sloplint-corpus
+reason: IUCompilerCourse/public-student-support-code racket source for syntax and diagnostic coverage
+modifications: unmodified subset copy

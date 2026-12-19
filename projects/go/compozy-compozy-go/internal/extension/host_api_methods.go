@@ -1,0 +1,86 @@
+package extensionpkg
+
+import extensioncontract "github.com/compozy/compozy/internal/extension/contract"
+
+func hostAPIMethodHandlers(handler *HostAPIHandler) map[string]hostAPIMethodFunc {
+	handlers := map[string]hostAPIMethodFunc{
+		hostAPIAutomationJobsPath:                                      handler.handleAutomationJobs,
+		hostAPIAutomationJobsGetPath:                                   handler.handleAutomationJobsGet,
+		hostAPIAutomationJobsCreatePath:                                handler.handleAutomationJobsCreate,
+		hostAPIAutomationJobsUpdatePath:                                handler.handleAutomationJobsUpdate,
+		hostAPIAutomationJobsDeletePath:                                handler.handleAutomationJobsDelete,
+		hostAPIAutomationJobsTriggerPath:                               handler.handleAutomationJobsTrigger,
+		hostAPIAutomationJobsRunsPath:                                  handler.handleAutomationJobsRuns,
+		hostAPIAutomationTriggersPath:                                  handler.handleAutomationTriggers,
+		hostAPIAutomationTriggersGetPath:                               handler.handleAutomationTriggersGet,
+		hostAPIAutomationTriggersCreatePath:                            handler.handleAutomationTriggersCreate,
+		hostAPIAutomationTriggersUpdatePath:                            handler.handleAutomationTriggersUpdate,
+		hostAPIAutomationTriggersDeletePath:                            handler.handleAutomationTriggersDelete,
+		hostAPIAutomationTriggersRunsPath:                              handler.handleAutomationTriggersRuns,
+		hostAPIAutomationTriggersFirePath:                              handler.handleAutomationTriggersFire,
+		hostAPIAutomationRunsPath:                                      handler.handleAutomationRuns,
+		string(extensioncontract.HostAPIMethodLoopExecutionsList):      handler.handleLoopExecutions,
+		string(extensioncontract.HostAPIMethodLoopExecutionsGet):       handler.handleLoopExecutionGet,
+		string(extensioncontract.HostAPIMethodLoopExecutionsResult):    handler.handleLoopExecutionResult,
+		hostAPIResourcesListPath:                                       handler.handleResourcesList,
+		hostAPIResourcesGetPath:                                        handler.handleResourcesGet,
+		hostAPIResourcesSnapshotPath:                                   handler.handleResourcesSnapshot,
+		hostAPIListLogsPath:                                            handler.handleListLogs,
+		string(extensioncontract.HostAPIMethodLoopsUsage):              handler.handleLoopsUsage,
+		hostAPIObserveHealthPath:                                       handler.handleObserveHealth,
+		string(extensioncontract.HostAPIMethodModelsList):              handler.handleModelsList,
+		string(extensioncontract.HostAPIMethodModelsRefresh):           handler.handleModelsRefresh,
+		string(extensioncontract.HostAPIMethodModelsStatus):            handler.handleModelsStatus,
+		string(extensioncontract.HostAPIMethodAgentsSoulGet):           handler.handleAgentsSoulGet,
+		string(extensioncontract.HostAPIMethodAgentsSoulValidate):      handler.handleAgentsSoulValidate,
+		string(extensioncontract.HostAPIMethodAgentsSoulPut):           handler.handleAgentsSoulPut,
+		string(extensioncontract.HostAPIMethodAgentsSoulDelete):        handler.handleAgentsSoulDelete,
+		string(extensioncontract.HostAPIMethodAgentsSoulHistory):       handler.handleAgentsSoulHistory,
+		string(extensioncontract.HostAPIMethodAgentsSoulRollback):      handler.handleAgentsSoulRollback,
+		string(extensioncontract.HostAPIMethodAgentsHeartbeatGet):      handler.handleAgentsHeartbeatGet,
+		string(extensioncontract.HostAPIMethodAgentsHeartbeatValidate): handler.handleAgentsHeartbeatValidate,
+		string(extensioncontract.HostAPIMethodAgentsHeartbeatPut):      handler.handleAgentsHeartbeatPut,
+		string(extensioncontract.HostAPIMethodAgentsHeartbeatDelete):   handler.handleAgentsHeartbeatDelete,
+		string(extensioncontract.HostAPIMethodAgentsHeartbeatHistory):  handler.handleAgentsHeartbeatHistory,
+		string(extensioncontract.HostAPIMethodAgentsHeartbeatRollback): handler.handleAgentsHeartbeatRollback,
+		string(extensioncontract.HostAPIMethodAgentsHeartbeatStatus):   handler.handleAgentsHeartbeatStatus,
+		string(extensioncontract.HostAPIMethodAgentsHeartbeatWake):     handler.handleAgentsHeartbeatWake,
+		hostAPISkillsListPath:                                          handler.handleSkillsList,
+	}
+	handlers[string(extensioncontract.HostAPIMethodWorktreesGet)] = handler.handleWorktreesGet
+	handlers[string(extensioncontract.HostAPIMethodWorktreesRemove)] = handler.handleWorktreesRemove
+	registerHostAPISessionMethodHandlers(handler, handlers)
+	registerHostAPIClarifyMethodHandler(handler, handlers)
+	registerHostAPIViewMethodHandler(handler, handlers)
+	return handlers
+}
+
+func registerHostAPISessionMethodHandlers(
+	handler *HostAPIHandler,
+	handlers map[string]hostAPIMethodFunc,
+) {
+	handlers[hostAPISessionsCreatePath] = handler.handleSessionsCreate
+	handlers[string(extensioncontract.HostAPIMethodSessionsChildCreate)] = handler.handleSessionsChildCreate
+	handlers[string(extensioncontract.HostAPIMethodSessionsAnnotate)] = handler.handleSessionsAnnotate
+	handlers[hostAPISessionsEventsPath] = handler.handleSessionsEvents
+	handlers[string(extensioncontract.HostAPIMethodSessionsRead)] = handler.handleSessionsRead
+	handlers[string(extensioncontract.HostAPIMethodSessionsVerdict)] = handler.handleSessionsVerdict
+	handlers[string(extensioncontract.HostAPIMethodSessionsUsage)] = handler.handleSessionsUsage
+	handlers[string(extensioncontract.HostAPIMethodSessionsUsageSummary)] = handler.handleSessionsUsageSummary
+	handlers[string(extensioncontract.HostAPIMethodSessionsSoulRefresh)] = handler.handleSessionsSoulRefresh
+	handlers[string(extensioncontract.HostAPIMethodSessionsHealthGet)] = handler.handleSessionsHealthGet
+	handlers[hostAPISessionsListPath] = handler.handleSessionsList
+	handlers[hostAPISessionsPromptPath] = handler.handleSessionsPrompt
+	handlers[string(extensioncontract.HostAPIMethodSessionsPromptStatus)] = handler.handleSessionsPromptStatus
+	handlers[string(extensioncontract.HostAPIMethodSessionsRuntimeSet)] = handler.handleSessionsRuntimeSet
+	handlers[string(extensioncontract.HostAPIMethodSessionsRuntimeClear)] = handler.handleSessionsRuntimeClear
+	handlers[hostAPISessionsInputsListPath] = handler.handleSessionsInputsList
+	handlers[hostAPISessionsInputsReplacePath] = handler.handleSessionsInputsReplace
+	handlers[hostAPISessionsInputsCancelPath] = handler.handleSessionsInputsCancel
+	handlers[hostAPISessionsInputsPromotePath] = handler.handleSessionsInputsPromote
+	handlers[hostAPISessionsStatusPath] = handler.handleSessionsStatus
+	handlers[string(extensioncontract.HostAPIMethodSessionsStatusGet)] = handler.handleSessionsStatusGet
+	handlers[hostAPISessionsStopPath] = handler.handleSessionsStop
+	handlers[string(extensioncontract.HostAPIMethodSessionsArchive)] = handler.handleSessionsArchive
+	handlers[string(extensioncontract.HostAPIMethodSessionsUnarchive)] = handler.handleSessionsUnarchive
+}

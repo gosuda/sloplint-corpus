@@ -1,0 +1,7 @@
+module(
+    name = "rules_proto_grpc_example_protos",
+    version = "0.0.0.rpg.version.placeholder",
+    compatibility_level = 1,
+)
+
+bazel_dep(name = "protobuf", version = "36.2")

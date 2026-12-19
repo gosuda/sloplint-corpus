@@ -1,0 +1,158 @@
+package dashboard
+
+import (
+	"strings"
+
+	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/schema"
+	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve"
+	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve/shellcmd"
+)
+
+// shareActivity decides which of a session's phases count as activity that makes its shared trace
+// stale. Besides Beacon's own bookkeeping, a share made from inside the session is followed by
+// events about the share itself: the runtime's events for the `beacon share` command (its call and
+// its completion, matched by the call they are part of: asymptoteobserve.PhaseCallKey) and the
+// agent's reply about it -- only when the session itself holds that share call, in the reply's turn
+// (prompt.id) or, for a runtime without turn ids, between its last other activity and the record.
+// Counting those would leave a session shared or refreshed from inside itself stale forever.
+// Anything else -- a new prompt, another tool call, a file write, a command that is not the share
+// -- still counts.
+//
+// It is state carried across a session's phases in log order, so the trace projection persists it
+// with the rest of its running state (traceAggregateState).
+type shareActivity struct {
+	// ShareCalls are the calls (PhaseCallKey) of `beacon share` invocations. A call id the runtime
+	// reuses names each of its calls apart there, so a later call under the id is not the share's
+	// completion.
+	ShareCalls map[string]bool `json:"share_calls,omitempty"`
+	// SharePrompts are the turns (prompt.id) that ran `beacon share`.
+	SharePrompts map[string]bool `json:"share_prompts,omitempty"`
+	// ShareCallPending is true from a `beacon share` call in this session until the next event
+	// that counts: a session.shared record that arrives meanwhile is that call's.
+	ShareCallPending bool `json:"share_call_pending,omitempty"`
+	// QuietSinceShare is true from a session.shared record that this session's own share call
+	// wrote until the next event that counts. A record on its own (a share from another terminal,
+	// or --follow) never starts it: the agent's output after such a record was not uploaded.
+	QuietSinceShare bool `json:"quiet_since_share,omitempty"`
+}
+
+// isBeaconShareCommand reports whether a shell command runs `beacon share` (any subcommand or
+// flags), or `beacon feedback send --attach-share`, which shares the session it runs in the same
+// way: a command of the line (shellcmd.Parse: after `;`, `&&`, `||`, `|`, a newline, inside a
+// subshell or a substitution), after the wrappers shellcmd.Command.Unwrapped skips (environment
+// assignments, sudo, env, exec, command, nohup, time), is `beacon` -- optionally with a path
+// (`/opt/beacon/bin/beacon`, `./beacon`, `C:\Tools\beacon.exe`) -- followed by `share`. A mention
+// inside an argument (`rg "beacon share"`, `git commit -m 'beacon share ...'`, `echo beacon
+// share`) is not a share call. A capture cut short (an unclosed quote or here-document) is read
+// up to the cut, so a share call before it still counts; any other command line that does not
+// parse as bash (PowerShell's `& "C:\...\beacon.exe" share`) is not a share call.
+func isBeaconShareCommand(command string) bool {
+	commands, _ := shellcmd.Parse(command)
+	for _, c := range commands {
+		words, _ := c.Unwrapped()
+		if len(words) < 2 || !isBeaconExecutable(words[0].Raw) || !words[1].Known {
+			continue
+		}
+		if words[1].Text == "share" {
+			return true
+		}
+		// `beacon feedback send --attach-share` shares the session it runs in, too.
+		if words[1].Text == "feedback" && len(words) > 2 && words[2].Known && words[2].Text == "send" {
+			for _, w := range words[3:] {
+				if w.Known && (w.Text == "--attach-share" || strings.HasPrefix(w.Text, "--attach-share=")) && w.Text != "--attach-share=false" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isBeaconExecutable is the word `beacon`, or a path to it, as a command names it. It reads the
+// word's source text, so a Windows path keeps the backslashes that bash would remove.
+func isBeaconExecutable(raw string) bool {
+	raw = strings.Trim(raw, `"'`)
+	if i := strings.LastIndexAny(raw, `/\`); i >= 0 {
+		raw = raw[i+1:]
+	}
+	raw = strings.ToLower(raw)
+	return raw == "beacon" || raw == "beacon.exe"
+}
+
+// counts reports whether event, a phase's merged event, is activity that makes a share stale, and
+// updates the state. call is the call the phase is part of (RecordPhase.CallKey).
+func (s *shareActivity) counts(event schema.Event, call string) bool {
+	action := event.Event.Action
+	if action == "session.shared" {
+		s.QuietSinceShare = s.ShareCallPending
+		return false
+	}
+	// An event the share projection would not upload (status and idle lifecycle, metrics,
+	// token-only telemetry, ...) cannot make the shared trace out of date: a refresh would send
+	// nothing for it.
+	if !asymptoteobserve.ShareProjects(event) {
+		return false
+	}
+	if call == "" {
+		// A runtime whose key contract trusts none of its call ids names no call, but its share
+		// call's completion, which need not repeat the command, is told from new activity only by
+		// the id it wrote.
+		call = asymptoteobserve.ToolCallID(&event)
+	}
+	promptID := asymptoteobserve.PromptID(&event)
+	if isShareCallEvent(event) {
+		if call != "" {
+			if s.ShareCalls == nil {
+				s.ShareCalls = map[string]bool{}
+			}
+			s.ShareCalls[call] = true
+		}
+		if promptID != "" {
+			if s.SharePrompts == nil {
+				s.SharePrompts = map[string]bool{}
+			}
+			s.SharePrompts[promptID] = true
+		}
+		s.ShareCallPending = true
+		return false
+	}
+	if call != "" && s.ShareCalls[call] {
+		return false // the share call's completion, which may not repeat the command
+	}
+	if isAssistantOutput(event) {
+		if s.QuietSinceShare || (promptID != "" && s.SharePrompts[promptID]) {
+			return false
+		}
+		return true
+	}
+	s.QuietSinceShare, s.ShareCallPending = false, false
+	return true
+}
+
+func isShareCallEvent(event schema.Event) bool {
+	if event.Command != nil && isBeaconShareCommand(event.Command.Command) {
+		return true
+	}
+	return event.Tool != nil && isBeaconShareCommand(event.Tool.Command)
+}
+
+// isAssistantOutput is an event that only carries the agent's own output, what it cost, or the end
+// of its turn (asymptoteobserve.IsPayloadlessTurnEnd): no prompt, tool call, command or file
+// activity. What the event is comes from asymptoteobserve.EventKind, so every spelling of the
+// agent's reply and reasoning the trace shows as one is one here.
+func isAssistantOutput(event schema.Event) bool {
+	switch asymptoteobserve.EventKind(event) {
+	case asymptoteobserve.EventKindAgentMessage, asymptoteobserve.EventKindAgentReasoning:
+		return true
+	case asymptoteobserve.EventKindTool:
+		return asymptoteobserve.IsPayloadlessTurnEnd(event)
+	case asymptoteobserve.EventKindUserMessage, asymptoteobserve.EventKindCommand, asymptoteobserve.EventKindFile,
+		asymptoteobserve.EventKindMCP, asymptoteobserve.EventKindApproval:
+		return false
+	}
+	// What a turn cost: usage, with no tool or prompt of its own.
+	if event.Tool != nil || event.Prompt != nil && strings.TrimSpace(event.Prompt.Text) != "" {
+		return false
+	}
+	return event.GenAI != nil && event.GenAI.Usage != nil
+}

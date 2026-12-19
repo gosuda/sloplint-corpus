@@ -1,0 +1,128 @@
+// Copyright 2025 The OpenRiti Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	openritiv1alpha1 "github.com/openriti-platform/openriti/api/v1alpha1"
+)
+
+// This file contains the helper functions to get the OpenRiti-specific parent objects from the Kubernetes objects.
+
+// HierarchyNotFoundError is an error type that is used to indicate that a parent object in the hierarchy is not found.
+type HierarchyNotFoundError struct {
+	objInfo    string
+	parentInfo string
+
+	parentHierarchyInfos []string
+}
+
+func (e *HierarchyNotFoundError) Error() string {
+	return fmt.Sprintf("%s refers to a non-existent %s on %s", e.objInfo, e.parentInfo, strings.Join(e.parentHierarchyInfos, " -> "))
+}
+
+// NewHierarchyNotFoundError creates a new error with the given object and parent object details.
+// The parentObj is the immediate parent of the obj
+// The parentHierarchyObjs are the hierarchy of objects from the parentObj to the top level object starting from the top level object.
+// Example: NewHierarchyNotFoundError(deployment, deploymentTrack, namespace, project, component)
+func NewHierarchyNotFoundError(obj client.Object, parentObj client.Object, parentHierarchyObjs ...client.Object) error {
+	getKindFn := func(obj client.Object) string {
+		if !obj.GetObjectKind().GroupVersionKind().Empty() {
+			return obj.GetObjectKind().GroupVersionKind().Kind
+		}
+		// If the object is initialized without setting the GVK, use the type name.
+		return reflect.TypeOf(obj).Elem().Name()
+	}
+
+	genInfoFn := func(obj client.Object) string {
+		return fmt.Sprintf("%s '%s'", strings.ToLower(getKindFn(obj)), obj.GetName())
+	}
+
+	parentHierarchyInfos := make([]string, 0, len(parentHierarchyObjs))
+	for _, parentHierarchyObj := range parentHierarchyObjs {
+		parentHierarchyInfos = append(parentHierarchyInfos, genInfoFn(parentHierarchyObj))
+	}
+
+	return &HierarchyNotFoundError{
+		objInfo:              genInfoFn(obj),
+		parentInfo:           genInfoFn(parentObj),
+		parentHierarchyInfos: parentHierarchyInfos,
+	}
+}
+
+// IgnoreHierarchyNotFoundError returns nil if the given error is a HierarchyNotFoundError.
+// This is useful during the reconciliation process to ignore the error if the parent object is not found and avoid retrying.
+func IgnoreHierarchyNotFoundError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var notFoundErr *HierarchyNotFoundError
+	if errors.As(err, &notFoundErr) {
+		return nil
+	}
+	return err
+}
+
+// HierarchyFunc is a generic function type that takes a context, client, and object as input and
+// returns an object of type T and an error.
+// This is used for MakeHierarchyWatchHandler to define the function that will be called to get the target object.
+type HierarchyFunc[T any] func(ctx context.Context, c client.Client, obj client.Object) (T, error)
+
+// objWithName is a helper functions to set the name of the object.
+// Use this function to only set the name of a newly created object as it directly modifies the object.
+func objWithName(obj client.Object, name string) client.Object {
+	obj.SetName(name)
+	return obj
+}
+
+// GetDataPlaneByEnvironment retrieves the DataPlane object for the given Environment.
+// It uses the DataPlaneRef field in the Environment to find the DataPlane object.
+// Note: This function only returns DataPlane, not ClusterDataPlane. For environments
+// referencing ClusterDataPlane, use GetDataPlaneFromRef from reference.go.
+func GetDataPlaneByEnvironment(ctx context.Context, c client.Client, env *openritiv1alpha1.Environment) (*openritiv1alpha1.DataPlane, error) {
+	ref := env.Spec.DataPlaneRef
+
+	// Determine the plane name and kind
+	var planeName string
+	var isClusterScope bool
+
+	if ref == nil {
+		// Default to DataPlane named "default" in the same namespace
+		planeName = DefaultPlaneName
+		isClusterScope = false
+	} else {
+		planeName = ref.Name
+		isClusterScope = ref.Kind == openritiv1alpha1.DataPlaneRefKindClusterDataPlane
+	}
+
+	if isClusterScope {
+		// For ClusterDataPlane references, this function cannot return the correct type
+		return nil, NewHierarchyNotFoundError(env, objWithName(&openritiv1alpha1.DataPlane{}, planeName),
+			objWithName(&corev1.Namespace{}, env.GetNamespace()),
+		)
+	}
+
+	dataPlane := &openritiv1alpha1.DataPlane{}
+	key := client.ObjectKey{Namespace: env.Namespace, Name: planeName}
+
+	if err := c.Get(ctx, key, dataPlane); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, NewHierarchyNotFoundError(env, objWithName(&openritiv1alpha1.DataPlane{}, planeName),
+				objWithName(&corev1.Namespace{}, env.GetNamespace()),
+			)
+		}
+		return nil, fmt.Errorf("failed to get data plane: %w", err)
+	}
+
+	return dataPlane, nil
+}

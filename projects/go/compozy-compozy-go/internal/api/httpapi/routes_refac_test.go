@@ -1,0 +1,186 @@
+package httpapi
+
+import (
+	"encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/compozy/compozy/internal/api/contract"
+	apispec "github.com/compozy/compozy/internal/api/spec"
+	compozyconfig "github.com/compozy/compozy/internal/config"
+	"github.com/compozy/compozy/internal/remotehost"
+	"github.com/compozy/compozy/internal/remoteproto"
+	"github.com/gin-gonic/gin"
+)
+
+func TestHandlerBoundHostReachesCore(t *testing.T) {
+	t.Parallel()
+	cfg := &handlerConfig{
+		boundHost: "127.0.0.1:4321",
+		config:    compozyconfig.Config{HTTP: compozyconfig.HTTPConfig{Host: "localhost"}},
+	}
+	handlers := newHandlers(cfg)
+	if handlers.boundHost != handlerBoundHost(cfg) || handlers.Config.HTTP.Host != handlers.boundHost {
+		t.Fatalf("bound host %q, core host %q", handlers.boundHost, handlers.Config.HTTP.Host)
+	}
+}
+
+// UT-039. Safety Invariants 5, 11 and 20.
+// The HTTP route table owns scope enforcement and remote rejection before the SPA.
+func TestRemoteOperatorRoutes(t *testing.T) {
+	t.Run("Should require a declared scope on every mounted operator route", func(t *testing.T) {
+		t.Parallel()
+		router := newRemoteOperatorRouter(newHandlers(nil), false)
+		routes := router.Routes()
+		if len(routes) == 0 {
+			t.Fatal("the tunnel has no operator routes")
+		}
+		for _, route := range routes {
+			parts := strings.Split(route.Path, "/")
+			for i, part := range parts {
+				if strings.HasPrefix(part, ":") || strings.HasPrefix(part, "*") {
+					parts[i] = "fixture"
+				}
+			}
+			path := strings.Join(parts, "/")
+			if err := remotehost.OperatorRouteRejection(path, false); err != nil {
+				t.Fatalf("registered a forbidden route %s %s", route.Method, route.Path)
+			}
+			if route.Path == "/api/tools/:id/invoke" {
+				path = "/api/tools/compozy__session_list/invoke"
+			}
+			payload := expectRemoteRouteError(
+				t,
+				router,
+				route.Method,
+				path,
+				http.StatusForbidden,
+				"remote_scope_denied",
+			)
+			if !remoteproto.Scope(payload.Details["scope"]).Valid() {
+				t.Fatalf("scope for %s %s is missing or invalid: %+v", route.Method, route.Path, payload)
+			}
+		}
+	})
+
+	t.Run("Should gate session controls and checkpoint recovery on their declared scopes", func(t *testing.T) {
+		t.Parallel()
+		router := newRemoteOperatorRouter(newHandlers(nil), false)
+		routes := map[string]remoteproto.Scope{
+			http.MethodGet + " /api/workspaces/ws/sessions/sess/checkpoints":     remoteproto.ScopeSessions,
+			http.MethodPost + " /api/workspaces/ws/sessions/sess/rewind/preview": remoteproto.ScopeSessions,
+			http.MethodPost + " /api/workspaces/ws/sessions/sess/rewind":         remoteproto.ScopeSessions,
+			http.MethodPost + " /api/workspaces/ws/checkpoints/recover":          remoteproto.ScopeFilesW,
+			http.MethodGet + " /api/cmd-palette/view-sessions/fixture/stream":    remoteproto.ScopeSessions,
+			http.MethodPost + " /api/cmd-palette/view-sessions/fixture/events":   remoteproto.ScopeSessions,
+			http.MethodDelete + " /api/cmd-palette/view-sessions/fixture":        remoteproto.ScopeSessions,
+			http.MethodPost + " /api/cmd-palette/views/fixture/open":             remoteproto.ScopeSettings,
+		}
+		for route, want := range routes {
+			method, path, _ := strings.Cut(route, " ")
+			payload := expectRemoteRouteError(t, router, method, path, http.StatusForbidden, "remote_scope_denied")
+			if got := remoteproto.Scope(payload.Details["scope"]); got != want {
+				t.Fatalf("scope for %s = %q, want %q", route, got, want)
+			}
+		}
+	})
+
+	t.Run("Should reject excluded routes before the SPA can serve them", func(t *testing.T) {
+		t.Parallel()
+		for _, browser := range []bool{false, true} {
+			router := newRemoteOperatorRouter(newHandlers(nil), browser)
+			router.NoRoute(func(c *gin.Context) { c.String(http.StatusOK, "SPA fixture") })
+			expectRemoteRouteError(t, router, http.MethodGet, "/api/account/x", http.StatusNotFound, "route_not_remote")
+			expectRemoteRouteError(t, router, http.MethodGet, "/api/computers", http.StatusNotFound, "route_not_remote")
+			expectRemoteRouteError(t, router, http.MethodPost, "/api/agent/tasks/claim-next",
+				http.StatusNotFound, "route_not_remote")
+			code := "remote_bridge_not_transitive"
+			if browser {
+				code = "remote_bridge_browser_denied"
+			}
+			expectRemoteRouteError(t, router, http.MethodGet, "/c/cmp_x/api/sessions", http.StatusForbidden, code)
+		}
+	})
+
+	t.Run("Should panic at registration when a remote group lacks a scope", func(t *testing.T) {
+		t.Parallel()
+		defer func() {
+			if recovered := recover(); recovered != "invariant: remote route group requires a declared scope" {
+				t.Fatalf("registration panic = %v", recovered)
+			}
+		}()
+		NewRemoteRoutes(func(routes *RemoteRoutes) {
+			routes.Group("/api/fixture", "").GET("", func(c *gin.Context) { c.Status(http.StatusOK) })
+		})
+	})
+}
+
+func expectRemoteRouteError(
+	t *testing.T, handler http.Handler, method, path string, status int, code string,
+) contract.ErrorPayload {
+	t.Helper()
+	reply := httptest.NewRecorder()
+	handler.ServeHTTP(reply, httptest.NewRequestWithContext(t.Context(), method, path, http.NoBody))
+	var payload contract.ErrorPayload
+	if err := json.Unmarshal(reply.Body.Bytes(), &payload); err != nil || reply.Code != status || payload.Code != code {
+		t.Fatalf("%s %s = HTTP %d %s, want HTTP %d %s", method, path, reply.Code, reply.Body, status, code)
+	}
+	return payload
+}
+
+func TestHTTPAgentKernelRoutesMatchDocumentedSpecOperations(t *testing.T) {
+	t.Run("Should register every HTTP agent operation in the spec", func(t *testing.T) {
+		t.Parallel()
+
+		engine := newTestRouter(t, newTestHandlers(t, &stubSessionManager{}, stubObserver{}, newTestHomePaths(t)))
+
+		got := registeredHTTPAgentKernelRoutes(engine.Routes())
+		want := documentedHTTPAgentKernelRoutes()
+		if !slices.Equal(got, want) {
+			t.Fatalf("HTTP agent routes = %v, want documented agent routes %v", got, want)
+		}
+	})
+}
+
+func registeredHTTPAgentKernelRoutes(routes gin.RoutesInfo) []string {
+	filtered := make([]string, 0)
+	for _, route := range routes {
+		if isHTTPAgentKernelRoute(route.Path) {
+			filtered = append(filtered, route.Method+" "+route.Path)
+		}
+	}
+	slices.Sort(filtered)
+	return filtered
+}
+
+func documentedHTTPAgentKernelRoutes() []string {
+	routes := make([]string, 0)
+	for _, operation := range apispec.Operations() {
+		if !slices.Contains(operation.Transports, apispec.TransportHTTP) {
+			continue
+		}
+		if !isHTTPAgentKernelRoute(operation.Path) {
+			continue
+		}
+		routes = append(routes, operation.Method+" "+normalizeHTTPAgentSpecRoutePath(operation.Path))
+	}
+	slices.Sort(routes)
+	return routes
+}
+
+func isHTTPAgentKernelRoute(routePath string) bool {
+	return routePath == "/api/agent" || strings.HasPrefix(routePath, "/api/agent/")
+}
+
+func normalizeHTTPAgentSpecRoutePath(routePath string) string {
+	parts := strings.Split(routePath, "/")
+	for index, part := range parts {
+		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") && len(part) > 2 {
+			parts[index] = ":" + part[1:len(part)-1]
+		}
+	}
+	return strings.Join(parts, "/")
+}

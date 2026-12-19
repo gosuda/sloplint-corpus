@@ -1,0 +1,53 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Gaurav-Gosain/tuios/internal/session"
+)
+
+func seedSavedSessions(t *testing.T, names ...string) {
+	t.Helper()
+	dir := session.ResurrectionStateDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatalf("create state dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	for _, name := range names {
+		state := session.SessionState{Name: name, Windows: []session.WindowState{{}}}
+		data, err := json.Marshal(state)
+		if err != nil {
+			t.Fatalf("marshal state: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".json"), data, 0600); err != nil {
+			t.Fatalf("write state: %v", err)
+		}
+	}
+}
+
+// TestLsListsSavedSessionsWithNoDaemon is the listing half of the reported bug:
+// with no daemon, ls printed nothing and claimed nothing existed, so attach
+// refusing to open those sessions made no sense to read.
+func TestLsListsSavedSessionsWithNoDaemon(t *testing.T) {
+	seedSavedSessions(t, "notes", "work")
+	diag := session.DiagnoseDaemon()
+	if diag.Running() {
+		t.Skip("a daemon is listening in the test tree")
+	}
+
+	var err error
+	out := captureStdout(t, func() { err = listSavedSessions(diag, false) })
+
+	for _, want := range []string{"work", "notes", session.SavedTag, "tuios attach"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("listing does not mention %q:\n%s", want, out)
+		}
+	}
+	if exitStatus(err) != noDaemonStatus {
+		t.Errorf("exit status = %d, want %d so a script can tell no daemon from no sessions", exitStatus(err), noDaemonStatus)
+	}
+}

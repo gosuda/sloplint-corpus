@@ -1,0 +1,110 @@
+package session
+
+import (
+	"errors"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Gaurav-Gosain/tuios/internal/testutil"
+)
+
+type legacyDaemon struct {
+	ln       net.Listener
+	version  string
+	sessions []string
+}
+
+func startLegacyDaemon(t *testing.T, version string, sessions ...string) *legacyDaemon {
+	t.Helper()
+
+	runtimeDir := testutil.RuntimeDir(t)
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+	socketPath, err := GetSocketPath()
+	if err != nil {
+		t.Fatalf("GetSocketPath: %v", err)
+	}
+
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	d := &legacyDaemon{ln: ln, version: version, sessions: sessions}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go d.serve()
+	return d
+}
+
+func (d *legacyDaemon) serve() {
+	for {
+		conn, err := d.ln.Accept()
+		if err != nil {
+			return
+		}
+		go d.handle(conn)
+	}
+}
+
+func (d *legacyDaemon) handle(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		msg, err := ReadMessage(conn)
+		if err != nil {
+			return
+		}
+		if msg.Type != MsgHello {
+			continue
+		}
+		welcome, err := NewMessage(MsgWelcome, &WelcomePayload{
+			Version:      d.version,
+			SessionNames: d.sessions,
+		})
+		if err != nil {
+			return
+		}
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := WriteMessage(conn, welcome); err != nil {
+			return
+		}
+	}
+}
+
+// TestHandshakeAgainstLegacyDaemonReportsMismatch: a new CLI against a daemon
+// from before the JSON protocol used to fail with a bare "failed to read
+// response: connection reset by peer". It gets a mismatch with the fix.
+func TestHandshakeAgainstLegacyDaemonReportsMismatch(t *testing.T) {
+	startLegacyDaemon(t, "0.9.0", "work", "notes")
+
+	_, err := DialVerbClientAs("1.4.0")
+	if err == nil {
+		t.Fatal("expected the handshake against a pre-JSON daemon to fail")
+	}
+
+	var mismatch *ProtocolMismatchError
+	if !errors.As(err, &mismatch) {
+		t.Fatalf("expected a *ProtocolMismatchError, got %T: %v", err, err)
+	}
+
+	if mismatch.ClientVersion != "1.4.0" {
+		t.Errorf("client version = %q, want 1.4.0", mismatch.ClientVersion)
+	}
+
+	msg := mismatch.Error()
+	for _, want := range []string{
+		"The running TUIOS daemon does not speak this client's control protocol",
+		"client 1.4.0",
+		"upgraded while the daemon kept running",
+		"tuios kill-server",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("mismatch message missing %q\n--- message ---\n%s", want, msg)
+		}
+	}
+
+	if strings.Contains(msg, "failed to read response") {
+		t.Errorf("mismatch message leaked the raw transport error:\n%s", msg)
+	}
+}

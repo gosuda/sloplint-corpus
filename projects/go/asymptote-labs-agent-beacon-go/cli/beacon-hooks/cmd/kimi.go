@@ -1,0 +1,331 @@
+package cmd
+
+import (
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/asymptote-labs/agent-beacon/cli/beacon-hooks/internal/config"
+	"github.com/asymptote-labs/agent-beacon/cli/beacon-hooks/internal/logging"
+	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve"
+	hookdiff "github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve/diff"
+	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve/toolclass"
+)
+
+// Kimi Code payload readers, tool taxonomy and approval mapping.
+//
+// Kimi Code (Moonshot AI) runs one agent core behind a terminal CLI, a desktop app, a VS Code
+// extension and an ACP server. Its hook runner builds one envelope for every event -- the event
+// name, the session id, the working directory and the client identity, then the event's own fields
+// -- and snake_cases every key on the way out, so what a hook reads is:
+//
+//	{"hook_event_name": "PreToolUse", "session_id": "...", "cwd": "...",
+//	 "client_type": "kimi_code_cli", "session_title": "...",
+//	 "tool_name": "Bash", "tool_input": {...}, "tool_call_id": "..."}
+//
+// That envelope is close enough to Claude Code's that Kimi Code rides the shared subcommands, the
+// way Kiro, OpenHands and DeepSeek Harness do and for the same reason: the shared path already
+// carries log rotation, session state, content retention and the tool call id,
+// and a second implementation of those is the thing that drifts. `session_id` and `cwd` resolve
+// through the shared default cases, `tool_call_id` is already in the shared alias list, and MCP
+// tools arrive as `mcp__<server>__<tool>`, which the shared detection and server/tool split
+// already read.
+//
+// What is here is everything the envelope does not settle:
+//
+//   - The tool taxonomy. Kimi Code publishes its built-in tools, so this table is exhaustive over
+//     what the reference lists rather than a best guess -- and it has to exist, because the
+//     generic substring classifier is wrong about `Glob` and `Grep` (searches, recorded as bare
+//     tool calls with no file operation) and would guess about the scheduling and background-task
+//     families on names like `CronCreate`, `CronList` and `TaskList`.
+//
+//   - `Write`'s `mode` argument, which multiplexes a create and an append onto one tool name. That
+//     is the OpenHands `file_editor`, Kiro `fs_write` and DeepSeek `str_replace_editor` hazard in
+//     its mildest form, and it is guarded the same way -- an append is a modification, and its
+//     diff describes the fragment that was added rather than claiming the file's whole contents.
+//
+//   - The result. Kimi Code puts a tool's output under `tool_output` on success and under
+//     `error.message` on failure, and sends neither under any key `resolveToolResponse` reads --
+//     so without this file a shell command would be recorded with no output at all.
+//
+//   - Failure. `PostToolUseFailure` is a separate event carrying the same `tool_name` and
+//     `tool_input` as a success, which is the Qwen defect exactly: without a guard, a `Write` that
+//     was rejected would be sent down the diff path and recorded as a completed `file.modified`.
+//
+//   - Approvals. Kimi Code is one of the few supported runtimes that reports a real operator
+//     decision, through a `PermissionRequest` / `PermissionResult` pair. See kimiApprovalEvent.
+//
+// Deliberately not read: `hook_event_name`, for the tool phases. Beacon binds each Kimi event to a
+// distinct subcommand in the `[[hooks]]` entries it writes, so argv already says which event is
+// running. The exception is the pair of events that share one subcommand -- PostToolUse with
+// PostToolUseFailure, and PermissionRequest with PermissionResult -- where the payload is the only
+// thing that separates them.
+//
+// Not collected, because Kimi Code exposes none of it on a hook: token usage and runtime-reported
+// cost (no hook payload carries either, and the runtime's own telemetry is an anonymous product
+// channel Beacon does not read), and the model's assistant text.
+
+const kimiPlatform = "kimi"
+
+// kimiExitCodeMarker is how Kimi Code's Bash tool reports a non-zero exit.
+//
+// The tool composes its failure result as the command's own output followed by a fixed sentence,
+// so this string is the only place an exit status reaches a hook: the hook payload carries no
+// structured result, only `tool_output` on success and a flattened `error` on failure.
+//
+// A successful command produces no such sentence, and its absence is deliberately not read as
+// "exited 0" -- see kimiExitCode.
+var kimiExitCodeMarker = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`Command failed with exit code: (\d+)`) })
+
+// kimiToolFailed reports whether this post-tool payload describes a call that failed.
+//
+// Kimi Code says so by sending a different event: `PostToolUseFailure` carries the same
+// `tool_name`, `tool_input` and `tool_call_id` as a success and differs only in the event name and
+// in where the output lives. That is the Qwen shape, and it is why this predicate exists rather
+// than the shared `error`-is-a-non-empty-string check: on Kimi Code `error` is an object, so
+// getFirstStr finds nothing in it and a failed write would be indistinguishable from a landed one.
+//
+// Both signals are read, and the event name is not enough on its own: Beacon binds both events to
+// the same subcommand, and a payload that reached this build by some other route -- a replay, a
+// future runner that fires one event for both outcomes -- still says which it was by carrying an
+// error object.
+func kimiToolFailed(input map[string]interface{}) bool {
+	if getFirstStr(input, "hook_event_name") == "PostToolUseFailure" {
+		return true
+	}
+	return kimiErrorMessage(input) != ""
+}
+
+// kimiErrorMessage is the text Kimi Code flattened into the `error` object on a failed call.
+//
+// The runtime builds that object from the tool's own output rather than from an exception -- the
+// output string is passed through its error serializer, which puts it under `message` -- so on a
+// failure this is where a command's stderr, a rejected write's reason and a shell command's exit
+// marker all are. `tool_output` is absent on those payloads, which is why reading only that key
+// would lose every failed call's output entirely.
+func kimiErrorMessage(input map[string]interface{}) string {
+	errorField, ok := input["error"].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	return firstToolString(errorField, "message")
+}
+
+// kimiResultText is the tool's output, from whichever of the two places this payload put it.
+//
+// Success and failure are read in that order rather than merged: a payload carries one or the
+// other, never both, and asking the success key first keeps the common case a single lookup.
+func kimiResultText(input map[string]interface{}) string {
+	if output := firstToolString(input, "tool_output"); output != "" {
+		return output
+	}
+	return kimiErrorMessage(input)
+}
+
+// kimiExitCode reads the exit status out of a shell tool's result text, and reports whether there
+// was one to read.
+//
+// Kimi Code's Bash tool composes a failed command's result as the command's own output followed by
+// `Command failed with exit code: N.`, and that sentence is the only place an exit code reaches a
+// hook -- the payload carries no structured result to read a number out of.
+//
+// The LAST match rather than the first. The output above it is the command's own, and a command
+// that prints something looking like the sentence -- a test asserting on one, a log line quoting
+// one -- would otherwise decide the event's exit code. The runtime appends its sentence at the
+// end, so the last one is the runtime's.
+//
+// A missing marker returns false rather than 0, and that is not caution for its own sake: on this
+// runtime a `Bash` call with no marker is either a command that exited 0 *or* a background command
+// that has only just been launched and whose result is a task id. Those are different facts, and
+// writing 0 would make the second one indistinguishable from the first.
+func kimiExitCode(output string) (int, bool) {
+	matches := kimiExitCodeMarker().FindAllStringSubmatch(output, -1)
+	if len(matches) == 0 {
+		return 0, false
+	}
+	code, err := strconv.Atoi(matches[len(matches)-1][1])
+	if err != nil {
+		return 0, false
+	}
+	return code, true
+}
+
+// applyKimiToolResult attaches what the shared toolEventWithResponse cannot reach: a shell
+// command's output and exit status.
+//
+// It takes the whole payload rather than a tool response, unlike its Kiro and DeepSeek
+// counterparts, because Kimi Code has no tool-response object: the output is a sibling of
+// `tool_name` at the top level, under `tool_output` or inside `error`. Passing the map
+// resolveToolResponse returns would pass nil on every Kimi Code payload.
+func applyKimiToolResult(event *asymptoteobserve.Event, toolName string, toolInput, input map[string]interface{}) {
+	if hookToolKind(toolName, toolInput, nil) != toolclass.Command {
+		return
+	}
+	output := kimiResultText(input)
+	if output == "" {
+		return
+	}
+	command := commandOf(event)
+	command.Output = output
+	if code, ok := kimiExitCode(output); ok {
+		command.ExitCode = &code
+	}
+	// The retention marker describes the command output specifically, so it is not overwritten: a
+	// caller that already retained something -- a diff -- has the more specific claim.
+	if event.Content == nil {
+		event.Content = asymptoteobserve.ContentMarker(output)
+	}
+}
+
+// parseKimiEdit turns one post-tool payload into the file edit it performed, or nil when it is not
+// one.
+//
+// nil is not a failure. It means this payload is not a recordable edit -- a read, a shell command,
+// a failed write, a write whose arguments this build could not read -- and the caller falls
+// through to the observing path, which still records the tool call with its path and operation.
+//
+// The failure guard is the reason this function exists at all rather than letting Kimi Code ride
+// parseClaudeCopilotInput: `Write` and `Edit` are names that reader already knows, and `path`,
+// `content`, `old_string` and `new_string` are spellings it already resolves, so the diff would be
+// built correctly -- for a write that never landed. Kimi Code rejects a write whose file changed
+// on disk since the session last read it, and rejects an `Edit` whose `old_string` matches more
+// than once; both arrive here with the arguments of a successful call.
+func parseKimiEdit(input map[string]interface{}, logger *logging.Logger) *evaluationParams {
+	toolName := getFirstStr(input, "tool_name")
+	toolInput := resolveToolInput(input)
+
+	kind := hookToolKind(toolName, toolInput, nil)
+	if !writesContent(kind) {
+		return nil
+	}
+	if kimiToolFailed(input) {
+		return nil
+	}
+	filePath := hookdiff.NormalizePath(firstToolString(toolInput, "path", "file_path"))
+	if filePath == "" {
+		return nil
+	}
+	if !config.IsScannableFile(filePath) {
+		logger.Debug("Skipping non-scannable file: " + filePath)
+		return nil
+	}
+	diffStr := kimiDiff(toolName, toolInput, kind)
+	if diffStr == "" {
+		logger.Debug("Could not construct diff, skipping", "tool_name", toolName, "file_path", filePath)
+		return nil
+	}
+	return &evaluationParams{
+		sessionID: resolveSessionID(input, kimiPlatform),
+		toolName:  toolName,
+		filePath:  filePath,
+		diffStr:   diffStr,
+		kind:      kind,
+	}
+}
+
+// kimiDiff builds the unified diff for a Kimi Code write, choosing the builder by the shape of the
+// call rather than by the tool's name alone.
+//
+// `Edit` and a replacing `Write` go through the shared FromToolResponse, which already knows both
+// by those exact names and reads `path` with `content` and `old_string`/`new_string` -- Kimi Code
+// uses the ecosystem spellings verbatim, so there is nothing to translate.
+//
+// An appending `Write` does not, and this is the whole reason the function exists. FromToolResponse
+// would hand that call to the write builder, which emits `@@ -0,0 +1,N @@` over the `content`
+// argument -- a claim that the file's entire contents are the fragment that was appended to it.
+// FromEditFragments states the true thing instead: these lines were added, and nothing is said
+// about what was there before.
+//
+// No tool response is passed to either builder, unlike every other runtime's diff path, because
+// Kimi Code has none: its result is a flat string under `tool_output`, and the arguments carry
+// everything a diff needs.
+func kimiDiff(toolName string, toolInput map[string]interface{}, kind toolclass.Kind) string {
+	if kind == toolclass.FileModified && strings.EqualFold(strings.TrimSpace(toolName), "write") {
+		return hookdiff.FromEditFragments(
+			firstToolString(toolInput, "path", "file_path"),
+			"",
+			firstToolString(toolInput, "content"),
+		)
+	}
+	return hookdiff.FromToolResponse(toolName, toolInput, nil)
+}
+
+// kimiApprovalEvent reads the operator decision out of a permission payload.
+//
+// Kimi Code is one of the few supported runtimes that reports a real one. It fires
+// `PermissionRequest` just before it blocks on a person and `PermissionResult` once they have
+// answered, and the second carries the whole request back plus the answer: `decision`, an optional
+// `scope` of "session" when the operator approved every future call like this one, and an optional
+// `feedback` string when they typed a reason. That is a decision somebody made, so these events
+// are `observed` rather than `inferred` -- unlike the synthesized approvals Beacon writes on
+// runtimes that expose only a pre-tool notification, and unlike the ones it refuses to synthesize
+// at all on Cline, Pi, fx, Kiro and goose.
+//
+// Both events reach one subcommand, so the event name is what separates them. It is read rather
+// than inferred from the presence of `decision` because "no decision on a result payload" and "a
+// request payload" are different facts: the first would be a runtime contract change worth seeing
+// as an anomaly, and collapsing them would hide it.
+//
+// The four decisions are the runtime's own closed set plus the one it dispatches out of band:
+// "approved" and "rejected" are the operator's answers, "cancelled" is the request being withdrawn
+// -- by an interrupt or a turn that ended -- and "error" is the runtime failing to ask at all.
+// Only "approved" is an allow. Cancelled and error are recorded as denials because that is what
+// happened to the call: it did not run, and a reader counting blocked tool calls should see them.
+// The word is recorded verbatim, which is what distinguishes them from a person saying no; what
+// each one means is asymptoteobserve.ApprovalOutcome's to say, the same for every runtime.
+func kimiApprovalEvent(input map[string]interface{}) (decision, message string) {
+	if getFirstStr(input, "hook_event_name") != "PermissionResult" {
+		return asymptoteobserve.ApprovalDecisionRequested, "Permission request observed"
+	}
+	decision = strings.TrimSpace(getFirstStr(input, "decision"))
+	switch strings.ToLower(decision) {
+	case "approved":
+		return decision, "Permission request approved"
+	case "rejected":
+		return decision, "Permission request rejected"
+	case "cancelled":
+		return decision, "Permission request cancelled"
+	case "error":
+		return decision, "Permission request failed"
+	default:
+		// A result payload with a decision this build does not know, or none. The word is kept
+		// and the event is a resolved request rather than a guess at allow or deny: the call's
+		// outcome is genuinely unknown here, and both guesses would be a claim about whether a
+		// tool ran.
+		if decision == "" {
+			decision = asymptoteobserve.ApprovalDecisionUnknown
+		}
+		return decision, "Permission result observed"
+	}
+}
+
+// emitKimiApproval records one Kimi Code permission event.
+//
+// The tool's own arguments are attached through the shared toolFields, and that is what makes the
+// event worth having: `PermissionResult` carries `tool_input` verbatim from the request, so an
+// approval for a shell command records the command line and an approval for a write records the
+// path. Every approval rule Beacon ships matches on `command.command` or `file.path` rather than
+// on a tool name, so an approval that said only "the operator denied Bash" would be telemetry no
+// rule could act on.
+//
+// `scope` and `feedback` ride under raw rather than in the approval block, because neither has a
+// schema field and both are worth keeping: "session" scope is the difference between a decision
+// about one call and a standing permission for every call like it, and feedback is the operator's
+// own words.
+func emitKimiApproval(logger *logging.Logger, input map[string]interface{}, sessionID string) {
+	decision, message := kimiApprovalEvent(input)
+	toolName := getFirstStr(input, "tool_name")
+	toolInput := resolveToolInput(input)
+
+	event := toolEventWithResponse(toolName, toolInput, nil)
+	base := sessionEvent(sessionID, input)
+	event.Session, event.Repository = base.Session, base.Repository
+
+	// The runtime's own account of why, when it gave one. `action` is the runtime's description of
+	// what was being approved ("Editing src/main.go"), which is the closest thing a request payload
+	// has to a reason; an operator's typed `feedback` is more specific and wins.
+	action := setEventApproval(event, decision, asymptoteobserve.FirstNonEmpty(getFirstStr(input, "feedback"), getFirstStr(input, "action")))
+
+	emitEndpointEvent(logger, action, "info", message, input, event)
+}

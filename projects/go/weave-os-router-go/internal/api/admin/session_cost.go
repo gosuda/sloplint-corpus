@@ -1,0 +1,84 @@
+package admin
+
+import (
+	"errors"
+	"net/http"
+	"time"
+
+	"weave-os/router/internal/observability"
+	"weave-os/router/internal/server/middleware"
+	"weave-os/router/internal/telemetry/turnrecord"
+
+	"github.com/gin-gonic/gin"
+)
+
+const usdMicrosPerUSD = 1_000_000.0
+
+type sessionCostResponse struct {
+	ContextSnapshot        *turnrecord.ContextSnapshot `json:"context_snapshot,omitempty"`
+	SessionID              string                      `json:"session_id"`
+	RequestCount           int64                       `json:"request_count"`
+	ActualCostUSDMicros    int64                       `json:"actual_cost_usd_micros"`
+	ActualCostUSD          float64                     `json:"actual_cost_usd"`
+	RequestedCostUSDMicros int64                       `json:"requested_cost_usd_micros"`
+	RequestedCostUSD       float64                     `json:"requested_cost_usd"`
+	SavingsUSDMicros       int64                       `json:"savings_usd_micros"`
+	SavingsUSD             float64                     `json:"savings_usd"`
+	InputTokens            int64                       `json:"input_tokens"`
+	OutputTokens           int64                       `json:"output_tokens"`
+	CacheCreationTokens    int64                       `json:"cache_creation_tokens"`
+	CacheReadTokens        int64                       `json:"cache_read_tokens"`
+	LastRecordedAt         string                      `json:"last_recorded_at"`
+}
+
+func SessionCostHandler(queries turnrecord.Queries) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		installation := middleware.InstallationFrom(c)
+		if installation == nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"message": "Unauthorized"})
+			return
+		}
+
+		cost, err := queries.SessionCost(c.Request.Context(), installation.ID, c.Param("session_id"))
+		if errors.Is(err, turnrecord.ErrInvalidSessionID) {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"message": "Invalid session id", "description": err.Error()})
+			return
+		}
+		if errors.Is(err, turnrecord.ErrSessionCostNotFound) || (err == nil && cost.BlindExperiment) {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"message": "No router cost found for this session. It may not exist, or its telemetry may not be recorded yet."})
+			return
+		}
+		if errors.Is(err, turnrecord.ErrSessionCostUnavailable) {
+			observability.FromGin(c).Warn("Session cost requested but telemetry storage is not configured", "installation_id", installation.ID)
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"message": "WeaveRouter is not available on this deployment"})
+			return
+		}
+		if err != nil {
+			observability.FromGin(c).Error("Failed to fetch session cost", "installation_id", installation.ID, "err", err)
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"message": "Failed to retrieve router session cost"})
+			return
+		}
+
+		if cost.ContextSnapshot != nil && !cost.ContextSnapshot.Fresh(time.Now()) {
+			cost.ContextSnapshot = nil
+		}
+		c.Header("Cache-Control", "no-store")
+		savings := cost.RequestedCostUSDMicros - cost.ActualCostUSDMicros
+		c.JSON(http.StatusOK, sessionCostResponse{
+			SessionID:              cost.SessionID,
+			ContextSnapshot:        cost.ContextSnapshot,
+			RequestCount:           cost.RequestCount,
+			ActualCostUSDMicros:    cost.ActualCostUSDMicros,
+			ActualCostUSD:          float64(cost.ActualCostUSDMicros) / usdMicrosPerUSD,
+			RequestedCostUSDMicros: cost.RequestedCostUSDMicros,
+			RequestedCostUSD:       float64(cost.RequestedCostUSDMicros) / usdMicrosPerUSD,
+			SavingsUSDMicros:       savings,
+			SavingsUSD:             float64(savings) / usdMicrosPerUSD,
+			InputTokens:            cost.InputTokens,
+			OutputTokens:           cost.OutputTokens,
+			CacheCreationTokens:    cost.CacheCreationTokens,
+			CacheReadTokens:        cost.CacheReadTokens,
+			LastRecordedAt:         cost.LastRecordedAt.UTC().Format(time.RFC3339Nano),
+		})
+	}
+}

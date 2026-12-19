@@ -1,0 +1,10 @@
+import ../core/base
+import ./functions/newImpl
+import ./functions/makeImpl
+import ./functions/serveImpl
+import ./functions/buildImpl
+
+when isMainModule:
+  import cligen
+  clCfg.version = BasolatoVersion
+  dispatchMulti([newImpl.new], [make], [serve], [build])

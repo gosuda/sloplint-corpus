@@ -1,0 +1,1590 @@
+package traffic
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/skyhook-io/radar/internal/errorlog"
+	"github.com/skyhook-io/radar/internal/k8s"
+	"github.com/skyhook-io/radar/internal/portforward"
+	"github.com/skyhook-io/radar/pkg/prom"
+)
+
+const (
+	carettaNamespace = "caretta"
+	carettaAppLabel  = "app.kubernetes.io/name=caretta"
+
+	// Caretta's chart pins its bundled VictoriaMetrics to the service name
+	// caretta-vm and to the subchart's own name label, but the namespace follows
+	// the Helm release — so the store is located by (detected namespace, label),
+	// with the name as the fallback for a store that lost the label.
+	carettaStoreLabel    = "app.kubernetes.io/name=victoria-metrics-single"
+	carettaStoreService  = "caretta-vm"
+	carettaInstanceLabel = "app.kubernetes.io/instance"
+
+	// maxMetricsCandidates bounds how many backends Connect will port-forward to
+	// and probe before giving up. Each rejected candidate costs a forward setup.
+	// It bounds the local walk only: in-cluster, candidates are reached by cluster
+	// address in single-digit ms and never port-forwarded, so the cap is dropped.
+	maxMetricsCandidates = 4
+)
+
+// Known Prometheus/VictoriaMetrics service locations to check.
+// Each entry triggers a direct GET for fast O(n) lookup (Layer 2).
+var metricsServiceLocations = []struct {
+	namespace string
+	name      string
+	port      int    // 0 means use service's first port
+	basePath  string // sub-path for Prometheus API (empty = root)
+}{
+	// VictoriaMetrics (Caretta's default)
+	{"caretta", "caretta-vm", 8428, ""},
+	// VictoriaMetrics common patterns
+	{"victoria-metrics", "victoria-metrics-single-server", 8428, ""},
+	{"victoria-metrics", "vmsingle", 8428, ""},
+	{"monitoring", "victoria-metrics-single-server", 8428, ""},
+	{"monitoring", "victoria-metrics-victoria-metrics-single-server", 8428, ""},
+	{"monitoring", "vmsingle", 8428, ""},
+	// VictoriaMetrics vmselect (cluster mode) - uses sub-path
+	{"victoria-metrics", "vmselect", 8481, "/select/0/prometheus"},
+	{"monitoring", "vmselect", 8481, "/select/0/prometheus"},
+	// kube-prometheus-stack (any release name uses this service name pattern)
+	{"monitoring", "kube-prometheus-stack-prometheus", 9090, ""},
+	{"monitoring", "prometheus-kube-prometheus-prometheus", 9090, ""},
+	{"monitoring", "prometheus-operated", 9090, ""},
+	// Standard Prometheus locations
+	{"opencost", "prometheus-server", 0, ""},
+	{"monitoring", "prometheus-server", 0, ""},
+	{"prometheus", "prometheus-server", 0, ""},
+	{"observability", "prometheus-server", 0, ""},
+	{"metrics", "prometheus-server", 0, ""},
+	{"kube-system", "prometheus", 0, ""},
+	{"default", "prometheus", 0, ""},
+	{"caretta", "prometheus", 0, ""},
+}
+
+// CarettaSource implements TrafficSource for Caretta
+type CarettaSource struct {
+	metrics             *metricsInputs
+	forwards            *portforward.Manager
+	handles             *portforward.Handles
+	forward             *portforward.Handle
+	reconnectAfter      time.Time // nonzero while recovering a previously bound forward
+	reconnectDelay      time.Duration
+	k8sClient           kubernetes.Interface
+	httpClient          *http.Client
+	prometheusAddr      string
+	metricsBasePath     string // sub-path for Prometheus API (e.g. "/select/0/prometheus" for vmselect)
+	metricsNamespace    string // namespace where metrics service was found
+	metricsService      string // service name for port-forward
+	metricsPort         int    // port for port-forward
+	metricsURL          string // manual override URL from --prometheus-url flag
+	headers             map[string]string
+	isConnected         bool
+	currentContext      string // current K8s context name
+	detectedNamespace   string // namespace Caretta itself was detected in
+	detectedInstance    string // Helm release Caretta was installed as, for store ownership
+	backendVerified     bool   // bound backend proved it holds Caretta metrics
+	boundIsCarettaStore bool   // bound backend is Caretta's own store, trusted on identity
+	backendWarning      string // why no backend could be bound, surfaced to the UI
+	closed              bool   // set by Close; a late Connect must not resurrect the source
+	// inCluster records how Radar reaches the cluster, captured once at
+	// construction from the same detection the connection context reports as
+	// "in-cluster". It flips discovery's cost model: in-cluster a Service address
+	// resolves and answers in single-digit ms but pods/portforward is normally
+	// denied, so discovery probes every candidate by cluster address and never
+	// port-forwards; local is the reverse — a cluster address can't resolve and
+	// costs a guaranteed dead-wait, so discovery skips it and port-forwards.
+	inCluster bool
+	mu        sync.RWMutex
+}
+
+// applyHeaders attaches the configured custom headers to a Prometheus
+// request. No lock: c.headers is assigned exactly once inside
+// manager.go's initOnce.Do and never mutated afterwards (a context
+// switch builds a fresh CarettaSource). Locking here would deadlock the
+// tryMetricsEndpointLocked path, which holds c.mu.Lock() and cannot
+// re-enter as a reader — sync.RWMutex isn't reentrant.
+func (c *CarettaSource) applyHeaders(req *http.Request) error {
+	for k, v := range c.headers {
+		req.Header.Set(k, v)
+	}
+	return nil
+}
+
+// NewCarettaSource creates a new Caretta traffic source
+func NewCarettaSource(client kubernetes.Interface) *CarettaSource {
+	return &CarettaSource{
+		k8sClient: client,
+		httpClient: prom.SameOriginRedirectClient(&http.Client{
+			Timeout: 10 * time.Second,
+		}),
+		inCluster: k8s.IsInCluster(),
+	}
+}
+
+// Name returns the source identifier
+func (c *CarettaSource) Name() string {
+	return "caretta"
+}
+
+// Detect checks if Caretta is available in the cluster
+func (c *CarettaSource) Detect(ctx context.Context) (*DetectionResult, error) {
+	result := &DetectionResult{
+		Available: false,
+	}
+
+	// Check for Caretta namespace
+	_, err := c.k8sClient.CoreV1().Namespaces().Get(ctx, carettaNamespace, metav1.GetOptions{})
+	if err != nil {
+		// Try default namespace as fallback
+		log.Printf("[caretta] Namespace %s not found, checking default namespace", carettaNamespace)
+	}
+
+	// Check for Caretta pods in caretta namespace or kube-system
+	namespacesToCheck := []string{carettaNamespace, "default", "kube-system"}
+
+	// Pods left behind by a dead install, kept only as a last resort: returning on
+	// them would hide a healthy Caretta running in another namespace and pin store
+	// discovery to the wrong release.
+	var stopped []corev1.Pod
+
+	for _, ns := range namespacesToCheck {
+		pods, err := c.k8sClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+			LabelSelector: carettaAppLabel,
+		})
+		if err != nil || len(pods.Items) == 0 {
+			continue
+		}
+
+		if anyRunning(pods.Items) {
+			return c.resultFromPods(pods.Items, result), nil
+		}
+		if stopped == nil {
+			stopped = pods.Items
+		}
+	}
+
+	// The chart's namespace follows the Helm release, so an install that landed
+	// outside the three names above is still a real Caretta. One labelled
+	// cluster-wide list finds it, and covers the namespaces above too, so its
+	// result supersedes anything held back. Where that list is denied we fall back
+	// to what the fixed names turned up, which is the behavior without this lookup.
+	if pods, err := c.k8sClient.CoreV1().Pods("").List(ctx, metav1.ListOptions{LabelSelector: carettaAppLabel}); err == nil && len(pods.Items) > 0 {
+		return c.resultFromPods(pods.Items, result), nil
+	}
+
+	if stopped != nil {
+		return c.resultFromPods(stopped, result), nil
+	}
+
+	// Also check for DaemonSet
+	for _, ns := range namespacesToCheck {
+		ds, err := c.k8sClient.AppsV1().DaemonSets(ns).Get(ctx, "caretta", metav1.GetOptions{})
+		if err == nil {
+			c.mu.Lock()
+			c.detectedNamespace = ns
+			c.detectedInstance = ds.Labels[carettaInstanceLabel]
+			if ds.Status.NumberReady > 0 {
+				c.isConnected = true
+			}
+			c.mu.Unlock()
+
+			// DaemonSet exists, check its status
+			if ds.Status.NumberReady > 0 {
+				result.Available = true
+				result.Message = fmt.Sprintf("Caretta DaemonSet detected with %d ready pods in namespace %s", ds.Status.NumberReady, ns)
+				return result, nil
+			}
+
+			result.Message = fmt.Sprintf("Caretta DaemonSet found in %s but no pods are ready", ns)
+			return result, nil
+		}
+	}
+
+	result.Message = "Caretta not detected. Install Caretta for eBPF-based traffic visibility."
+	return result, nil
+}
+
+func anyRunning(pods []corev1.Pod) bool {
+	for i := range pods {
+		if pods[i].Status.Phase == corev1.PodRunning {
+			return true
+		}
+	}
+	return false
+}
+
+// resultFromPods records where Caretta was found and fills in the detection
+// result. Pods are sorted so a multi-namespace match resolves the same way every
+// call — the recorded namespace decides where the metrics store is looked up.
+func (c *CarettaSource) resultFromPods(pods []corev1.Pod, result *DetectionResult) *DetectionResult {
+	sort.Slice(pods, func(i, j int) bool {
+		if pods[i].Namespace != pods[j].Namespace {
+			return pods[i].Namespace < pods[j].Namespace
+		}
+		return pods[i].Name < pods[j].Name
+	})
+
+	// A running pod represents the install better than a crashlooping one, and
+	// namespace and release must come from the same pod — they together decide
+	// where the metrics store is looked up and which store is trusted as its own.
+	running := 0
+	chosen := &pods[0]
+	for i := range pods {
+		if pods[i].Status.Phase == "Running" {
+			if running == 0 {
+				chosen = &pods[i]
+			}
+			running++
+		}
+	}
+
+	c.mu.Lock()
+	c.detectedNamespace = chosen.Namespace
+	c.detectedInstance = chosen.Labels[carettaInstanceLabel]
+	if running > 0 {
+		c.isConnected = true
+	}
+	c.mu.Unlock()
+
+	if running == 0 {
+		result.Message = fmt.Sprintf("Caretta pods found in %s but none are running (%d total)", chosen.Namespace, len(pods))
+		return result
+	}
+
+	result.Available = true
+	result.Message = fmt.Sprintf("Caretta detected with %d running pod(s) in namespace %s", running, chosen.Namespace)
+	if ver, ok := chosen.Labels["app.kubernetes.io/version"]; ok {
+		result.Version = ver
+	}
+	return result
+}
+
+// GetFlows retrieves flows from Caretta via Prometheus metrics
+func (c *CarettaSource) GetFlows(ctx context.Context, opts FlowOptions) (*FlowsResponse, error) {
+	if err := c.metrics.settingsError(); err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	connected := c.isConnected
+	c.mu.RUnlock()
+
+	if !connected {
+		result, err := c.Detect(ctx)
+		if err != nil || !result.Available {
+			return nil, fmt.Errorf("Caretta not available: %s", result.Message)
+		}
+	}
+
+	endpoint := c.metricsEndpoint(ctx)
+	if endpoint.url == "" {
+		log.Printf("[caretta] Prometheus not found, returning empty flows")
+		c.mu.RLock()
+		warning := c.backendWarning
+		c.mu.RUnlock()
+		if warning == "" {
+			warning = noBackendWarning(nil, nil)
+		}
+		return &FlowsResponse{
+			Source:    "caretta",
+			Timestamp: time.Now(),
+			Flows:     []Flow{},
+			Warning:   warning,
+		}, nil
+	}
+
+	w := rateWindowFor(opts.Since)
+	scope, err := c.resolveClusterScope(ctx, w)
+	if err != nil {
+		return scopeCheckFailed("caretta"), nil
+	}
+	flows, err := c.queryPrometheusForFlows(ctx, endpoint, opts, scope, w)
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("[caretta] Error querying Prometheus: %v", err)
+		}
+		return &FlowsResponse{
+			Source:    "caretta",
+			Timestamp: time.Now(),
+			Flows:     []Flow{},
+			Warning:   fmt.Sprintf("Failed to query Prometheus: %v", err),
+		}, nil
+	}
+
+	response := &FlowsResponse{
+		Source:    "caretta",
+		Timestamp: time.Now(),
+		Flows:     flows,
+	}
+
+	mismatch := ""
+	if len(flows) == 0 && scope.matchers != "" {
+		if rows, err := c.identityRows(ctx, scope.identityCountQuery(carettaLinksQuery(opts.Namespace, clusterScope{}, w))); err == nil {
+			mismatch = scope.clusterMismatchWarning(rows, "Caretta")
+		}
+	}
+	applyClusterScopeWarning(response, mismatch, scope.mixed)
+	if response.WarningKind == WarningCluster {
+		return response, nil
+	}
+
+	// An unverified backend that returns nothing is indistinguishable from a quiet
+	// cluster in the UI. Say which backend answered so the user can tell "no
+	// traffic" apart from "reading the wrong database".
+	if len(flows) == 0 {
+		c.mu.RLock()
+		verified, ns, svc := c.backendVerified, c.metricsNamespace, c.metricsService
+		c.mu.RUnlock()
+		if !verified {
+			target := "the configured metrics URL"
+			if ns != "" && svc != "" {
+				target = fmt.Sprintf("%s/%s", ns, svc)
+			}
+			response.Warning = fmt.Sprintf("Connected to %s, which holds no Caretta metrics. "+
+				"Point Radar at Caretta's own metrics store (caretta-vm) with --prometheus-url, "+
+				"or reinstall Caretta with its bundled VictoriaMetrics.", target)
+		}
+	}
+
+	return response, nil
+}
+
+// discoverPrometheusLocked looks for an endpoint reachable without starting a tunnel.
+func (c *CarettaSource) discoverPrometheusLocked(ctx context.Context) {
+	if prom.HeadersRequireURL(c.metricsURL, c.headers) {
+		log.Printf("[caretta] Discovery skipped: %v", prom.ErrHeadersRequireURL)
+		c.backendWarning = prom.ErrHeadersRequireURL.Error()
+		return
+	}
+
+	// Layer 1: Manual URL override — if set, use it exclusively (don't fall through)
+	if c.metricsURL != "" {
+		addr := strings.TrimRight(c.metricsURL, "/")
+		if c.tryMetricsEndpointLocked(ctx, addr) {
+			log.Printf("[caretta] Using manual metrics URL: %s", addr)
+			c.prometheusAddr = addr
+			c.metricsBasePath = ""
+			c.boundIsCarettaStore = false
+			c.backendVerified = c.carettaMetricsPresentLocked(ctx, addr)
+			c.backendWarning = ""
+			return
+		}
+		log.Printf("[caretta] Manual metrics URL %s not reachable", addr)
+		return
+	}
+
+	if !c.inCluster {
+		log.Printf("[caretta] No Caretta-backed metrics service reachable locally. Call Connect() for port-forward.")
+		c.backendWarning = noBackendWarning(nil, nil)
+		return
+	}
+
+	// Layer 2+3: Well-known locations, then dynamic discovery
+	candidates := c.discoverServiceLocked(ctx)
+	if len(candidates) == 0 {
+		log.Printf("[caretta] No Prometheus/VictoriaMetrics service found via any discovery method")
+		c.backendWarning = noBackendWarning(nil, nil)
+		return
+	}
+
+	var noData, unreachable []string
+	for _, info := range candidates {
+		switch c.acceptBackendLocked(ctx, info, info.clusterAddr+info.basePath) {
+		case backendAccepted:
+			log.Printf("[caretta] Found metrics service at %s (basePath=%q)", info.clusterAddr, info.basePath)
+			c.bindLocked(info.clusterAddr, info, nil)
+			return
+		case backendNoCarettaData:
+			noData = append(noData, fmt.Sprintf("%s/%s", info.namespace, info.name))
+		case backendUnreachable:
+			unreachable = append(unreachable, fmt.Sprintf("%s/%s", info.namespace, info.name))
+		}
+	}
+
+	log.Printf("[caretta] No Caretta-backed metrics service reachable in-cluster.")
+	c.backendWarning = noBackendWarning(noData, unreachable)
+}
+
+// discoverServiceLocked returns candidate metrics backends in Caretta priority
+// order: Caretta's own store (Layer 1), then a well-known Prometheus (Layer 2),
+// then dynamic discovery (Layer 3) when the earlier layers found nothing.
+//
+// It returns a list rather than a single service because existence is not proof:
+// a cluster's general Prometheus answers PromQL just as well as Caretta's store
+// but holds no caretta_links_observed, so the caller probes down the list.
+// Caller must hold lock.
+func (c *CarettaSource) discoverServiceLocked(ctx context.Context) []*metricsServiceInfo {
+	var candidates []*metricsServiceInfo
+	seen := map[string]bool{}
+	add := func(info *metricsServiceInfo) {
+		if info == nil || seen[info.namespace+"/"+info.name] {
+			return
+		}
+		seen[info.namespace+"/"+info.name] = true
+		candidates = append(candidates, info)
+	}
+
+	add(c.findCarettaStoreLocked(ctx))
+	for _, info := range c.findMetricsServicesLocked(ctx) {
+		add(info)
+	}
+	// Dynamic discovery is the last resort: it costs a cluster-wide Service list
+	// plus a scoring pass, and the well-known list already covers the mainstream
+	// installs. Run it only when nothing else turned anything up.
+	if len(candidates) == 0 {
+		add(c.discoverMetricsServiceDynamic(ctx))
+	}
+
+	// The cap bounds how long a local Connect can take — every candidate past the
+	// first costs a port-forward attempt. In-cluster each candidate costs only a
+	// cheap cluster-address probe and is never port-forwarded, so the cap is
+	// dropped there and every candidate is considered. Log what a local truncation
+	// drops: a silent truncation reads as "nothing else was available".
+	if !c.inCluster && len(candidates) > maxMetricsCandidates {
+		for _, dropped := range candidates[maxMetricsCandidates:] {
+			log.Printf("[caretta] Not trying %s/%s: candidate limit of %d reached", dropped.namespace, dropped.name, maxMetricsCandidates)
+		}
+		candidates = candidates[:maxMetricsCandidates]
+	}
+	return candidates
+}
+
+// findCarettaStoreLocked looks for Caretta's own metrics store in the namespace
+// Caretta was detected in. The chart pins the service name but its namespace
+// follows the Helm release, so a hardcoded namespace/name pair misses every
+// install that didn't land in "caretta" — and discovery then walks on to the
+// cluster's general Prometheus, which holds no Caretta metrics.
+// Caller must hold lock.
+func (c *CarettaSource) findCarettaStoreLocked(ctx context.Context) *metricsServiceInfo {
+	// Connect can run before anything has called Detect, leaving the namespace
+	// unknown. Look where Detect would have looked rather than assuming the
+	// default namespace name, or Caretta's own store is invisible on exactly the
+	// installs this lookup exists to handle.
+	if c.detectedNamespace != "" {
+		return c.carettaStoreInLocked(ctx, c.detectedNamespace)
+	}
+
+	for _, ns := range []string{carettaNamespace, "default", "kube-system"} {
+		if info := c.carettaStoreInLocked(ctx, ns); info != nil {
+			return info
+		}
+	}
+
+	// Still nothing: the install may be in a namespace nobody has named yet. One
+	// cluster-wide list finds a store carrying the name the chart pins.
+	svcs, err := c.k8sClient.CoreV1().Services("").List(ctx, metav1.ListOptions{LabelSelector: carettaStoreLabel})
+	if err != nil {
+		return nil
+	}
+	sort.Slice(svcs.Items, func(i, j int) bool { return svcs.Items[i].Name < svcs.Items[j].Name })
+	for _, svc := range svcs.Items {
+		if svc.Name == carettaStoreService {
+			return carettaStoreInfo(svc, true)
+		}
+	}
+	return nil
+}
+
+// carettaStoreInLocked looks for Caretta's metrics store in one namespace.
+// Caller must hold lock.
+func (c *CarettaSource) carettaStoreInLocked(ctx context.Context, ns string) *metricsServiceInfo {
+	svcs, err := c.k8sClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{LabelSelector: carettaStoreLabel})
+	if err == nil && len(svcs.Items) > 0 {
+		sort.Slice(svcs.Items, func(i, j int) bool { return svcs.Items[i].Name < svcs.Items[j].Name })
+		for _, svc := range svcs.Items {
+			if c.ownsStore(svc) {
+				return carettaStoreInfo(svc, true)
+			}
+		}
+		// A VictoriaMetrics that merely shares Caretta's namespace proves nothing —
+		// `default` and `monitoring` host plenty of unrelated ones. Offer it, but make
+		// it earn admission on content like any other third-party backend.
+		return carettaStoreInfo(svcs.Items[0], false)
+	}
+
+	// The List can fail on get-but-not-list RBAC, and a store whose labels were
+	// overridden won't match the selector — fall back to the pinned name.
+	svc, err := c.k8sClient.CoreV1().Services(ns).Get(ctx, carettaStoreService, metav1.GetOptions{})
+	if err != nil {
+		return nil
+	}
+	return carettaStoreInfo(*svc, true)
+}
+
+// ownsStore reports whether a metrics service demonstrably belongs to the Caretta
+// install that was detected: either the name the chart pins, or the same Helm
+// release as Caretta's own pods. Only then is the store trusted without a content
+// probe.
+func (c *CarettaSource) ownsStore(svc corev1.Service) bool {
+	if svc.Name == carettaStoreService {
+		return true
+	}
+	return c.detectedInstance != "" && svc.Labels[carettaInstanceLabel] == c.detectedInstance
+}
+
+func carettaStoreInfo(svc corev1.Service, owned bool) *metricsServiceInfo {
+	port := resolveServicePort(svc, 0)
+	if owned {
+		log.Printf("[caretta] Found Caretta metrics store: %s/%s:%d", svc.Namespace, svc.Name, port)
+	} else {
+		log.Printf("[caretta] Found unattributed metrics service %s/%s:%d in Caretta's namespace, will verify contents", svc.Namespace, svc.Name, port)
+	}
+	return &metricsServiceInfo{
+		namespace:      svc.Namespace,
+		name:           svc.Name,
+		port:           port,
+		targetPort:     resolveTargetPort(svc, port),
+		clusterAddr:    buildClusterAddr(svc.Name, svc.Namespace, port),
+		isCarettaStore: owned,
+	}
+}
+
+// backendVerdict is why a candidate backend was accepted or turned down. The two
+// rejections are different problems for the user — one is a broken connection,
+// the other is a healthy connection to the wrong database — so they are reported
+// separately rather than collapsed into "not available".
+type backendVerdict int
+
+const (
+	backendAccepted backendVerdict = iota
+	backendUnreachable
+	backendNoCarettaData
+)
+
+// acceptBackendLocked decides whether an endpoint is the right backend for
+// Caretta. Caretta's own store is accepted on identity — a freshly installed
+// Caretta legitimately holds no series yet. Anything else has to prove it carries
+// Caretta data, because the generic reachability probe cannot tell the cluster's
+// general Prometheus apart from Caretta's store and binding to the former yields
+// successful, permanently empty queries.
+// Caller must hold lock.
+func (c *CarettaSource) acceptBackendLocked(ctx context.Context, info *metricsServiceInfo, addr string) backendVerdict {
+	if !c.tryMetricsEndpointLocked(ctx, addr) {
+		return backendUnreachable
+	}
+	if info != nil && info.isCarettaStore {
+		return backendAccepted
+	}
+	if c.carettaMetricsPresentLocked(ctx, addr) {
+		return backendAccepted
+	}
+	log.Printf("[caretta] Backend %s answers PromQL but holds no Caretta metrics, skipping", addr)
+	return backendNoCarettaData
+}
+
+// carettaMetricsPresentLocked reports whether the backend at addr holds Caretta
+// data. Observed links are the direct signal; the scrape target being up covers
+// both a fresh install that hasn't seen a connection yet and the deployment where
+// the cluster's Prometheus scrapes Caretta itself and is the correct backend.
+// Caller must hold lock.
+func (c *CarettaSource) carettaMetricsPresentLocked(ctx context.Context, addr string) bool {
+	for _, query := range []string{`count(caretta_links_observed)`, `count(up{job=~".*caretta.*"})`} {
+		if c.hasSeriesLocked(ctx, addr, query) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasSeriesLocked runs query against addr and reports whether it returned any
+// sample. Caller must hold lock.
+func (c *CarettaSource) hasSeriesLocked(ctx context.Context, addr, query string) bool {
+	queryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(queryCtx, "GET", fmt.Sprintf("%s/api/v1/query?query=%s", addr, url.QueryEscape(query)), nil)
+	if err != nil {
+		return false
+	}
+	if err := c.applyHeaders(req); err != nil {
+		return false
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	var promResp prometheusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&promResp); err != nil {
+		return false
+	}
+	return promResp.Status == "success" && len(promResp.Data.Result) > 0
+}
+
+func (c *CarettaSource) acceptForwardLocked(ctx context.Context, info *metricsServiceInfo, forward *portforward.Handle) backendVerdict {
+	if !forward.Alive() {
+		return backendUnreachable
+	}
+	verdict := c.acceptBackendLocked(ctx, info, forward.Address()+info.basePath)
+	if !forward.Alive() {
+		return backendUnreachable
+	}
+	return verdict
+}
+
+func (c *CarettaSource) clearBindingLocked() {
+	c.forward.Stop()
+	c.forward = nil
+	c.prometheusAddr = ""
+	c.metricsBasePath = ""
+}
+
+// bindLocked records the backend the source will query from now on.
+// Caller must hold lock.
+func (c *CarettaSource) bindLocked(addr string, info *metricsServiceInfo, forward *portforward.Handle) {
+	c.forward.Stop()
+	c.forward = forward
+	c.prometheusAddr = addr
+	c.backendWarning = ""
+	if info != nil {
+		c.metricsBasePath = info.basePath
+		c.metricsNamespace = info.namespace
+		c.metricsService = info.name
+		c.metricsPort = info.port
+		c.boundIsCarettaStore = info.isCarettaStore
+		c.backendVerified = true
+	}
+}
+
+// revalidateBoundLocked re-checks a cached address. Reachability alone is enough
+// for Caretta's own store, but a third-party backend was admitted because it held
+// Caretta data at bind time and can stop scraping Caretta later — leaving
+// backendVerified stale would suppress the zero-flow warning and put the silence
+// back. Caller must hold lock.
+func (c *CarettaSource) revalidateBoundLocked(ctx context.Context, addr string) bool {
+	if c.forward != nil && !c.forward.Alive() {
+		return false
+	}
+	if !c.tryMetricsEndpointLocked(ctx, addr) {
+		return false
+	}
+	if !c.boundIsCarettaStore {
+		if verified := c.carettaMetricsPresentLocked(ctx, addr); ctx.Err() == nil {
+			c.backendVerified = verified
+		}
+	}
+	return true
+}
+
+// ConnectionInfo implements ConnectionReporter. A binding that rides a managed
+// forward defers to the live registry — a forward that has since died must not
+// read as connected — while direct in-cluster and manual-URL bindings report
+// the stored state their queries actually use.
+func (c *CarettaSource) ConnectionInfo() *portforward.ConnectionInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	addr := c.prometheusAddr
+	if addr == "" {
+		return &portforward.ConnectionInfo{Connected: false}
+	}
+	if c.forward != nil && !c.forward.Alive() {
+		return &portforward.ConnectionInfo{}
+	}
+
+	return &portforward.ConnectionInfo{
+		Connected:   true,
+		Address:     addr,
+		Namespace:   c.metricsNamespace,
+		ServiceName: c.metricsService,
+		ContextName: c.currentContext,
+	}
+}
+
+// noBackendWarning explains why no backend was bound, so the UI can say why Live
+// Traffic is empty instead of showing an indistinguishable "no traffic yet".
+// Reached-but-wrong and never-reached are separate problems and read as such.
+func noBackendWarning(noData, unreachable []string) string {
+	switch {
+	case len(noData) > 0:
+		return fmt.Sprintf("Connected to %s, which holds no Caretta metrics. Caretta's own metrics store (caretta-vm) was not found — "+
+			"reinstall Caretta with its bundled VictoriaMetrics, or point Radar at the backend holding Caretta data with --prometheus-url.",
+			strings.Join(noData, ", "))
+	case len(unreachable) > 0:
+		return fmt.Sprintf("Found %s but could not reach it. Check that the service is running and its pods are ready.",
+			strings.Join(unreachable, ", "))
+	default:
+		return "Prometheus/VictoriaMetrics service not found. Ensure Caretta's metrics backend is deployed."
+	}
+}
+
+// carettaLinksQuery selects the increase in bytes observed per Caretta link over
+// w, in namespace when set (as either client or server), within the cluster
+// scope. caretta_links_observed is a cumulative bytes_sent counter whose
+// role="1" series measures client→server and role="2" measures server→client.
+func carettaLinksQuery(namespace string, sc clusterScope, w rateWindow) string {
+	// caretta_links_observed{client_name, client_namespace, server_name, server_namespace, server_port, role, ...}
+	if namespace == "" {
+		if sc.matchers == "" {
+			return fmt.Sprintf("increase(caretta_links_observed[%s])", w.promQL)
+		}
+		return fmt.Sprintf("increase(caretta_links_observed{%s}[%s])", sc.matchers, w.promQL)
+	}
+	safeNS := prom.SanitizeLabelValue(namespace)
+	return fmt.Sprintf(`increase(caretta_links_observed{%s}[%s]) or increase(caretta_links_observed{%s}[%s])`,
+		sc.with(fmt.Sprintf(`client_namespace="%s"`, safeNS)), w.promQL,
+		sc.with(fmt.Sprintf(`server_namespace="%s"`, safeNS)), w.promQL)
+}
+
+// resolveClusterScope decides the cluster scope of Caretta's queries. Only a
+// store the operator configured can hold several clusters; Caretta's own
+// caretta-vm and any store found in the cluster hold this one.
+func (c *CarettaSource) resolveClusterScope(ctx context.Context, w rateWindow) (clusterScope, error) {
+	if c.metricsURL != "" && c.metrics != nil && c.metrics.relayActive != nil && c.metrics.relayActive() {
+		// Caretta reads the configured store directly, but while an
+		// OpenObserve relay serves metrics the shared cluster check answers
+		// for OpenObserve ("one cluster, nothing to filter"), not for this
+		// store. The operator's own scope for the store still applies;
+		// without one, read it unfiltered and say it may hold other clusters'.
+		if scope, ok := c.metrics.operatorScope(); ok {
+			m, err := scope.Matchers()
+			if err != nil {
+				return clusterScope{}, err
+			}
+			return clusterScope{matchers: m, labels: scope.ClusterLabels}, nil
+		}
+		return clusterScope{mixed: true}, nil
+	}
+	return c.metrics.scopeForMetric(ctx, "caretta_links_observed", "", c.metricsURL != "", w.span())
+}
+
+func (c *CarettaSource) identityRows(ctx context.Context, query string) ([]map[string]string, error) {
+	resp, err := c.queryPrometheusRaw(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]map[string]string, 0, len(resp.Data.Result))
+	for _, r := range resp.Data.Result {
+		rows = append(rows, r.Metric)
+	}
+	return rows, nil
+}
+
+type carettaLinkKey struct {
+	clientName      string
+	clientNamespace string
+	serverName      string
+	serverNamespace string
+	port            int
+}
+
+type carettaLinkAcc struct {
+	key        carettaLinkKey
+	clientKind string
+	serverKind string
+	bytesSent  float64
+	bytesRecv  float64
+}
+
+func preferWorkloadKind(current, candidate, fallback string) string {
+	if candidate == "" {
+		return current
+	}
+	if current == "" || current == fallback {
+		return candidate
+	}
+	return current
+}
+
+// queryPrometheusForFlows queries Prometheus for caretta_links_observed metrics
+func (c *CarettaSource) queryPrometheusForFlows(ctx context.Context, endpoint carettaEndpoint, opts FlowOptions, sc clusterScope, w rateWindow) ([]Flow, error) {
+	promResp, err := c.queryMetrics(ctx, endpoint, carettaLinksQuery(opts.Namespace, sc, w))
+	if err != nil {
+		return nil, err
+	}
+
+	// Caretta emits role="1" (client socket bytes_sent) and role="2" (server
+	// socket bytes_sent) on separate nodes, often with server_kind="Service" on
+	// role="1" vs the workload kind on role="2". Join them by endpoint names and
+	// port so both directions land on one edge.
+	links := make(map[carettaLinkKey]*carettaLinkAcc, len(promResp.Data.Result))
+	keys := make([]carettaLinkKey, 0, len(promResp.Data.Result))
+	for _, result := range promResp.Data.Result {
+		metric := result.Metric
+
+		if len(result.Value) < 2 {
+			continue
+		}
+		valStr, ok := result.Value[1].(string)
+		if !ok {
+			continue
+		}
+		val, err := strconv.ParseFloat(valStr, 64)
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+			continue
+		}
+
+		// Parse port
+		port := 0
+		if portStr, ok := metric["server_port"]; ok {
+			if p, err := strconv.Atoi(portStr); err == nil {
+				port = p
+			}
+		}
+
+		key := carettaLinkKey{
+			clientName:      metric["client_name"],
+			clientNamespace: metric["client_namespace"],
+			serverName:      metric["server_name"],
+			serverNamespace: metric["server_namespace"],
+			port:            port,
+		}
+		acc, exists := links[key]
+		if !exists {
+			acc = &carettaLinkAcc{key: key}
+			links[key] = acc
+			keys = append(keys, key)
+		}
+		acc.clientKind = preferWorkloadKind(acc.clientKind, metric["client_kind"], "Pod")
+		acc.serverKind = preferWorkloadKind(acc.serverKind, metric["server_kind"], "Service")
+
+		switch metric["role"] {
+		case "2":
+			acc.bytesRecv += val
+		case "1", "":
+			acc.bytesSent += val
+		}
+	}
+
+	now := time.Now()
+	flows := make([]Flow, 0, len(keys))
+	for _, key := range keys {
+		acc := links[key]
+		sent := int64(math.Round(acc.bytesSent))
+		recv := int64(math.Round(acc.bytesRecv))
+		if sent <= 0 && recv <= 0 {
+			continue
+		}
+
+		flow := Flow{
+			Source: Endpoint{
+				Name:      key.clientName,
+				Namespace: key.clientNamespace,
+				Kind:      acc.clientKind,
+				Workload:  key.clientName, // Caretta typically uses workload names
+			},
+			Destination: Endpoint{
+				Name:      key.serverName,
+				Namespace: key.serverNamespace,
+				Kind:      acc.serverKind,
+				Port:      key.port,
+				Workload:  key.serverName,
+			},
+			Protocol:  "tcp", // Caretta tracks TCP connections
+			Port:      key.port,
+			BytesSent: sent,
+			BytesRecv: recv,
+			Verdict:   "forwarded",
+			LastSeen:  now,
+		}
+
+		// Handle external endpoints
+		if flow.Source.Kind == "" {
+			flow.Source.Kind = "Pod"
+		}
+		if flow.Destination.Kind == "" {
+			flow.Destination.Kind = "Pod"
+		}
+		if flow.Source.Namespace == "" && flow.Source.Name != "" {
+			flow.Source.Kind = "External"
+		}
+		if flow.Destination.Namespace == "" && flow.Destination.Name != "" {
+			flow.Destination.Kind = "External"
+		}
+
+		flows = append(flows, flow)
+	}
+
+	log.Printf("[caretta] Retrieved %d flows from Prometheus", len(flows))
+	return flows, nil
+}
+
+// prometheusResponse represents the Prometheus API response structure
+type prometheusResponse struct {
+	Status string `json:"status"`
+	Data   struct {
+		ResultType string `json:"resultType"`
+		Result     []struct {
+			Metric map[string]string `json:"metric"`
+			Value  []any             `json:"value"` // [timestamp, value]
+		} `json:"result"`
+	} `json:"data"`
+}
+
+// StreamFlows returns a channel of flows for real-time updates
+func (c *CarettaSource) StreamFlows(ctx context.Context, opts FlowOptions) (<-chan Flow, error) {
+	flowCh := make(chan Flow, 100)
+
+	go func() {
+		defer close(flowCh)
+
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				response, err := c.GetFlows(ctx, opts)
+				if err != nil {
+					log.Printf("[caretta] Error fetching flows: %v", err)
+					continue
+				}
+
+				for _, flow := range response.Flows {
+					select {
+					case flowCh <- flow:
+					case <-ctx.Done():
+						return
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	return flowCh, nil
+}
+
+// Close cleans up resources
+func (c *CarettaSource) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.isConnected = false
+	c.clearBindingLocked()
+	c.currentContext = ""
+	c.detectedNamespace = ""
+	c.detectedInstance = ""
+	c.boundIsCarettaStore = false
+	c.backendVerified = false
+	c.backendWarning = ""
+	c.reconnectAfter = time.Time{}
+	c.reconnectDelay = 0
+	c.closed = true
+	return nil
+}
+
+// Connect establishes connection to metrics service, starting port-forward if needed
+func (c *CarettaSource) Connect(ctx context.Context, contextName string) (*portforward.ConnectionInfo, error) {
+	if err := c.metrics.settingsError(); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.connectLocked(ctx, contextName), nil
+}
+
+func (c *CarettaSource) connectLocked(ctx context.Context, contextName string) *portforward.ConnectionInfo {
+	recovering := c.currentContext == contextName && (c.forward != nil || !c.reconnectAfter.IsZero())
+	info := c.tryConnectLocked(ctx, contextName)
+	if !recovering || info.Connected {
+		c.reconnectAfter = time.Time{}
+		c.reconnectDelay = 0
+		return info
+	}
+	if ctx.Err() != nil && c.forward.Alive() {
+		return info
+	}
+	c.reconnectAfter = time.Now()
+	if ctx.Err() == nil {
+		c.reconnectDelay = min(max(5*time.Second, 2*c.reconnectDelay), time.Minute)
+		c.reconnectAfter = c.reconnectAfter.Add(c.reconnectDelay)
+	}
+	return info
+}
+
+func (c *CarettaSource) tryConnectLocked(ctx context.Context, contextName string) *portforward.ConnectionInfo {
+	// A Connect that raced Close (context switch) must not resurrect the
+	// source — its forward would point at the previous cluster and outlive
+	// Reset's cleanup.
+	if c.closed {
+		return &portforward.ConnectionInfo{
+			Connected: false,
+			Error:     "traffic source closed (context switched)",
+		}
+	}
+
+	// If already connected to the same context, check if still valid
+	if c.prometheusAddr != "" && c.currentContext == contextName {
+		testAddr := c.prometheusAddr + c.metricsBasePath
+		valid := c.revalidateBoundLocked(ctx, testAddr)
+		if err := ctx.Err(); err != nil {
+			return &portforward.ConnectionInfo{Error: err.Error(), ContextName: contextName}
+		}
+		if valid {
+			return &portforward.ConnectionInfo{
+				Connected:   true,
+				Address:     c.prometheusAddr,
+				Namespace:   c.metricsNamespace,
+				ServiceName: c.metricsService,
+				ContextName: contextName,
+			}
+		}
+		// Connection lost, clear it
+		c.clearBindingLocked()
+	}
+
+	// Clear stale state if context changed
+	if c.currentContext != contextName {
+		c.clearBindingLocked()
+		c.currentContext = contextName
+	}
+
+	if prom.HeadersRequireURL(c.metricsURL, c.headers) {
+		log.Printf("[caretta] Discovery skipped: %v", prom.ErrHeadersRequireURL)
+		c.backendWarning = prom.ErrHeadersRequireURL.Error()
+		return &portforward.ConnectionInfo{
+			Connected:   false,
+			ContextName: contextName,
+			Error:       prom.ErrHeadersRequireURL.Error(),
+		}
+	}
+
+	// Layer 1: Manual URL override — if set, use it exclusively (don't fall through)
+	if c.metricsURL != "" {
+		addr := strings.TrimRight(c.metricsURL, "/")
+		if c.tryMetricsEndpointLocked(ctx, addr) {
+			verified := c.carettaMetricsPresentLocked(ctx, addr)
+			if err := ctx.Err(); err != nil {
+				return &portforward.ConnectionInfo{Error: err.Error(), ContextName: contextName}
+			}
+			log.Printf("[caretta] Connected using manual metrics URL: %s", addr)
+			c.prometheusAddr = addr
+			c.metricsBasePath = ""
+			c.boundIsCarettaStore = false
+			c.backendVerified = verified
+			c.backendWarning = ""
+			return &portforward.ConnectionInfo{
+				Connected:   true,
+				Address:     addr,
+				ContextName: contextName,
+			}
+		}
+		return &portforward.ConnectionInfo{
+			Connected: false,
+			Error:     fmt.Sprintf("Manual metrics URL %s is not reachable. Check the URL and ensure the service is running.", addr),
+		}
+	}
+
+	// Layer 2+3: Well-known locations, then dynamic discovery
+	candidates := c.discoverServiceLocked(ctx)
+	if len(candidates) == 0 {
+		return &portforward.ConnectionInfo{
+			Connected: false,
+			Error:     "No Prometheus/VictoriaMetrics service found. Use --prometheus-url to specify manually.",
+		}
+	}
+
+	// Walk the candidates in Caretta priority order. Existence is not proof: the
+	// cluster's general Prometheus answers PromQL but holds no Caretta series, so
+	// each candidate has to be accepted by acceptBackendLocked before it is bound.
+	var noData, unreachable []string
+	var lastErr string
+	for _, info := range candidates {
+		target := fmt.Sprintf("%s/%s", info.namespace, info.name)
+
+		if c.inCluster {
+			// In-cluster: the Service address resolves and answers in single-digit ms,
+			// and pods/portforward is normally denied — so probe the cluster address
+			// and never fall back to a forward that can't be opened. A rejected
+			// candidate here is terminal: record why and move to the next.
+			switch c.acceptBackendLocked(ctx, info, info.clusterAddr+info.basePath) {
+			case backendAccepted:
+				log.Printf("[caretta] Connected to metrics service at %s (basePath=%q)", info.clusterAddr, info.basePath)
+				c.bindLocked(info.clusterAddr, info, nil)
+				return &portforward.ConnectionInfo{
+					Connected:   true,
+					Address:     info.clusterAddr,
+					Namespace:   info.namespace,
+					ServiceName: info.name,
+					ContextName: contextName,
+				}
+			case backendNoCarettaData:
+				noData = append(noData, target)
+			case backendUnreachable:
+				unreachable = append(unreachable, target)
+			}
+			continue
+		}
+
+		// Local: a cluster address can't resolve from here, and probing it costs a
+		// guaranteed multi-second dead-wait per candidate — so skip it and go
+		// straight to a port-forward.
+
+		if portforward.AutoDisabled() {
+			lastErr = "Automatic port-forwarding is turned off, so Radar can't reach Caretta's metrics store from this machine. Set a metrics URL for this cluster in Settings → Metrics."
+			log.Printf("[caretta] %s", lastErr)
+			break
+		}
+
+		// Start a new managed port-forward
+		log.Printf("[caretta] Starting port-forward to %s/%s:%d (targetPort=%d)", info.namespace, info.name, info.port, info.targetPort)
+		forward, err := c.forwards.Start(ctx, portforward.OwnerTraffic, info.namespace, info.name, info.targetPort)
+		if err == nil && c.handles != nil {
+			err = c.handles.Track(forward)
+		}
+		if err != nil {
+			lastErr = fmt.Sprintf("Failed to start port-forward to %s/%s: %v", info.namespace, info.name, err)
+			log.Printf("[caretta] %s", lastErr)
+			continue
+		}
+
+		switch c.acceptForwardLocked(ctx, info, forward) {
+		case backendAccepted:
+			c.bindLocked(forward.Address(), info, forward)
+			log.Printf("[caretta] Connected via port-forward at %s (basePath=%q)", forward.Address(), info.basePath)
+			return forward.Info()
+		case backendNoCarettaData:
+			noData = append(noData, target)
+		case backendUnreachable:
+			unreachable = append(unreachable, target)
+		}
+		forward.Stop()
+	}
+
+	errMsg := noBackendWarning(noData, unreachable)
+	if portforward.AutoDisabled() && len(noData) == 0 && len(unreachable) == 0 && lastErr != "" {
+		// The turned-off forward is the whole reason; it already says what to do.
+		errMsg = lastErr
+	} else if len(noData) == 0 && len(unreachable) == 0 && lastErr != "" {
+		// Keep the underlying error, but say what was being attempted. On its own
+		// something like a port-forward RBAC denial reads as an unrelated
+		// permissions problem rather than "Caretta's metrics store wasn't found".
+		errMsg = fmt.Sprintf("No metrics backend holding Caretta data could be reached. %s", lastErr)
+	}
+	if ctx.Err() == nil {
+		c.backendWarning = errMsg
+		c.backendVerified = false
+	}
+	return &portforward.ConnectionInfo{
+		Connected: false,
+		Error:     errMsg,
+	}
+}
+
+// metricsServiceInfo holds info about a discovered metrics service
+type metricsServiceInfo struct {
+	namespace      string
+	name           string
+	port           int // service port (for cluster-internal address)
+	targetPort     int // container port (for port-forwarding to pod)
+	clusterAddr    string
+	basePath       string // sub-path for Prometheus API (e.g. "/select/0/prometheus" for vmselect)
+	isCarettaStore bool   // Caretta's own metrics store, accepted without a content probe
+}
+
+// resolveServicePort determines the port to use for a service
+func resolveServicePort(svc corev1.Service, defaultPort int) int {
+	if defaultPort != 0 {
+		return defaultPort
+	}
+	if len(svc.Spec.Ports) > 0 {
+		return int(svc.Spec.Ports[0].Port)
+	}
+	return 80
+}
+
+// resolveTargetPort returns the container port for port-forwarding.
+// When the service port differs from the container's targetPort (e.g., service:80 → container:9090),
+// port-forwarding needs the container port since it bypasses the Service and connects directly to the pod.
+func resolveTargetPort(svc corev1.Service, servicePort int) int {
+	for _, p := range svc.Spec.Ports {
+		if int(p.Port) == servicePort {
+			if p.TargetPort.IntVal > 0 {
+				return int(p.TargetPort.IntVal)
+			}
+			return servicePort
+		}
+	}
+	return servicePort
+}
+
+// findMetricsServicesLocked returns every well-known location that exists, in
+// declared order. All of them, not just the first: on a cluster running both
+// VictoriaMetrics and kube-prometheus-stack, the earlier match may hold no
+// Caretta data while a later one scrapes Caretta and is the right backend.
+// Stopping at the first hit would fail closed there.
+// Caller must hold lock.
+func (c *CarettaSource) findMetricsServicesLocked(ctx context.Context) []*metricsServiceInfo {
+	var found []*metricsServiceInfo
+	for _, loc := range metricsServiceLocations {
+		svc, err := c.k8sClient.CoreV1().Services(loc.namespace).Get(ctx, loc.name, metav1.GetOptions{})
+		if err != nil {
+			continue
+		}
+
+		port := resolveServicePort(*svc, loc.port)
+		clusterAddr := buildClusterAddr(svc.Name, svc.Namespace, port)
+		tp := resolveTargetPort(*svc, port)
+
+		log.Printf("[caretta] Found metrics service: %s/%s:%d (targetPort=%d)", svc.Namespace, svc.Name, port, tp)
+		found = append(found, &metricsServiceInfo{
+			namespace:   svc.Namespace,
+			name:        svc.Name,
+			port:        port,
+			targetPort:  tp,
+			clusterAddr: clusterAddr,
+			basePath:    loc.basePath,
+			// The well-known list still carries caretta-vm, for the split install
+			// whose store sits outside the namespace Caretta itself runs in. Mark it
+			// so it is accepted on identity here too, or a store with no links yet
+			// would be admitted by one discovery path and rejected by the other.
+			isCarettaStore: svc.Name == carettaStoreService,
+		})
+	}
+
+	return found
+}
+
+// Namespaces to skip during dynamic discovery - never contain metrics services
+var skipNamespaces = map[string]bool{
+	"kube-public":     true,
+	"kube-node-lease": true,
+}
+
+// metricsNamespaces commonly used for metrics services
+var metricsNamespaces = map[string]bool{
+	"monitoring":       true,
+	"prometheus":       true,
+	"observability":    true,
+	"metrics":          true,
+	"victoria-metrics": true,
+	"caretta":          true,
+	"opencost":         true,
+}
+
+// scoredService is a candidate from dynamic discovery
+type scoredService struct {
+	info  metricsServiceInfo
+	score int
+}
+
+// scoreMetricsService computes a heuristic score for a service being a Prometheus-compatible endpoint.
+// Only services with score > 0 are considered candidates.
+func scoreMetricsService(svc corev1.Service) (score int, basePath string) {
+	labels := svc.Labels
+	name := svc.Name
+	ns := svc.Namespace
+
+	// Skip ExternalName services
+	if svc.Spec.Type == corev1.ServiceTypeExternalName {
+		return 0, ""
+	}
+
+	// Skip filtered namespaces
+	if skipNamespaces[ns] {
+		return 0, ""
+	}
+
+	// --- Label signals ---
+	appName := labels["app.kubernetes.io/name"]
+	appLabel := labels["app"]
+	component := labels["app.kubernetes.io/component"]
+
+	switch appName {
+	case "prometheus":
+		score += 100
+	case "victoria-metrics-single", "vmsingle":
+		score += 100
+	case "vmselect":
+		score += 90
+		basePath = "/select/0/prometheus"
+	case "thanos-query", "thanos-querier":
+		score += 80
+	}
+
+	switch appLabel {
+	case "prometheus", "prometheus-server":
+		score += 80
+	case "vmsingle":
+		score += 80
+	case "vmselect":
+		score += 80
+		basePath = "/select/0/prometheus"
+	}
+
+	// Component disambiguator (only useful when already scored)
+	if score > 0 && component == "server" {
+		score += 20
+	}
+
+	// --- Port signals ---
+	for _, p := range svc.Spec.Ports {
+		switch p.Port {
+		case 9090:
+			score += 30
+		case 8428:
+			score += 30
+		case 8481:
+			score += 25
+		case 9009:
+			score += 25
+		}
+		if strings.Contains(strings.ToLower(p.Name), "prometheus") {
+			score += 10
+		}
+	}
+
+	// --- Name signals ---
+	nameLower := strings.ToLower(name)
+	if strings.Contains(nameLower, "prometheus") {
+		score += 20
+	}
+	if strings.Contains(nameLower, "victoria") || strings.Contains(nameLower, "vmsingle") || strings.Contains(nameLower, "vmselect") {
+		score += 20
+		if strings.Contains(nameLower, "vmselect") && basePath == "" {
+			basePath = "/select/0/prometheus"
+		}
+	}
+	if strings.Contains(nameLower, "thanos") {
+		score += 15
+	}
+
+	// --- Namespace signal ---
+	if metricsNamespaces[ns] {
+		score += 10
+	}
+
+	return score, basePath
+}
+
+// discoverMetricsServiceDynamic lists all services cluster-wide, scores them, and validates top candidates (Layer 3).
+// Caller must hold the mutex lock.
+func (c *CarettaSource) discoverMetricsServiceDynamic(ctx context.Context) *metricsServiceInfo {
+	log.Printf("[caretta] Starting dynamic metrics service discovery...")
+
+	svcs, err := c.k8sClient.CoreV1().Services("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		log.Printf("[caretta] Failed to list services for dynamic discovery: %v", err)
+		return nil
+	}
+
+	// Score all services
+	var candidates []scoredService
+	for _, svc := range svcs.Items {
+		score, bp := scoreMetricsService(svc)
+		if score <= 0 {
+			continue
+		}
+
+		port := resolveServicePort(svc, 0)
+		candidates = append(candidates, scoredService{
+			info: metricsServiceInfo{
+				namespace:   svc.Namespace,
+				name:        svc.Name,
+				port:        port,
+				targetPort:  resolveTargetPort(svc, port),
+				clusterAddr: buildClusterAddr(svc.Name, svc.Namespace, port),
+				basePath:    bp,
+			},
+			score: score,
+		})
+	}
+
+	if len(candidates) == 0 {
+		log.Printf("[caretta] Dynamic discovery found no candidates")
+		return nil
+	}
+
+	// Sort by score descending
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].score > candidates[j].score
+	})
+
+	log.Printf("[caretta] Dynamic discovery found %d candidates, top scores:", len(candidates))
+	limit := min(len(candidates), 5)
+	for i := range limit {
+		log.Printf("[caretta]   %s/%s (score=%d, basePath=%q)",
+			candidates[i].info.namespace, candidates[i].info.name,
+			candidates[i].score, candidates[i].info.basePath)
+	}
+
+	// Validate top candidates via API probe — only in-cluster, where a cluster
+	// address resolves. Locally the probe can't succeed and costs a dead-wait per
+	// candidate, so skip straight to returning the best candidate for the caller
+	// to port-forward.
+	if c.inCluster {
+		for i := range limit {
+			cand := &candidates[i]
+			addr := cand.info.clusterAddr
+
+			// Try root path first
+			if c.tryMetricsEndpointLocked(ctx, addr) {
+				log.Printf("[caretta] Dynamic discovery validated: %s/%s at %s", cand.info.namespace, cand.info.name, addr)
+				cand.info.basePath = ""
+				return &cand.info
+			}
+
+			// If candidate has a sub-path (e.g. vmselect), try that too
+			if cand.info.basePath != "" {
+				subAddr := addr + cand.info.basePath
+				if c.tryMetricsEndpointLocked(ctx, subAddr) {
+					log.Printf("[caretta] Dynamic discovery validated: %s/%s at %s (sub-path: %s)",
+						cand.info.namespace, cand.info.name, addr, cand.info.basePath)
+					return &cand.info
+				}
+			}
+		}
+	}
+
+	// No candidate was reachable in-cluster (or running locally, where the probe
+	// was skipped). Return the highest-scored candidate — the caller can establish
+	// a port-forward.
+	best := &candidates[0]
+	log.Printf("[caretta] Dynamic discovery: no candidates reachable in-cluster, returning best candidate: %s/%s (score=%d)",
+		best.info.namespace, best.info.name, best.score)
+	return &best.info
+}
+
+// buildClusterAddr builds a cluster-internal address for a service
+// A headless Service publishes A records for its ready pods under its own name,
+// so the plain service address works for both kinds. Addressing a headless one as
+// {service}-0.{service} assumes the StatefulSet is named after the Service: true
+// for caretta-vm, false for kube-prometheus-stack's prometheus-operated, whose
+// pod is prometheus-{release}-kube-prometheus-stack-prometheus-0. That guess made
+// a reachable backend look unreachable in-cluster.
+func buildClusterAddr(name, namespace string, port int) string {
+	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", name, namespace, port)
+}
+
+// tryMetricsEndpointLocked checks if endpoint is reachable (caller must hold lock)
+func (c *CarettaSource) tryMetricsEndpointLocked(ctx context.Context, addr string) bool {
+	testCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(testCtx, "GET", addr+"/api/v1/query?query=up", nil)
+	if err != nil {
+		return false
+	}
+	if err := c.applyHeaders(req); err != nil {
+		return false
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		// See client.go probe — auth failures must not look like "not found".
+		errorlog.Record("traffic", "error", "metrics endpoint %s returned HTTP %d (check --prometheus-header credentials)", addr, resp.StatusCode)
+	}
+	return resp.StatusCode == http.StatusOK
+}
+
+// GetMetricsServiceInfo returns info about the detected metrics service for display
+func (c *CarettaSource) GetMetricsServiceInfo() (namespace, service string, port int) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.metricsNamespace, c.metricsService, c.metricsPort
+}
+
+// queryPrometheusRaw executes a PromQL query and returns the parsed response.
+func (c *CarettaSource) queryPrometheusRaw(ctx context.Context, query string) (*prometheusResponse, error) {
+	if err := c.metrics.settingsError(); err != nil {
+		return nil, err
+	}
+	return c.queryMetrics(ctx, c.metricsEndpoint(ctx), query)
+}
+
+type carettaEndpoint struct {
+	url     string
+	forward *portforward.Handle
+}
+
+func (c *CarettaSource) metricsEndpoint(ctx context.Context) carettaEndpoint {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || ctx.Err() != nil {
+		return carettaEndpoint{}
+	}
+	if time.Now().Before(c.reconnectAfter) {
+		return carettaEndpoint{}
+	}
+	if !c.reconnectAfter.IsZero() || (c.forward != nil && !c.forward.Alive()) {
+		info := c.connectLocked(ctx, c.currentContext)
+		if !info.Connected {
+			if ctx.Err() == nil {
+				c.backendWarning = info.Error
+			}
+			return carettaEndpoint{}
+		}
+	} else if c.prometheusAddr == "" {
+		c.discoverPrometheusLocked(ctx)
+	}
+	if c.prometheusAddr == "" {
+		return carettaEndpoint{}
+	}
+	return carettaEndpoint{c.prometheusAddr + c.metricsBasePath, c.forward}
+}
+
+func (c *CarettaSource) queryMetrics(ctx context.Context, endpoint carettaEndpoint, query string) (*prometheusResponse, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if endpoint.url == "" {
+			return nil, fmt.Errorf("prometheus not found")
+		}
+		queryURL := fmt.Sprintf("%s/api/v1/query?query=%s", endpoint.url, url.QueryEscape(query))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, queryURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("creating request: %w", err)
+		}
+		if err := c.applyHeaders(req); err != nil {
+			return nil, err
+		}
+		if endpoint.forward != nil && !endpoint.forward.Alive() {
+			endpoint = c.metricsEndpoint(ctx)
+			continue
+		}
+		return c.readMetrics(req)
+	}
+}
+
+func (c *CarettaSource) readMetrics(req *http.Request) (*prometheusResponse, error) {
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("querying prometheus: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("prometheus returned status %d", resp.StatusCode)
+	}
+
+	var promResp prometheusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&promResp); err != nil {
+		return nil, fmt.Errorf("decoding response: %w", err)
+	}
+
+	if promResp.Status != "success" {
+		return nil, fmt.Errorf("prometheus query failed: %s", promResp.Status)
+	}
+
+	return &promResp, nil
+}

@@ -1,0 +1,88 @@
+package policy
+
+import (
+	"context"
+	"errors"
+	"sort"
+
+	"weave-os/router/internal/router"
+	"weave-os/router/internal/router/escalation"
+	"weave-os/router/internal/router/taskdomain"
+)
+
+var ErrNoEligibleArm = errors.New("no eligible arm in any ranked group")
+
+type SelectionInput struct {
+	TaskDomain            *taskdomain.Outcome
+	Strategy              router.Strategy
+	ExecutionMode         string
+	RouteID               string
+	Harness               string
+	PredictedLabel        string
+	ClassOrder            []string
+	ClassProbabilities    map[string]float64
+	ForcedGroup           string
+	CandidateRosterIDs    []string
+	QualityBias           *float64
+	PreferredModels       []string
+	SubscriptionProviders []string
+	RosterSHA256          string
+	Unscorable            bool
+	PreferredRosterID     string
+	MinimumGroup          escalation.Group
+}
+
+type SelectionPick struct {
+	Group            string
+	Arm              string
+	ArmScoresByGroup map[string]map[string]float32
+	RankedFallback   []PreviewGroup
+	Trace            SelectionTrace
+	RosterSHA256     string
+}
+
+type SelectionTrace = router.SelectionTrace
+
+type ArmSelector func(ctx context.Context, input SelectionInput) (SelectionPick, error)
+
+func selectionInputFor(strategy router.Strategy, executionMode string, req router.Request, res Result, resolved ResolvedCandidates) SelectionInput {
+	candidateRosterIDs := make([]string, 0, len(resolved.Candidates))
+	for _, candidate := range resolved.Candidates {
+		candidateRosterIDs = append(candidateRosterIDs, candidate.RosterID)
+	}
+	candidateRosterIDs = append(candidateRosterIDs, resolved.retiredRosterIDs...)
+	input := SelectionInput{
+		TaskDomain:         res.TaskDomain,
+		Strategy:           strategy,
+		ExecutionMode:      executionMode,
+		RouteID:            res.RouteID,
+		Harness:            SelectionHarnessForClientApp(req.ClientApp),
+		PredictedLabel:     res.PredictedLabel,
+		ClassOrder:         append([]string(nil), res.ClassOrder...),
+		ClassProbabilities: cloneProbabilities(res.ClassProbabilities),
+		CandidateRosterIDs: candidateRosterIDs,
+		PreferredModels:    append([]string(nil), req.PreferredModels...),
+	}
+	for provider := range req.SubscriptionProviders {
+		input.SubscriptionProviders = append(input.SubscriptionProviders, provider)
+	}
+	sort.Strings(input.SubscriptionProviders)
+	if req.RoutingKnobs != nil && req.RoutingKnobs.QualityBias != nil {
+		qualityBias := *req.RoutingKnobs.QualityBias
+		input.QualityBias = &qualityBias
+	}
+	if req.ForceCluster != "" {
+		if _, hasOverride := req.ClusterArmOverrides[req.ForceCluster]; !hasOverride {
+			input.ForcedGroup = req.ForceCluster
+		}
+	}
+	return input
+}
+
+func cloneProbabilities(probabilities map[string]float64) map[string]float64 {
+	cloned := make(map[string]float64, len(probabilities))
+	for label, probability := range probabilities {
+		cloned[label] = probability
+	}
+	return cloned
+}

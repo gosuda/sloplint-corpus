@@ -1,0 +1,237 @@
+package gitlink
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/schema"
+	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/writer"
+	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve"
+	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve/jsonl"
+)
+
+// SessionEvidence is what the runtime log says one session did to the repository in the window.
+type SessionEvidence struct {
+	Link
+	WorkingDirectory string `json:"working_directory,omitempty"`
+	// Files maps each repository-relative path the session wrote to the time it last wrote it.
+	Files map[string]time.Time `json:"-"`
+}
+
+// ReadEvidence scans the runtime log at logPath for sessions that wrote files inside repo between
+// since and until, both inclusive.
+//
+// The log rotates into numbered archives (runtime.jsonl.1 is the newest). The local view of them
+// (writer.LocalViewLogPaths) is read newest first, and the scan stops at the first file last
+// modified before since: nothing in it or in any older archive can fall inside the window. That
+// keeps a hook's cost proportional to recent activity, and never more than the local view, rather
+// than to how much history the endpoint keeps for forwarding.
+func ReadEvidence(ctx context.Context, repo Repo, logPath string, since, until time.Time) (map[string]*SessionEvidence, error) {
+	sessions := map[string]*SessionEvidence{}
+	pending := map[string][]pendingPath{}
+	for _, path := range writer.LocalViewLogPaths(logPath) {
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(since) {
+			break
+		}
+		if err := scanLogFile(ctx, path, repo, since, until, sessions, pending); err != nil {
+			return nil, err
+		}
+	}
+	// Relative paths wait for the session's working directory, which a later event may be the
+	// first to report.
+	for key, paths := range pending {
+		session := sessions[key]
+		if session == nil || session.WorkingDirectory == "" {
+			continue
+		}
+		for _, p := range paths {
+			if rel, ok := repo.RelPath(p.path, session.WorkingDirectory); ok {
+				session.recordFile(rel, p.at)
+			}
+		}
+	}
+	for key, session := range sessions {
+		if len(session.Files) == 0 {
+			delete(sessions, key)
+		}
+	}
+	return sessions, nil
+}
+
+type pendingPath struct {
+	path string
+	at   time.Time
+}
+
+func (s *SessionEvidence) recordFile(rel string, at time.Time) {
+	if s.Files == nil {
+		s.Files = map[string]time.Time{}
+	}
+	if prev, ok := s.Files[rel]; !ok || at.After(prev) {
+		s.Files[rel] = at
+	}
+}
+
+// LastWrite is the latest time the session wrote any of paths, zero when it wrote none of them.
+func (s *SessionEvidence) LastWrite(paths []string) time.Time {
+	var last time.Time
+	for _, p := range paths {
+		if at, ok := s.Files[p]; ok && at.After(last) {
+			last = at
+		}
+	}
+	return last
+}
+
+func scanLogFile(ctx context.Context, path string, repo Repo, since, until time.Time,
+	sessions map[string]*SessionEvidence, pending map[string][]pendingPath) error {
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, 64*1024)
+	sessionKey := []byte(`"session"`)
+	for n := 0; ; n++ {
+		if n%4096 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// An oversized line is corrupt or foreign: skip it, never hand it on as an empty one. A
+		// final line with no newline is read like any other; the next read reports the end.
+		line, status, err := jsonl.ReadLine(reader, maxLineBytes)
+		switch status {
+		case jsonl.LineEOF:
+			return nil
+		case jsonl.LineError:
+			return err
+		case jsonl.LineOversized:
+			continue
+		}
+		// Most lines are not about a session at all (collector health, inventory, metrics). A
+		// substring check is far cheaper than decoding them to find that out.
+		if !bytes.Contains(line, sessionKey) {
+			continue
+		}
+		var event schema.Event
+		if err := json.Unmarshal(line, &event); err != nil {
+			continue
+		}
+		if event.Session == nil || strings.TrimSpace(event.Session.ID) == "" {
+			continue
+		}
+		at, err := schema.ParseTimestamp(event.Timestamp)
+		if err != nil || at.Before(since) || at.After(until) {
+			continue
+		}
+		link := Link{
+			Harness:   asymptoteobserve.EventHarness(&event),
+			SessionID: strings.TrimSpace(event.Session.ID),
+		}
+		if !link.Valid() {
+			continue
+		}
+		key := link.Key()
+		session := sessions[key]
+		if session == nil {
+			session = &SessionEvidence{Link: link}
+			sessions[key] = session
+		}
+		cwd := event.Session.WorkingDirectory
+		if session.WorkingDirectory == "" && filepath.IsAbs(cwd) {
+			session.WorkingDirectory = filepath.Clean(cwd)
+		}
+		base := cwd
+		if base == "" {
+			base = session.WorkingDirectory
+		}
+		for _, written := range writtenPaths(event) {
+			if rel, ok := repo.RelPath(written, base); ok {
+				session.recordFile(rel, at)
+			} else if !filepath.IsAbs(written) && base == "" {
+				pending[key] = append(pending[key], pendingPath{path: written, at: at})
+			}
+		}
+	}
+}
+
+// maxLineBytes bounds one log line. Beacon's writers cap an event far below it; a longer line is
+// corrupt or foreign, and is skipped rather than allowed to end the scan.
+const maxLineBytes = 4 * 1024 * 1024
+
+// WrittenPaths is writtenPaths for callers outside this package (beacon blame), so they read a
+// write exactly as attribution does.
+func WrittenPaths(event schema.Event) []string { return writtenPaths(event) }
+
+// writtenPaths returns the paths an event says were written, as recorded (absolute, or relative
+// to the session's working directory).
+//
+// Its file block counts only when the event records the file changed (EventWroteFile): reads and
+// listings carry a file path too, a call only proposed or approved has not run, and a call that
+// failed wrote nothing, though its tool.failed event still names the file it was aimed at with the
+// operation it attempted -- an Edit that found its file changed since it was read, or a Write
+// refused for permission, is not the session writing the file a commit changed. A failed
+// apply_patch still carries its patch, which does not count either. A shell command is the
+// exception: one that failed may have written before it did (`make && false`), so the files its
+// command line writes count.
+func writtenPaths(event schema.Event) []string {
+	var paths []string
+	failed := event.Event.Action == "tool.failed"
+	if event.File != nil && event.File.Path != "" && asymptoteobserve.EventWroteFile(&event) {
+		paths = append(paths, event.File.Path)
+	}
+	if event.Command != nil && event.Command.Command != "" {
+		paths = append(paths, ShellWrittenPaths(event.Command.Command)...)
+	} else if event.Tool != nil && event.Tool.Command != "" {
+		paths = append(paths, ShellWrittenPaths(event.Tool.Command)...)
+	}
+	if !failed && event.GenAI != nil && event.GenAI.Tool != nil && event.GenAI.Tool.Call != nil {
+		paths = append(paths, patchPathsIn(event.GenAI.Tool.Call.Arguments)...)
+	}
+	return paths
+}
+
+// patchPathsIn finds apply_patch envelopes anywhere in a tool call's arguments, which may arrive
+// as a decoded object or as the JSON text of one.
+func patchPathsIn(value interface{}) []string {
+	switch v := value.(type) {
+	case string:
+		if !strings.Contains(v, "*** Begin Patch") {
+			return nil
+		}
+		// JSON text of the arguments first: its patch is escaped, and read raw it is one line.
+		trimmed := strings.TrimSpace(v)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			var decoded interface{}
+			if json.Unmarshal([]byte(trimmed), &decoded) == nil {
+				return patchPathsIn(decoded)
+			}
+		}
+		return PatchPaths(v)
+	case map[string]interface{}:
+		var out []string
+		for _, item := range v {
+			out = append(out, patchPathsIn(item)...)
+		}
+		return out
+	case []interface{}:
+		var out []string
+		for _, item := range v {
+			out = append(out, patchPathsIn(item)...)
+		}
+		return out
+	}
+	return nil
+}

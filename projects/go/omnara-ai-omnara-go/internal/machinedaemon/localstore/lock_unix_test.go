@@ -1,0 +1,55 @@
+//go:build !windows
+
+package localstore
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestLockCanBeAdoptedAcrossExec(t *testing.T) {
+	const stageEnv = "OMNARA_LOCK_EXEC_TEST_STAGE"
+	const pathEnv = "OMNARA_LOCK_EXEC_TEST_PATH"
+	const fdEnv = "OMNARA_LOCK_EXEC_TEST_FD"
+	if stage := os.Getenv(stageEnv); stage != "" {
+		path := os.Getenv(pathEnv)
+		switch stage {
+		case "prepare":
+			lock, err := TryAcquireLock(path)
+			require.NoError(t, err)
+			fd, restore, err := lock.PrepareForExec()
+			require.NoError(t, err)
+			defer restore()
+			t.Setenv(stageEnv, "adopt")
+			t.Setenv(fdEnv, strconv.Itoa(fd))
+			args := []string{os.Args[0], "-test.run=^TestLockCanBeAdoptedAcrossExec$"}
+			require.NoError(t, syscall.Exec(os.Args[0], args, os.Environ()))
+		case "adopt":
+			fd, err := strconv.Atoi(os.Getenv(fdEnv))
+			require.NoError(t, err)
+			lock, err := AdoptLock(path, fd)
+			require.NoError(t, err)
+			defer func() { _ = lock.Release() }()
+			contender, err := TryAcquireLock(path)
+			if contender != nil {
+				_ = contender.Release()
+			}
+			require.ErrorIs(t, err, ErrLockHeld, "competing lock error = %v, want ErrLockHeld", err)
+		default:
+			t.Fatalf("unknown exec test stage %q", stage)
+		}
+		return
+	}
+
+	path := filepath.Join(t.TempDir(), "daemon.lock")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLockCanBeAdoptedAcrossExec$")
+	cmd.Env = append(os.Environ(), stageEnv+"=prepare", pathEnv+"="+path)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "lock exec helper %s", output)
+}

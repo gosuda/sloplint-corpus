@@ -1,0 +1,273 @@
+const std = @import("std");
+const win32 = @import("win32.zig");
+
+const assert = std.debug.assert;
+
+pub const HRESULT = i32;
+
+pub const S_OK: HRESULT = 0;
+pub const S_FALSE: HRESULT = 1;
+pub const RPC_E_CHANGED_MODE: HRESULT = @bitCast(@as(u32, 0x8001_0106));
+pub const HRESULT_ERROR_CANCELLED: HRESULT = @bitCast(@as(u32, 0x8007_04C7));
+
+pub fn succeeded(result: HRESULT) bool {
+    return result >= 0;
+}
+
+pub const Slot = *const anyopaque;
+
+pub const GUID = extern struct {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [8]u8,
+};
+
+pub const COMDLG_FILTERSPEC = extern struct {
+    pszName: win32.LPCWSTR,
+    pszSpec: win32.LPCWSTR,
+};
+
+pub const CLSID_FileOpenDialog: GUID = .{
+    .data1 = 0xDC1C_5A9C,
+    .data2 = 0xE88A,
+    .data3 = 0x4DDE,
+    .data4 = .{ 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7 },
+};
+
+pub const CLSID_FileSaveDialog: GUID = .{
+    .data1 = 0xC0B4_E2F3,
+    .data2 = 0xBA21,
+    .data3 = 0x4773,
+    .data4 = .{ 0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B },
+};
+
+pub const IID_IFileOpenDialog: GUID = .{
+    .data1 = 0xD57C_7288,
+    .data2 = 0xD4AD,
+    .data3 = 0x4768,
+    .data4 = .{ 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60 },
+};
+
+pub const IID_IFileSaveDialog: GUID = .{
+    .data1 = 0x84BC_CD23,
+    .data2 = 0x5FDE,
+    .data3 = 0x4CDB,
+    .data4 = .{ 0xAE, 0xA4, 0xAF, 0x64, 0xB8, 0x3D, 0x78, 0xAB },
+};
+
+pub const IID_IShellItem: GUID = .{
+    .data1 = 0x4382_6D1E,
+    .data2 = 0xE718,
+    .data3 = 0x42EE,
+    .data4 = .{ 0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE },
+};
+
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
+pub const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+pub const CLSCTX_INPROC_SERVER: u32 = 0x1;
+
+pub const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
+
+pub const FOS_OVERWRITEPROMPT: u32 = 0x0000_0002;
+pub const FOS_NOCHANGEDIR: u32 = 0x0000_0008;
+pub const FOS_PICKFOLDERS: u32 = 0x0000_0020;
+pub const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
+pub const FOS_ALLOWMULTISELECT: u32 = 0x0000_0200;
+pub const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+pub const FOS_FILEMUSTEXIST: u32 = 0x0000_1000;
+
+pub const IFileDialog = extern struct {
+    vtable: *const VTable,
+
+    pub const VTable = extern struct {
+        QueryInterface: Slot,
+        AddRef: Slot,
+        Release: *const fn (*IFileDialog) callconv(.winapi) u32,
+        Show: *const fn (*IFileDialog, ?win32.HWND) callconv(.winapi) HRESULT,
+        SetFileTypes: *const fn (
+            *IFileDialog,
+            u32,
+            [*]const COMDLG_FILTERSPEC,
+        ) callconv(.winapi) HRESULT,
+        SetFileTypeIndex: Slot,
+        GetFileTypeIndex: Slot,
+        Advise: Slot,
+        Unadvise: Slot,
+        SetOptions: *const fn (*IFileDialog, u32) callconv(.winapi) HRESULT,
+        GetOptions: *const fn (*IFileDialog, *u32) callconv(.winapi) HRESULT,
+        SetDefaultFolder: Slot,
+        SetFolder: *const fn (*IFileDialog, *IShellItem) callconv(.winapi) HRESULT,
+        GetFolder: Slot,
+        GetCurrentSelection: Slot,
+        SetFileName: *const fn (*IFileDialog, win32.LPCWSTR) callconv(.winapi) HRESULT,
+        GetFileName: Slot,
+        SetTitle: *const fn (*IFileDialog, win32.LPCWSTR) callconv(.winapi) HRESULT,
+        SetOkButtonLabel: *const fn (*IFileDialog, win32.LPCWSTR) callconv(.winapi) HRESULT,
+        SetFileNameLabel: Slot,
+        GetResult: *const fn (*IFileDialog, *?*IShellItem) callconv(.winapi) HRESULT,
+        AddPlace: Slot,
+        SetDefaultExtension: *const fn (
+            *IFileDialog,
+            win32.LPCWSTR,
+        ) callconv(.winapi) HRESULT,
+        Close: Slot,
+        SetClientGuid: Slot,
+        ClearClientData: Slot,
+        SetFilter: Slot,
+    };
+
+    pub fn release(self: *IFileDialog) void {
+        _ = self.vtable.Release(self);
+    }
+};
+
+pub const IFileOpenDialog = extern struct {
+    vtable: *const VTable,
+
+    pub const VTable = extern struct {
+        base: IFileDialog.VTable,
+        GetResults: *const fn (
+            *IFileOpenDialog,
+            *?*IShellItemArray,
+        ) callconv(.winapi) HRESULT,
+        GetSelectedItems: Slot,
+    };
+
+    pub fn dialog(self: *IFileOpenDialog) *IFileDialog {
+        return @ptrCast(self);
+    }
+};
+
+pub const IFileSaveDialog = extern struct {
+    vtable: *const VTable,
+
+    pub const VTable = extern struct {
+        base: IFileDialog.VTable,
+        SetSaveAsItem: Slot,
+        SetProperties: Slot,
+        SetCollectedProperties: Slot,
+        GetProperties: Slot,
+        ApplyProperties: Slot,
+    };
+
+    pub fn dialog(self: *IFileSaveDialog) *IFileDialog {
+        return @ptrCast(self);
+    }
+};
+
+pub const IShellItem = extern struct {
+    vtable: *const VTable,
+
+    pub const VTable = extern struct {
+        QueryInterface: Slot,
+        AddRef: Slot,
+        Release: *const fn (*IShellItem) callconv(.winapi) u32,
+        BindToHandler: Slot,
+        GetParent: Slot,
+        GetDisplayName: *const fn (
+            *IShellItem,
+            u32,
+            *?[*:0]u16,
+        ) callconv(.winapi) HRESULT,
+        GetAttributes: Slot,
+        Compare: Slot,
+    };
+
+    pub fn release(self: *IShellItem) void {
+        _ = self.vtable.Release(self);
+    }
+};
+
+pub const IShellItemArray = extern struct {
+    vtable: *const VTable,
+
+    pub const VTable = extern struct {
+        QueryInterface: Slot,
+        AddRef: Slot,
+        Release: *const fn (*IShellItemArray) callconv(.winapi) u32,
+        BindToHandler: Slot,
+        GetPropertyStore: Slot,
+        GetPropertyDescriptionList: Slot,
+        GetAttributes: Slot,
+        GetCount: *const fn (*IShellItemArray, *u32) callconv(.winapi) HRESULT,
+        GetItemAt: *const fn (
+            *IShellItemArray,
+            u32,
+            *?*IShellItem,
+        ) callconv(.winapi) HRESULT,
+        EnumItems: Slot,
+    };
+
+    pub fn release(self: *IShellItemArray) void {
+        _ = self.vtable.Release(self);
+    }
+};
+
+pub extern "ole32" fn CoInitializeEx(
+    pvReserved: ?*anyopaque,
+    dwCoInit: u32,
+) callconv(.winapi) HRESULT;
+
+pub extern "ole32" fn CoUninitialize() callconv(.winapi) void;
+
+pub extern "ole32" fn CoCreateInstance(
+    rclsid: *const GUID,
+    pUnkOuter: ?*anyopaque,
+    dwClsContext: u32,
+    riid: *const GUID,
+    ppv: *?*anyopaque,
+) callconv(.winapi) HRESULT;
+
+pub extern "ole32" fn CoTaskMemFree(pv: ?*anyopaque) callconv(.winapi) void;
+
+pub extern "shell32" fn SHCreateItemFromParsingName(
+    pszPath: win32.LPCWSTR,
+    pbc: ?*anyopaque,
+    riid: *const GUID,
+    ppv: *?*anyopaque,
+) callconv(.winapi) HRESULT;
+
+fn assertSlot(comptime VTable: type, comptime name: []const u8, comptime slot: u32) void {
+    assert(@offsetOf(VTable, name) == slot * @sizeOf(usize));
+}
+
+fn assertSlotCount(comptime VTable: type, comptime count: u32) void {
+    assert(@sizeOf(VTable) == count * @sizeOf(usize));
+}
+
+comptime {
+    assert(@sizeOf(usize) == 8);
+
+    assert(@sizeOf(GUID) == 16);
+    assert(@sizeOf(COMDLG_FILTERSPEC) == 16);
+
+    assertSlot(IFileDialog.VTable, "Release", 2);
+    assertSlot(IFileDialog.VTable, "Show", 3);
+    assertSlot(IFileDialog.VTable, "SetFileTypes", 4);
+    assertSlot(IFileDialog.VTable, "SetOptions", 9);
+    assertSlot(IFileDialog.VTable, "GetOptions", 10);
+    assertSlot(IFileDialog.VTable, "SetFolder", 12);
+    assertSlot(IFileDialog.VTable, "SetFileName", 15);
+    assertSlot(IFileDialog.VTable, "SetTitle", 17);
+    assertSlot(IFileDialog.VTable, "SetOkButtonLabel", 18);
+    assertSlot(IFileDialog.VTable, "GetResult", 20);
+    assertSlot(IFileDialog.VTable, "SetDefaultExtension", 22);
+    assertSlotCount(IFileDialog.VTable, 27);
+
+    assertSlot(IFileOpenDialog.VTable, "base", 0);
+    assertSlot(IFileOpenDialog.VTable, "GetResults", 27);
+    assertSlotCount(IFileOpenDialog.VTable, 29);
+
+    assertSlot(IFileSaveDialog.VTable, "base", 0);
+    assertSlotCount(IFileSaveDialog.VTable, 32);
+
+    assertSlot(IShellItem.VTable, "Release", 2);
+    assertSlot(IShellItem.VTable, "GetDisplayName", 5);
+    assertSlotCount(IShellItem.VTable, 8);
+
+    assertSlot(IShellItemArray.VTable, "Release", 2);
+    assertSlot(IShellItemArray.VTable, "GetCount", 7);
+    assertSlot(IShellItemArray.VTable, "GetItemAt", 8);
+    assertSlotCount(IShellItemArray.VTable, 10);
+}

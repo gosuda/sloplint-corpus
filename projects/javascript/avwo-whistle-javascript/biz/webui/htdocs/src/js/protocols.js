@@ -1,0 +1,237 @@
+var getDocUrl = require('./util').getDocUrl;
+var util = require('./util');
+var PROTOCOLS = [
+  'rule',
+  'style',
+  'pipe',
+  'plugin',
+  'sniCallback',
+  'host',
+  'xhost',
+  'proxy',
+  'xproxy',
+  'http-proxy',
+  'xhttp-proxy',
+  'https-proxy',
+  'xhttps-proxy',
+  'socks',
+  'xsocks',
+  'pac',
+  'log',
+  'weinre',
+  'filter',
+  'ignore',
+  'skip',
+  'enable',
+  'disable',
+  'delete',
+  'urlParams',
+  'pathReplace',
+  'method',
+  'replaceStatus',
+  'reqScript',
+  'resScript',
+  'frameScript',
+  'reqDelay',
+  'resDelay',
+  'reqSpeed',
+  'resSpeed',
+  'headerReplace',
+  'reqHeaders',
+  'resHeaders',
+  'reqCharset',
+  'resCharset',
+  'reqCookies',
+  'resCookies',
+  'reqCors',
+  'resCors',
+  'reqType',
+  'resType',
+  'ua',
+  'auth',
+  'cache',
+  'referer',
+  'attachment',
+  'forwardedFor',
+  'responseFor',
+  'reqBody',
+  'resBody',
+  'reqMerge',
+  'resMerge',
+  'reqPrepend',
+  'resPrepend',
+  'reqAppend',
+  'resAppend',
+  'reqReplace',
+  'resReplace',
+  'htmlPrepend',
+  'htmlBody',
+  'htmlAppend',
+  'cssPrepend',
+  'cssBody',
+  'cssAppend',
+  'jsPrepend',
+  'jsBody',
+  'jsAppend',
+  'reqWrite',
+  'resWrite',
+  'reqWriteRaw',
+  'resWriteRaw',
+  'trailers',
+  'tlsOptions'
+];
+
+var innerRules = [
+  'file',
+  'xfile',
+  'tpl',
+  'xtpl',
+  'rawfile',
+  'xrawfile',
+  'redirect',
+  'locationHref',
+  'statusCode'
+];
+var pluginRules = [];
+var pluginVarList = [];
+var allPluginNameList = [];
+var forwardRules = innerRules.slice();
+var webProtocols = ['http', 'https', 'ws', 'wss', 'tunnel'];
+var allInnerRules = webProtocols.concat(innerRules).concat(PROTOCOLS.slice(1));
+allInnerRules.splice(allInnerRules.indexOf('plugin'), 1);
+allInnerRules.splice(allInnerRules.indexOf('reqScript') + 1, 0, 'reqRules');
+allInnerRules.splice(allInnerRules.indexOf('resScript') + 1, 0, 'resRules');
+allInnerRules = allInnerRules.map(function (name) {
+  return name + '://';
+});
+allInnerRules.splice(
+  allInnerRules.indexOf('filter://'),
+  1,
+  'excludeFilter://',
+  'includeFilter://'
+);
+allInnerRules.push('lineProps://');
+var allRules = allInnerRules;
+var pluginsOptions = [];
+
+exports.setPlugins = function (pluginsState) {
+  var disabledPlugins = pluginsState.disabledPlugins;
+  pluginsOptions = pluginsState.pluginsOptions;
+  pluginRules = [];
+  pluginVarList = [];
+  allPluginNameList = [];
+  forwardRules = innerRules.slice();
+  allRules = allInnerRules.slice();
+  var pluginsProtos = [];
+
+  if (!pluginsState.disabledAllPlugins) {
+    pluginsOptions.forEach(function (plugin, i) {
+      if (!i) {
+        return;
+      }
+      var name = plugin.name;
+      if (!disabledPlugins[name]) {
+        var vars = plugin.pluginVars;
+        if (vars) {
+          var hintSuffix = vars.hintSuffix;
+          if (hintSuffix) {
+            hintSuffix.forEach(function(suffix) {
+              pluginVarList.push('%' + name + suffix);
+            });
+          } else {
+            pluginVarList.push('%' + name + '=');
+          }
+        }
+        allPluginNameList.push(name);
+        var proto;
+        if (!plugin.hideShortProtocol && name.indexOf('_') === -1) {
+          forwardRules.push(name);
+          proto = name + '://';
+          allRules.push(proto);
+          pluginsProtos.push(proto);
+        }
+        if (!plugin.hideLongProtocol) {
+          pluginRules.push('whistle.' + name, 'plugin.' + name);
+          proto = 'whistle.' + name + '://';
+          allRules.push(proto);
+          pluginsProtos.push(proto);
+        }
+      }
+    });
+  }
+  util.trigger('updatePlugins');
+};
+
+exports.PROTOCOLS = PROTOCOLS;
+
+exports.getForwardRules = function () {
+  return forwardRules;
+};
+
+exports.getPluginRules = function () {
+  return pluginRules;
+};
+
+exports.getPluginVarList = function() {
+  return pluginVarList;
+};
+
+exports.getAllPluginNameList = function () {
+  return allPluginNameList;
+};
+
+exports.getAllRules = function () {
+  return allRules;
+};
+
+function getPlugin(rule) {
+  rule = rule.substring(rule.indexOf('.') + 1);
+  for (var i = 0, len = pluginsOptions.length; i < len; i++) {
+    var plugin = pluginsOptions[i];
+    if (plugin.name === rule) {
+      return plugin;
+    }
+  }
+}
+
+function getRuleDocUrl(html) {
+  return getDocUrl('rules/' + html);
+}
+
+exports.getHelpUrl = function (rule) {
+  if (!rule || rule === 'rule') {
+    return getRuleDocUrl('protocols.html');
+  }
+  if (rule === 'includeFilter' || rule === 'excludeFilter') {
+    return getRuleDocUrl('filters.html');
+  }
+  if (rule === 'skip') {
+    return getRuleDocUrl('skip.html');
+  }
+  if (rule === 'lineProps') {
+    return getRuleDocUrl('lineProps.html');
+  }
+  if (rule === 'reqRules') {
+    return getRuleDocUrl('reqRules.html');
+  }
+  if (rule === 'resRules') {
+    return getRuleDocUrl('resRules.html');
+  }
+  if (innerRules.indexOf(rule) !== -1 || webProtocols.indexOf(rule) !== -1 || PROTOCOLS.indexOf(rule) !== -1) {
+    if (rule === 'http-proxy') {
+      rule = 'proxy';
+    } else if (rule === 'xhttp-proxy') {
+      rule = 'xproxy';
+    } else if (rule === 'tlsOptions') {
+      rule = 'cipher';
+    }
+    return getRuleDocUrl(rule + '.html');
+  }
+  rule = getPlugin(rule);
+  if (rule && rule.homepage) {
+    return rule.homepage;
+  }
+  return getRuleDocUrl('protocols.html');
+};
+
+exports.getPlugin = getPlugin;

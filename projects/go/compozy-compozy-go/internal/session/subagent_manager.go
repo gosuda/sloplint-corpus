@@ -1,0 +1,188 @@
+package session
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"sync"
+
+	"github.com/compozy/compozy/internal/acp"
+	"github.com/compozy/compozy/internal/store"
+)
+
+func (m *Manager) prepareSubagentSessionDelete(ctx context.Context, child string) (func(bool), error) {
+	service, ok := m.subagentService().(*subagentService)
+	if !ok || service.childSettlementSuppressed(child) {
+		return func(bool) {}, nil
+	}
+	row, err := service.store.GetSubagentByChild(ctx, child)
+	if errors.Is(err, store.ErrSubagentNotFound) {
+		return func(bool) {}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	observed := service.observeSettledWorktree(ctx, &row)
+	return func(deleted bool) {
+		if !deleted {
+			return
+		}
+		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLifecycleTimeout)
+		defer cancel()
+		m.logSubagentError(service.onChildSessionDeleted(settleCtx, observed))
+	}, nil
+}
+
+func (s *subagentService) onChildSessionDeleted(ctx context.Context, before *store.SessionSubagent) error {
+	unlock := s.lock(before.ParentSessionID)
+	stored, err := s.store.GetSubagent(ctx, before.WorkspaceID, before.ID)
+	if errors.Is(err, store.ErrSubagentNotFound) {
+		unlock()
+		return nil
+	}
+	row := &stored
+	if err == nil && store.IsSubagentStatusTerminal(row.Status) {
+		facts, factsErr := s.persistTerminalWorktreeFacts(ctx, before, row)
+		if errors.Is(factsErr, store.ErrSubagentNotFound) {
+			unlock()
+			return nil
+		}
+		if factsErr == nil {
+			row = facts
+		} else {
+			err = factsErr
+		}
+	}
+	// Normal child finalization stores a result, including an empty one. Only
+	// deletion can interrupt this formerly live row without reading its transcript.
+	wasLive := !store.IsSubagentStatusTerminal(before.Status)
+	terminalized := wasLive && row.Status == store.SubagentStatusInterrupted && row.Result == nil
+	if err == nil && terminalized {
+		s.publishTerminal(ctx, row)
+	} else if err == nil {
+		s.publish(ctx, row)
+	}
+	// A completed wait result with delivery=none already reached its caller.
+	// Pending delivery from a concurrent finalizer may have been held by roster deletion.
+	if err == nil && (row.Delivery == store.SubagentDeliveryPending ||
+		(terminalized && row.Delivery == store.SubagentDeliveryNone)) {
+		err = s.planDelivery(ctx, row)
+	}
+	if err == nil {
+		err = s.settleParent(ctx, before.ParentSessionID)
+	}
+	unlock()
+	if err != nil {
+		return err
+	}
+	return s.OnChildSettled(ctx, before.ParentSessionID)
+}
+
+func (m *Manager) logSubagentError(err error) {
+	if err != nil {
+		m.logger.Error("session: subagent transition failed", "error", err)
+	}
+}
+func (m *Manager) publishSubagentLifecycleEdge(ctx context.Context, before, after *Info) {
+	service := m.subagentService()
+	if service == nil {
+		return
+	}
+	// Terminal transcript queries wait for recorder finalization; stopping and stopped
+	// edges are delivered by finalizeStoppedOwned after releasing its finalization receipt.
+	if BadgeForInfo(before) != BadgeForInfo(after) &&
+		after.State != StateStopped && after.State != StateStopping &&
+		after.Lineage != nil && after.Lineage.SpawnRole == store.SubagentSpawnRole {
+		m.logSubagentError(service.OnChildSettled(ctx, after.ID))
+	}
+	if before != nil && before.Liveness != nil && before.Liveness.Activity != nil &&
+		before.Liveness.Activity.TurnID != "" &&
+		(after.Liveness == nil || after.Liveness.Activity == nil || after.Liveness.Activity.TurnID == "") {
+		m.logSubagentError(service.OnParentTurnSettled(ctx, after.ID, before.Liveness.Activity.TurnID))
+	}
+}
+
+// dispatchResumedInputs runs after a resume publishes its completed start, so a wake
+// parked during that start joins the queue before the kick.
+func (m *Manager) dispatchResumedInputs(ctx context.Context, id string) {
+	if service := m.subagentService(); service != nil {
+		m.logSubagentError(service.OnParentResumed(ctx, id))
+	}
+	m.startNextQueuedInputPromptWithContext(ctx, id)
+}
+
+func (m *Manager) publishSubagentActivity(ctx context.Context, child *Session, event acp.AgentEvent) {
+	if event.Type != acp.EventTypeToolCall && event.Type != acp.EventTypeThought {
+		return
+	}
+	info := child.Info()
+	if info.Lineage == nil || info.Lineage.SpawnRole != store.SubagentSpawnRole {
+		return
+	}
+	if service := m.subagentService(); service != nil {
+		progress := event.Title
+		if progress == "" {
+			progress = event.Text
+		}
+		service.OnChildActivity(ctx, child.ID, progress)
+	}
+}
+func (m *Manager) publishSubagentWakeCanceled(ctx context.Context, entry *store.SessionInputQueueEntry) {
+	if entry.SyntheticPrompt == nil {
+		return
+	}
+	var meta acp.PromptSyntheticMeta
+	if err := json.Unmarshal(entry.SyntheticPrompt.Metadata, &meta); err != nil {
+		m.logSubagentError(err)
+		return
+	}
+	if meta.Kind == subagentWakeKind {
+		if service := m.subagentService(); service != nil {
+			m.logSubagentError(service.OnWakeCanceled(ctx, entry.SessionID, entry.MessageID))
+		}
+	}
+}
+func (m *Manager) drainSubagentInputEvents(events <-chan acp.AgentEvent) (canceled, failed bool) {
+	for event := range events {
+		if event.Type == acp.EventTypeError {
+			failed = true
+		}
+		if event.PromptStopReason == acp.PromptStopReasonCancelled {
+			canceled = true
+		}
+	}
+	return canceled, failed && !canceled
+}
+
+type subagentDispatchLockKey struct{}
+type subagentDispatchLock struct {
+	service *subagentService
+	parent  string
+}
+
+func (m *Manager) lockSubagentInputDispatch(
+	ctx context.Context,
+	entry *store.SessionInputQueueEntry,
+) (context.Context, func()) {
+	service, ok := m.subagentService().(*subagentService)
+	if !ok || entry.SyntheticPrompt == nil {
+		return ctx, func() {}
+	}
+	var meta acp.PromptSyntheticMeta
+	if json.Unmarshal(entry.SyntheticPrompt.Metadata, &meta) != nil || meta.Kind != subagentWakeKind {
+		return ctx, func() {}
+	}
+	unlock := sync.OnceFunc(service.lock(entry.SessionID))
+	return context.WithValue(
+		ctx,
+		subagentDispatchLockKey{},
+		subagentDispatchLock{service: service, parent: entry.SessionID},
+	), unlock
+}
+func (s *subagentService) lockWakeDispatch(ctx context.Context, parent string) func() {
+	held, ok := ctx.Value(subagentDispatchLockKey{}).(subagentDispatchLock)
+	if ok && held.service == s && held.parent == parent {
+		return func() {}
+	}
+	return s.lock(parent)
+}

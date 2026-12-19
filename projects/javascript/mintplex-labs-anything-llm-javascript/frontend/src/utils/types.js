@@ -1,0 +1,19 @@
+export function castToType(key, value) {
+  const definitions = {
+    openAiTemp: {
+      cast: (value) => (value === "" ? null : Number(value)),
+    },
+    similarityThreshold: {
+      cast: (value) => parseFloat(value),
+    },
+    topN: {
+      cast: (value) => Number(value),
+    },
+    router_id: {
+      cast: (value) => (value ? Number(value) : null),
+    },
+  };
+
+  if (!definitions.hasOwnProperty(key)) return value;
+  return definitions[key].cast(value);
+}

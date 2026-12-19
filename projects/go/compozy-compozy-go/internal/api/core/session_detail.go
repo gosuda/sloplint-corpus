@@ -1,0 +1,101 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/compozy/compozy/internal/api/contract"
+	"github.com/gin-gonic/gin"
+)
+
+// GetSessionByID returns one session snapshot without requiring the caller to know its workspace.
+func (h *BaseHandlers) GetSessionByID(c *gin.Context) {
+	c.Request = c.Request.WithContext(h.toolReadContext(c.Request.Context()))
+	readScope, err := h.resolveProfileReadScope(c)
+	if err != nil {
+		h.respondProfileReadScopeError(c, err)
+		return
+	}
+	sessionID := strings.TrimSpace(c.Param("session_id"))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(c.Param("id"))
+	}
+	if sessionID == "" {
+		h.respondError(c, http.StatusBadRequest, fmt.Errorf("%s: session_id path is required", h.transportName()))
+		return
+	}
+	info, err := h.Sessions.Status(c.Request.Context(), sessionID)
+	if err != nil {
+		h.respondError(c, StatusForSessionError(err), err)
+		return
+	}
+	if !h.requireSessionInProfile(c, info, readScope) {
+		return
+	}
+	includeHealth, err := parseBoolQuery(c, "include_health")
+	if err != nil {
+		h.respondError(c, http.StatusBadRequest, err)
+		return
+	}
+	skipMCPSummary, err := parseBoolQuery(c, "skip_mcp_summary")
+	if err != nil {
+		h.respondError(c, http.StatusBadRequest, err)
+		return
+	}
+	payload, err := h.sessionPayloadWithOptionalHealth(c.Request.Context(), info, includeHealth)
+	if err != nil {
+		h.respondError(c, StatusForHeartbeatError(err), err)
+		return
+	}
+	h.withSessionWorkingDir(c.Request.Context(), &payload)
+	if err := h.withSessionFolder(c.Request.Context(), &payload); err != nil {
+		h.respondError(c, StatusForSessionError(err), err)
+		return
+	}
+	if !skipMCPSummary {
+		if err := h.withSessionMCPSummary(c.Request.Context(), &payload); err != nil {
+			h.respondError(c, StatusForSessionError(err), err)
+			return
+		}
+	}
+
+	c.JSON(http.StatusOK, contract.SessionResponse{Session: payload})
+}
+
+// withSessionWorkingDir decorates a single-session detail read with the daemon-resolved
+// working directory. A resolution failure omits the field and never fails the read.
+func (h *BaseHandlers) withSessionWorkingDir(ctx context.Context, payload *contract.SessionPayload) {
+	if h.Sessions == nil || payload == nil || payload.ID == "" {
+		return
+	}
+	dir, err := h.Sessions.WorkingDir(ctx, payload.ID)
+	if err != nil {
+		h.Logger.Debug("api: session working directory unavailable", "session_id", payload.ID, "error", err)
+		return
+	}
+	payload.WorkingDir = dir
+}
+
+// sessionFolderReader reads the folder that holds one session.
+type sessionFolderReader interface {
+	SessionFolderID(ctx context.Context, sessionID string) (string, error)
+}
+
+// withSessionFolder decorates a single-session detail read with the folder that holds the
+// session, like catalog rows. An omitted folder_id always means the workspace root: a failed
+// placement read fails the detail read, as it fails a catalog page, so clients never read an
+// unknown placement as the root.
+func (h *BaseHandlers) withSessionFolder(ctx context.Context, payload *contract.SessionPayload) error {
+	reader, ok := h.Sessions.(sessionFolderReader)
+	if !ok || payload == nil || payload.ID == "" {
+		return nil
+	}
+	folderID, err := reader.SessionFolderID(ctx, payload.ID)
+	if err != nil {
+		return fmt.Errorf("api: read folder for session %q: %w", payload.ID, err)
+	}
+	payload.FolderID = folderID
+	return nil
+}

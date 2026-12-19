@@ -1,0 +1,222 @@
+package session
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/compozy/compozy/internal/events"
+
+	compozyconfig "github.com/compozy/compozy/internal/config"
+)
+
+var errSupervisionActivityResumed = errors.New("session: activity resumed before inactivity stop")
+
+// Supervise inspects live sessions; the daemon owns its joined periodic cadence.
+func (m *Manager) Supervise(ctx context.Context, now time.Time) error {
+	m.supervisionMu.Lock()
+	defer m.supervisionMu.Unlock()
+	type supervisionTarget struct {
+		session *Session
+		depth   int
+	}
+	m.mu.RLock()
+	targets := make([]supervisionTarget, 0, len(m.sessions))
+	for _, target := range m.sessions {
+		targets = append(targets, supervisionTarget{session: target})
+	}
+	m.mu.RUnlock()
+
+	// A parent's work signals use its children's snapshots. Refresh the children first.
+	for i := range targets {
+		entry := &targets[i]
+		entry.session.mu.RLock()
+		if lineage := entry.session.Lineage; lineage != nil {
+			entry.depth = lineage.SpawnDepth
+		}
+		entry.session.mu.RUnlock()
+	}
+	slices.SortFunc(targets, func(a, b supervisionTarget) int { return cmp.Compare(b.depth, a.depth) })
+
+	var errs []error
+	for _, entry := range targets {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(errors.Join(errs...), err)
+		}
+		target := entry.session
+		target.mu.RLock()
+		active := target.State == StateActive && target.replacedBySessionID == ""
+		target.mu.RUnlock()
+		if !active {
+			continue
+		}
+		if err := m.superviseSession(ctx, target, now.UTC()); err != nil {
+			errs = append(errs, fmt.Errorf("supervise session %s: %w", target.ID, err))
+		}
+	}
+	m.retryChildSettleWakes(ctx)
+	return errors.Join(errs...)
+}
+
+func (m *Manager) superviseSession(ctx context.Context, target *Session, now time.Time) error {
+	target.supervisionInspectMu.Lock()
+	target.mu.RLock()
+	progress := target.supervisionProgressAt
+	target.mu.RUnlock()
+	policy := m.supervision.QuietPolicy()
+	state := m.workSignals.Inspect(ctx, target.ID, now)
+	target.mu.Lock()
+	if target.State != StateActive || target.replacedBySessionID != "" || target.supervisionProgressAt != progress {
+		target.mu.Unlock()
+		target.supervisionInspectMu.Unlock()
+		return nil
+	}
+	before := target.infoLocked()
+	previous := CloneSupervisionState(target.supervisionState)
+	state.QuietWarning = previous.QuietWarning
+	turnInFlight := target.turnAwaitsAgentLocked()
+	updateSupervisionQuietStateLocked(target, state, policy, now, turnInFlight)
+	release := idleRuntimeReleaseDueLocked(target, state, m.supervision.IdleReleaseAfter, now)
+	if !supervisionNeedsAttention(state) {
+		target.supervisionReportedSources = nil
+	}
+	target.supervisionState = state
+	changed := !supervisionStateEqual(previous, state)
+	attentionChanged := supervisionNeedsAttention(state) &&
+		!slices.Equal(target.supervisionReportedSources, state.Sources)
+	warning := state.QuietWarning != nil && !target.supervisionWarningRecordedAt.Equal(state.QuietWarning.WarnedAt)
+	stop := !target.supervisionStopAt.IsZero() && !now.Before(target.supervisionStopAt)
+	target.mu.Unlock()
+	if m.retryEarlyStopClassification(ctx, target) || changed {
+		m.publishLifecycleAttentionTransitionWake(ctx, before, target.Info(), true, "")
+	}
+	m.flushEarlyStopRetry(ctx, target)
+	target.supervisionInspectMu.Unlock()
+	if attentionChanged {
+		if err := m.recordSupervisionEvent(ctx, target, events.SessionSupervisionSourceError, state); err != nil {
+			return err
+		}
+		target.mu.Lock()
+		target.supervisionReportedSources = slices.Clone(state.Sources)
+		target.mu.Unlock()
+	}
+	if warning {
+		if err := m.recordSupervisionEvent(ctx, target, events.SessionSupervisionWarning, state); err != nil {
+			return err
+		}
+		target.mu.Lock()
+		target.supervisionWarningRecordedAt = state.QuietWarning.WarnedAt
+		target.mu.Unlock()
+	}
+
+	if stop {
+		err := m.RequestStopWithCause(ctx, target.ID, CauseInactivity, "inactivity")
+		if errors.Is(err, errSupervisionActivityResumed) {
+			return nil
+		}
+		return err
+	}
+	if release {
+		return m.releaseIdleRuntime(ctx, target, progress)
+	}
+	return nil
+}
+
+// updateSupervisionQuietStateLocked advances only the currently observed quiet episode.
+// Quiet is a hung-turn watchdog: a session that is not waiting on the agent (idle, or
+// blocked on the operator's answer) never accrues silence. The caller holds target.mu
+// across observation validation and publication decisions.
+func updateSupervisionQuietStateLocked(
+	target *Session, state *SupervisionState, policy compozyconfig.QuietPolicy, now time.Time, turnInFlight bool,
+) {
+	unknown := supervisionSourceUnknown(state)
+	switch {
+	case !turnInFlight || slices.ContainsFunc(state.WorkSignals, func(signal WorkSignal) bool {
+		return signal.Kind != WorkSignalHeldInput && signal.Kind != WorkSignalAgentProgress
+	}) || (policy.WarningAfter == 0 && policy.StopAfterQuiet == 0):
+		target.supervisionQuietSince = time.Time{}
+		state.QuietWarning = nil
+	case unknown:
+		// Do not accrue unobserved silence; a recovered source starts a new episode.
+		target.supervisionQuietSince = time.Time{}
+		state.QuietWarning = nil
+	default:
+		if target.supervisionQuietSince.IsZero() {
+			target.supervisionQuietSince = now
+		}
+		// Agent progress is a timestamped sample. Its freshness must not add time to the quiet window.
+		if target.supervisionProgressAt.After(target.supervisionQuietSince) {
+			target.supervisionQuietSince = target.supervisionProgressAt
+		}
+		if policy.WarningAfter > 0 && state.QuietWarning == nil &&
+			now.Sub(target.supervisionQuietSince) >= policy.WarningAfter {
+			state.QuietWarning = &QuietWarning{QuietSince: target.supervisionQuietSince, WarnedAt: now}
+			if policy.StopGrace > 0 {
+				at := now.Add(policy.StopGrace)
+				state.QuietWarning.StopAt = &at
+			}
+		}
+	}
+	target.supervisionStopAt = time.Time{}
+	if !target.supervisionQuietSince.IsZero() {
+		if policy.StopAfterQuiet > 0 {
+			target.supervisionStopAt = target.supervisionQuietSince.Add(policy.StopAfterQuiet)
+			if state.QuietWarning != nil {
+				at := target.supervisionStopAt
+				state.QuietWarning.StopAt = &at
+			}
+		} else if state.QuietWarning != nil && state.QuietWarning.StopAt != nil {
+			target.supervisionStopAt = *state.QuietWarning.StopAt
+		}
+	}
+}
+
+func supervisionSourceUnknown(state *SupervisionState) bool {
+	return slices.ContainsFunc(
+		state.Sources,
+		func(source SignalSourceState) bool { return source.State == signalSourceUnknown },
+	)
+}
+
+func supervisionStateEqual(a, b *SupervisionState) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if !slices.EqualFunc(a.WorkSignals, b.WorkSignals, workSignalEqual) || !slices.Equal(a.Sources, b.Sources) {
+		return false
+	}
+	return quietWarningEqual(a.QuietWarning, b.QuietWarning)
+}
+
+func workSignalEqual(a, b WorkSignal) bool {
+	return a.HeldReason == b.HeldReason &&
+		a.HeldInstanceID == b.HeldInstanceID &&
+		a.Kind == b.Kind &&
+		a.Since.Equal(b.Since) &&
+		a.Ref == b.Ref &&
+		a.ValidUntil.Equal(b.ValidUntil) &&
+		a.StaleAttention == b.StaleAttention &&
+		a.AttentionReason == b.AttentionReason
+}
+
+func quietWarningEqual(a, b *QuietWarning) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if !a.QuietSince.Equal(b.QuietSince) || !a.WarnedAt.Equal(b.WarnedAt) {
+		return false
+	}
+	if (a.StopAt == nil) != (b.StopAt == nil) {
+		return false
+	}
+	return a.StopAt == nil || a.StopAt.Equal(*b.StopAt)
+}

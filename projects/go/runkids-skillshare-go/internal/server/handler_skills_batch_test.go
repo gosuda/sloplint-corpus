@@ -1,0 +1,426 @@
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"skillshare/internal/install"
+	ssync "skillshare/internal/sync"
+	"skillshare/internal/utils"
+)
+
+// addSkillWithTargets creates a skill with an existing targets field in frontmatter.
+func addSkillWithTargets(t *testing.T, sourceDir, name string, targets []string) {
+	t.Helper()
+	skillDir := filepath.Join(sourceDir, name)
+	os.MkdirAll(skillDir, 0755)
+	targetYAML := ""
+	if len(targets) > 0 {
+		targetYAML = "\nmetadata:\n  targets:\n"
+		for _, tgt := range targets {
+			targetYAML += "    - " + tgt + "\n"
+		}
+	}
+	content := "---\nname: " + name + targetYAML + "\n---\n# " + name
+	os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0644)
+}
+
+// addSkillNested creates a skill in a subdirectory (e.g. "folder/skill-name").
+func addSkillNested(t *testing.T, sourceDir, relPath string) {
+	t.Helper()
+	skillDir := filepath.Join(sourceDir, filepath.FromSlash(relPath))
+	os.MkdirAll(skillDir, 0755)
+	name := filepath.Base(relPath)
+	os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: "+name+"\n---\n# "+name), 0644)
+}
+
+// A target edit rewrites SKILL.md. The skill's recorded hashes must follow
+// that edit, so skillshare's own change is not reported as modified, but must
+// not absorb an edit the user made before, or update would overwrite it.
+func TestSetTargets_KeepsLocalChangeStateOfRemoteSkill(t *testing.T) {
+	for _, edited := range []bool{false, true} {
+		t.Run(fmt.Sprintf("edited=%t", edited), func(t *testing.T) {
+			s, src := newTestServer(t)
+			addSkillNested(t, src, "frontend/skill-a")
+			dir := filepath.Join(src, "frontend", "skill-a")
+			hashes, err := install.ComputeFileHashes(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.skillsStore = install.NewMetadataStore()
+			s.skillsStore.Set("frontend/skill-a", &install.MetadataEntry{Source: "org/repo/skill-a", RepoURL: "https://github.com/org/repo.git", FileHashes: hashes})
+			if err := s.skillsStore.Save(src); err != nil {
+				t.Fatal(err)
+			}
+			if edited {
+				if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("mine\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPatch, "/api/resources/skill-a/targets", bytes.NewBufferString(`{"target":"claude"}`))
+			req.SetPathValue("name", "skill-a")
+			s.handleSetSkillTargets(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+			}
+			if got := s.skillsStore.GetByPath("frontend/skill-a").LocallyModified(dir); got != edited {
+				t.Errorf("LocallyModified = %t, want %t", got, edited)
+			}
+		})
+	}
+}
+
+func TestHandleSetSkillTargets_KeepsLocalChangeStateOfRemoteAgent(t *testing.T) {
+	for _, edited := range []bool{false, true} {
+		t.Run(fmt.Sprintf("edited=%t", edited), func(t *testing.T) {
+			s, _ := newTestServer(t)
+			agentsDir := s.agentsSource()
+			if err := os.MkdirAll(agentsDir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(agentsDir, "tutor.md")
+			if err := os.WriteFile(file, []byte("---\nname: tutor\n---\n# Tutor\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			hash, err := utils.FileHashFormatted(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.agentsStore = install.NewMetadataStore()
+			s.agentsStore.Set("tutor", &install.MetadataEntry{Source: "org/repo/agents/tutor.md", Kind: "agent", RepoURL: "https://github.com/org/repo.git", FileHashes: map[string]string{"tutor.md": hash}})
+			if err := s.agentsStore.Save(agentsDir); err != nil {
+				t.Fatal(err)
+			}
+			if edited {
+				if err := os.WriteFile(file, []byte("---\nname: tutor\n---\n# Mine\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPatch, "/api/resources/tutor.md/targets", bytes.NewBufferString(`{"target":"claude"}`))
+			req.SetPathValue("name", "tutor.md")
+			s.handleSetSkillTargets(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+			}
+			if got := s.agentsStore.GetByPath("tutor").AgentLocallyModified(file); got != edited {
+				t.Errorf("AgentLocallyModified = %t, want %t", got, edited)
+			}
+		})
+	}
+}
+
+// --- Single skill endpoint tests ---
+
+func TestHandleSetSkillTargets_SetTarget(t *testing.T) {
+	s, src := newTestServer(t)
+	addSkill(t, src, "my-skill")
+
+	body := `{"target":"claude"}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/resources/my-skill/targets", bytes.NewBufferString(body))
+	req.SetPathValue("name", "my-skill")
+	rr := httptest.NewRecorder()
+	s.handleSetSkillTargets(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	var resp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("failed to decode response: %v", err)
+	}
+	if resp["success"] != true {
+		t.Errorf("expected success=true, got %v", resp["success"])
+	}
+
+	// Verify SKILL.md was updated
+	skillMD := filepath.Join(src, "my-skill", "SKILL.md")
+	targets := utils.ParseFrontmatterList(skillMD, "targets")
+	if len(targets) != 1 || targets[0] != "claude" {
+		t.Errorf("expected targets=[claude], got %v", targets)
+	}
+}
+
+// Setting a target rewrites SKILL.md; the version it replaced stays in the file history.
+func TestHandleSetSkillTargets_KeepsTheReplacedVersion(t *testing.T) {
+	s, src := newTestServer(t)
+	addSkill(t, src, "my-skill")
+	skillMD := filepath.Join(src, "my-skill", "SKILL.md")
+	before, err := os.ReadFile(skillMD)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPatch, "/api/resources/my-skill/targets", bytes.NewBufferString(`{"target":"claude"}`))
+	req.SetPathValue("name", "my-skill")
+	rr := httptest.NewRecorder()
+	s.handleSetSkillTargets(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	assertKeptVersion(t, skillMD, string(before))
+
+	// Setting the same target again changes nothing and keeps no new version.
+	req = httptest.NewRequest(http.MethodPatch, "/api/resources/my-skill/targets", bytes.NewBufferString(`{"target":"claude"}`))
+	req.SetPathValue("name", "my-skill")
+	rr = httptest.NewRecorder()
+	s.handleSetSkillTargets(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+	assertKeptVersion(t, skillMD, string(before))
+}
+
+func TestHandleSetSkillTargets_RemoveTarget(t *testing.T) {
+	s, src := newTestServer(t)
+	addSkillWithTargets(t, src, "my-skill", []string{"claude", "cursor"})
+
+	body := `{"target":""}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/resources/my-skill/targets", bytes.NewBufferString(body))
+	req.SetPathValue("name", "my-skill")
+	rr := httptest.NewRecorder()
+	s.handleSetSkillTargets(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	// Verify targets field was removed
+	skillMD := filepath.Join(src, "my-skill", "SKILL.md")
+	targets := utils.ParseFrontmatterList(skillMD, "targets")
+	if len(targets) != 0 {
+		t.Errorf("expected no targets after removal, got %v", targets)
+	}
+}
+
+func TestHandleSetSkillTargets_NotFound(t *testing.T) {
+	s, _ := newTestServer(t)
+
+	body := `{"target":"claude"}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/resources/nonexistent/targets", bytes.NewBufferString(body))
+	req.SetPathValue("name", "nonexistent")
+	rr := httptest.NewRecorder()
+	s.handleSetSkillTargets(rr, req)
+
+	if rr.Code != http.StatusNotFound {
+		t.Errorf("expected 404, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+// --- Tracked-repo skills ---
+
+const trackedSkillRel = "_caveman/plugins/caveman/skills/cavecrew"
+
+// addTrackedRepoSkill creates a committed git repo "_caveman" holding one skill
+// whose frontmatter targets cursor.
+func addTrackedRepoSkill(t *testing.T, sourceDir string) string {
+	t.Helper()
+	repoDir := filepath.Join(sourceDir, "_caveman")
+	skillDir := filepath.Join(sourceDir, filepath.FromSlash(trackedSkillRel))
+	os.MkdirAll(skillDir, 0755)
+	os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: cavecrew\nmetadata:\n  targets:\n    - cursor\n---\n# cavecrew"), 0644)
+	initGitRepo(t, repoDir)
+	return repoDir
+}
+
+// effectiveTargets returns the targets discovery reports for relPath.
+func effectiveTargets(t *testing.T, sourceDir, relPath string) []string {
+	t.Helper()
+	skills, err := ssync.DiscoverSourceSkillsAll(sourceDir)
+	if err != nil {
+		t.Fatalf("discover: %v", err)
+	}
+	for _, d := range skills {
+		if d.RelPath == relPath {
+			return d.Targets
+		}
+	}
+	t.Fatalf("skill %s not discovered", relPath)
+	return nil
+}
+
+func setSkillTarget(t *testing.T, s *Server, name, target string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPatch, "/api/resources/"+name+"/targets", bytes.NewBufferString(`{"target":"`+target+`"}`))
+	req.SetPathValue("name", name)
+	rr := httptest.NewRecorder()
+	s.handleSetSkillTargets(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestHandleSetSkillTargets_TrackedRepoSkill_OverridesWithoutDirtyingRepo(t *testing.T) {
+	s, src := newTestServer(t)
+	repoDir := addTrackedRepoSkill(t, src)
+
+	setSkillTarget(t, s, "cavecrew", "claude")
+
+	if got := effectiveTargets(t, src, trackedSkillRel); len(got) != 1 || got[0] != "claude" {
+		t.Errorf("expected effective targets [claude], got %v", got)
+	}
+	if out := runGit(t, repoDir, "status", "--porcelain"); len(out) != 0 {
+		t.Errorf("expected clean tracked repo, got:\n%s", out)
+	}
+}
+
+func TestHandleSetSkillTargets_TrackedRepoSkill_EmptyTargetMeansAll(t *testing.T) {
+	s, src := newTestServer(t)
+	addTrackedRepoSkill(t, src)
+
+	setSkillTarget(t, s, "cavecrew", "")
+
+	// Must not fall back to the repo's frontmatter [cursor].
+	if got := effectiveTargets(t, src, trackedSkillRel); got != nil {
+		t.Errorf("expected all targets (nil), got %v", got)
+	}
+}
+
+func TestHandleUninstallRepo_RemovesTargetOverrides(t *testing.T) {
+	s, src := newTestServer(t)
+	addTrackedRepoSkill(t, src)
+	setSkillTarget(t, s, "cavecrew", "claude")
+	s.skillsStore.SetTargetOverride("_other/skill", []string{"cursor"})
+	if err := s.skillsStore.Save(src); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/repos/_caveman", nil)
+	req.SetPathValue("name", "_caveman")
+	rr := httptest.NewRecorder()
+	s.handleUninstallRepo(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	overrides := install.LoadTargetOverrides(src)
+	if _, ok := overrides[trackedSkillRel]; ok {
+		t.Errorf("expected override for %s to be removed, got %v", trackedSkillRel, overrides)
+	}
+	if _, ok := overrides["_other/skill"]; !ok {
+		t.Errorf("expected override of another repo to survive, got %v", overrides)
+	}
+}
+
+func TestHandleBatchUninstall_RemovesTargetOverrides(t *testing.T) {
+	s, src := newTestServer(t)
+	addTrackedRepoSkill(t, src)
+	setSkillTarget(t, s, "cavecrew", "claude")
+
+	b, _ := json.Marshal(batchUninstallRequest{Names: []string{"_caveman"}, Force: true})
+	req := httptest.NewRequest(http.MethodPost, "/api/uninstall", bytes.NewReader(b))
+	rr := httptest.NewRecorder()
+	s.handleBatchUninstall(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	if overrides := install.LoadTargetOverrides(src); len(overrides) != 0 {
+		t.Errorf("expected no target overrides after uninstall, got %v", overrides)
+	}
+}
+
+func TestHandleSetSkillTargets_TrackedRepoSaveFailureReported(t *testing.T) {
+	s, src := newTestServer(t)
+	addTrackedRepoSkill(t, src)
+	// A directory at the metadata path makes the atomic rename in Save fail.
+	if err := os.MkdirAll(filepath.Join(src, install.MetadataFileName), 0755); err != nil {
+		t.Fatalf("block metadata file: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPatch, "/api/resources/cavecrew/targets", bytes.NewBufferString(`{"target":"claude"}`))
+	req.SetPathValue("name", "cavecrew")
+	rr := httptest.NewRecorder()
+	s.handleSetSkillTargets(rr, req)
+
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+// Exercise the HTTP write boundary; the writer's YAML cases live in utils.
+func TestPatchTargetsPreservesCRLFHeader(t *testing.T) {
+	s, src := newTestServer(t)
+	addSkillWithTargets(t, src, "demo", nil)
+	path := filepath.Join(src, "demo", "SKILL.md")
+	input := "---\r\nname: demo\r\nusage_count: 012\r\n---\r\nbody\r\n"
+	if err := os.WriteFile(path, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	rr := httptest.NewRecorder()
+	s.handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPatch, "/api/resources/demo/targets", strings.NewReader(`{"target":"claude"}`)))
+	out, err := os.ReadFile(path)
+	if err != nil || rr.Code != http.StatusOK || !strings.HasPrefix(string(out), "---\r\nname: demo\r\nusage_count: 012\r\n") ||
+		!strings.HasSuffix(string(out), "---\r\nbody\r\n") || strings.Join(utils.ParseFrontmatterList(path, "targets"), ",") != "claude" {
+		t.Fatalf("PATCH %d: %s; file %q (%v)", rr.Code, rr.Body.String(), out, err)
+	}
+}
+
+// Writer preservation is tested in utils. Here the contract is what the dashboard sees.
+func TestTargetEndpointsReportFrontmatterRefusal(t *testing.T) {
+	for _, endpoint := range []string{"skill", "agent"} {
+		t.Run(endpoint, func(t *testing.T) {
+			s, src := newTestServer(t)
+			name := "skill-a"
+			path := filepath.Join(src, name, "SKILL.md")
+			if endpoint == "agent" {
+				name = "tutor.md"
+				path = filepath.Join(s.agentsSource(), name)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				t.Fatal(err)
+			}
+			// The requested edit would also change another field.
+			input := "---\nname: demo\ntargets: &t [old]\nother: *t\n---\nbody\n"
+			if err := os.WriteFile(path, []byte(input), 0644); err != nil {
+				t.Fatal(err)
+			}
+			rr := httptest.NewRecorder()
+			s.handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPatch, "/api/resources/"+name+"/targets", strings.NewReader(`{"target":"claude"}`)))
+			var res map[string]any
+			if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil || rr.Code != http.StatusUnprocessableEntity || res["error_code"] != "target_frontmatter" || !strings.Contains(fmt.Sprint(res["error"]), "edit targets in the file") {
+				t.Fatalf("PATCH response: %d %s", rr.Code, rr.Body.String())
+			}
+		})
+	}
+}
+
+func TestTargetWriteIOFailureIsServerError(t *testing.T) {
+	rr := httptest.NewRecorder()
+	writeTargetError(rr, "skill", &os.PathError{Op: "write", Path: "SKILL.md", Err: os.ErrPermission})
+	if rr.Code != http.StatusInternalServerError || !strings.Contains(rr.Body.String(), "permission denied") {
+		t.Fatalf("ordinary I/O failure: %d %s", rr.Code, rr.Body.String())
+	}
+}
+
+// A plugin's skill takes its targets from the plugin: a target written into its
+// SKILL.md would make the plugin's next update put the file back.
+func TestHandleSetSkillTargets_RefusesABundleSkill(t *testing.T) {
+	s, src := newTestServer(t)
+	addSkill(t, src, "owned")
+	s.skillsStore.Set("owned", &install.MetadataEntry{Source: "/plugins/demo/skills/owned", Bundle: "demo"})
+	if err := s.skillsStore.Save(src); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(filepath.Join(src, "owned", "SKILL.md"))
+
+	req := httptest.NewRequest(http.MethodPatch, "/api/resources/owned/targets", bytes.NewBufferString(`{"target":"claude"}`))
+	rr := httptest.NewRecorder()
+	s.handler.ServeHTTP(rr, req)
+
+	after, _ := os.ReadFile(filepath.Join(src, "owned", "SKILL.md"))
+	if rr.Code != http.StatusConflict || string(after) != string(before) {
+		t.Fatalf("got %d %s, SKILL.md changed: %v; want 409 and no change", rr.Code, rr.Body.String(), string(after) != string(before))
+	}
+}

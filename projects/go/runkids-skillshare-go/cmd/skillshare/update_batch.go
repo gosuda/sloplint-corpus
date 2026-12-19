@@ -1,0 +1,599 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"skillshare/internal/config"
+	"skillshare/internal/install"
+	"skillshare/internal/sourcefs"
+	"skillshare/internal/sourcewalk"
+	"skillshare/internal/trash"
+	"skillshare/internal/ui"
+)
+
+// updateContext holds mode-specific configuration for update operations.
+// projectRoot == "" means global mode.
+type updateContext struct {
+	sourcePath  string
+	registryDir string // cached SourceRoot result for global mode
+	projectRoot string
+	opts        *updateOptions
+	parseOpts   install.ParseOptions
+	follow      *sourcewalk.Follow // writes pass through followed source links; nil follows none
+	declined    map[string]bool    // resources whose findings the user declined at the prompt
+
+	// newUpstream collects the skills this run found added to the sources it
+	// updated; --discover installs them.
+	newUpstream []install.NewUpstreamSkill
+	// newLeft is the new skills --discover could not install, because the
+	// audit blocked them or the install failed; Next names an install for each.
+	newLeft []install.NewUpstreamSkill
+	// reconcile records installed skills in the config; nil when there is none.
+	reconcile func() error
+}
+
+func (uc *updateContext) markDeclined(name string) {
+	if uc.declined == nil {
+		uc.declined = map[string]bool{}
+	}
+	uc.declined[filepath.ToSlash(name)] = true
+}
+
+func (uc *updateContext) wasDeclined(name string) bool {
+	return uc.declined[filepath.ToSlash(name)]
+}
+
+// recordDeclined wraps an audit confirmation so a no is remembered: the batch
+// summary then counts it as declined instead of listing it again. A nil
+// confirmation (no terminal) stays nil.
+func (uc *updateContext) recordDeclined(confirm func(*install.AuditGateResult) (bool, error)) func(*install.AuditGateResult) (bool, error) {
+	if confirm == nil {
+		return nil
+	}
+	return func(g *install.AuditGateResult) (bool, error) {
+		ok, err := confirm(g)
+		if err == nil && !ok {
+			uc.markDeclined(g.Name)
+		}
+		return ok, err
+	}
+}
+
+// splitDeclined drops the blocks the user already answered at the prompt and
+// counts them.
+func (uc *updateContext) splitDeclined(entries []batchBlockedEntry) ([]batchBlockedEntry, int) {
+	var blocked []batchBlockedEntry
+	declined := 0
+	for _, e := range entries {
+		if uc.wasDeclined(e.name) {
+			declined++
+			continue
+		}
+		blocked = append(blocked, e)
+	}
+	return blocked, declined
+}
+
+func (uc *updateContext) isProject() bool {
+	return uc.projectRoot != ""
+}
+
+func (uc *updateContext) makeInstallOpts() install.InstallOptions {
+	opts := install.InstallOptions{
+		ParseOptions:   uc.parseOpts,
+		Force:          true,
+		AuditOverride:  uc.opts.force,
+		Reinstall:      uc.opts.force,
+		Update:         true,
+		SkipAudit:      uc.opts.skipAudit,
+		AuditThreshold: uc.opts.threshold,
+		SourceDir:      uc.sourcePath,
+		SourceFollow:   uc.follow,
+		AuditConfirm:   uc.recordDeclined(interactiveAuditConfirm(uc.opts.jsonOutput, "Apply anyway?", "applied")),
+	}
+	if uc.isProject() {
+		opts.AuditProjectRoot = uc.projectRoot
+	}
+	return opts
+}
+
+// executeBatchUpdate runs the 3-phase batch update loop shared by global and
+// project modes. Returns combined updateResult and any security error.
+func executeBatchUpdate(uc *updateContext, targets []updateTarget) (updateResult, error) {
+	total := len(targets)
+	start := time.Now()
+
+	var result updateResult
+	var auditEntries []batchAuditEntry
+	var blockedEntries []batchBlockedEntry
+	var staleNames []string
+	var modifiedNames []string
+	var notMergedEntries []batchBlockedEntry
+	var prunedNames []string
+	var missingRepoNames []string
+	var statusFailedEntries []batchBlockedEntry
+	var linkRefusedEntries []batchBlockedEntry
+	var offBranchEntries []batchBlockedEntry
+	var dirtyEntries []batchBlockedEntry
+	var fetchFailedEntries []batchBlockedEntry
+
+	// Group skills by RepoURL to optimize updates
+	repoGroups := make(map[string][]updateTarget)
+	var standaloneSkills []updateTarget
+	var trackedRepos []updateTarget
+
+	for _, t := range targets {
+		if t.isRepo {
+			trackedRepos = append(trackedRepos, t)
+			continue
+		}
+		if t.meta != nil && t.meta.RepoURL != "" {
+			// Group by URL+branch: skills installed from a non-default branch
+			// must be re-fetched from that branch, not the remote HEAD.
+			key := urlBranchKey(t.meta.RepoURL, t.meta.Branch)
+			repoGroups[key] = append(repoGroups[key], t)
+		} else {
+			standaloneSkills = append(standaloneSkills, t)
+		}
+	}
+
+	// Count non-empty phases for dynamic numbering
+	phaseTotal := 0
+	if len(trackedRepos) > 0 {
+		phaseTotal++
+	}
+	if len(repoGroups) > 0 {
+		phaseTotal++
+	}
+	if len(standaloneSkills) > 0 {
+		phaseTotal++
+	}
+	phaseCurrent := 0
+
+	// Create a single progress bar up front — phase headers are rendered
+	// inline via SetHeader so the bar never duplicates on screen.
+	progressBar := ui.StartProgress("Updating skills", total)
+
+	// Phase 1: tracked repos (git pull)
+	if len(trackedRepos) > 0 {
+		phaseCurrent++
+		if phaseTotal > 1 {
+			progressBar.SetHeader(ui.FormatPhaseHeader(phaseCurrent, phaseTotal, "Pulling %s...", plural(len(trackedRepos), "tracked repo")))
+		}
+	}
+	for _, t := range trackedRepos {
+		progressBar.UpdateTitle(fmt.Sprintf("Updating %s", t.name))
+		// Tracked repo declared in metadata but clone dir is absent (issue #212):
+		// surface it instead of silently skipping (mirrors the single-target path).
+		if _, statErr := os.Stat(t.path); os.IsNotExist(statErr) {
+			result.skipped++
+			missingRepoNames = append(missingRepoNames, t.name)
+			result.items = append(result.items, updateJSONItem{Name: t.name, Type: "repo", Status: "skipped", Error: missingTrackedRepoShortReason})
+			progressBar.Increment()
+			continue
+		}
+		updated, auditResult, err := updateTrackedRepoQuick(uc, t.path)
+		var statusErr *gitStatusError
+		var offBranch *offBranchError
+		var dirtyRepo *dirtyRepoError
+		if err != nil {
+			if isSecurityError(err) {
+				result.securityFailed++
+				blockedEntries = append(blockedEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+				result.items = append(result.items, securityBlockedItem(t.name, "repo", err))
+			} else if errors.Is(err, install.ErrLinkOutside) {
+				linkRefusedEntries = append(linkRefusedEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+				result.items = append(result.items, updateJSONItem{Name: t.name, Type: "repo", Status: "failed", Error: err.Error()})
+			} else if errors.As(err, &offBranch) {
+				result.skipped++
+				offBranchEntries = append(offBranchEntries, batchBlockedEntry{name: t.name, errMsg: offBranch.reason})
+				result.items = append(result.items, updateJSONItem{Name: t.name, Type: "repo", Status: "skipped", Error: offBranch.reason})
+			} else if errors.As(err, &statusErr) {
+				statusFailedEntries = append(statusFailedEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+				result.items = append(result.items, updateJSONItem{Name: t.name, Type: "repo", Status: "failed", Error: err.Error()})
+			} else {
+				if errors.As(err, &dirtyRepo) {
+					dirtyEntries = append(dirtyEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+				}
+				result.skipped++
+				result.items = append(result.items, updateJSONItem{Name: t.name, Type: "repo", Status: "skipped", Error: updateTrackedRepoErrorMessage(t, err, uc.isProject())})
+			}
+		} else if updated {
+			result.updated++
+		} else {
+			result.skipped++
+		}
+		if auditResult != nil {
+			auditEntries = append(auditEntries, batchAuditEntryFromAuditResult(t.name, auditResult, uc.opts.skipAudit))
+		}
+		progressBar.Increment()
+	}
+	result.missingTrackedRepos = missingRepoNames
+
+	// Phase 2: grouped skills (one clone per repo)
+	if len(repoGroups) > 0 {
+		phaseCurrent++
+		groupedCount := 0
+		for _, g := range repoGroups {
+			groupedCount += len(g)
+		}
+		if phaseTotal > 1 {
+			progressBar.SetHeader(ui.FormatPhaseHeader(phaseCurrent, phaseTotal, "Updating %s from %s...", plural(groupedCount, "grouped skill"), plural(len(repoGroups), "repo")))
+		}
+	}
+	for groupKey, groupTargets := range repoGroups {
+		repoURL, branch := splitURLBranch(groupKey)
+		if uc.opts.dryRun {
+			for _, t := range groupTargets {
+				progressBar.UpdateTitle(fmt.Sprintf("Updating %s", t.name))
+				progressBar.Increment()
+				result.skipped++
+			}
+			continue
+		}
+
+		progressBar.UpdateTitle(fmt.Sprintf("Updating %d skills from %s", len(groupTargets), repoURL))
+
+		skillTargetMap := make(map[string]string)
+		pathToTarget := make(map[string]updateTarget)
+		for _, t := range groupTargets {
+			if t.meta == nil {
+				ui.Warning("Skipping %s: missing metadata", t.name)
+				result.skipped++
+				continue
+			}
+			if !uc.opts.force && t.meta.LocallyModified(t.path, uc.follow) {
+				if uc.opts.merge {
+					// A merge needs this skill's own base, not the shared fetch.
+					progressBar.UpdateTitle(fmt.Sprintf("Merging %s", t.name))
+					ok, res, err := updateSkillFromMeta(uc, t.path, t.meta, true)
+					var conflict *install.MergeConflictError
+					switch {
+					case err == nil && !ok:
+						result.skipped++
+					case err == nil && res.Action == "up-to-date":
+						result.upToDate++
+					case err == nil:
+						result.updated++
+						result.items = append(result.items, updateJSONItem{Name: t.name, Type: "skill", Status: "merged"})
+						auditEntries = append(auditEntries, batchAuditEntryFromInstallResult(t.name, res))
+					case isSecurityError(err):
+						result.securityFailed++
+						blockedEntries = append(blockedEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+						result.items = append(result.items, securityBlockedItem(t.name, "skill", err))
+					case errors.As(err, &conflict):
+						result.skipped++
+						notMergedEntries = append(notMergedEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+						result.items = append(result.items, mergeConflictItem(t.name, err))
+					default:
+						result.skipped++
+						notMergedEntries = append(notMergedEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+						result.items = append(result.items, updateJSONItem{Name: t.name, Type: "skill", Status: "failed", Error: err.Error()})
+					}
+					progressBar.Increment()
+					continue
+				}
+				modifiedNames = append(modifiedNames, t.name)
+				result.skipped++
+				result.items = append(result.items, updateJSONItem{Name: t.name, Type: "skill", Status: "skipped", Error: modifiedSkillReason})
+				progressBar.Increment()
+				continue
+			}
+			subdir := t.meta.Subdir
+			if subdir == "" {
+				subdir = "."
+			}
+			skillTargetMap[subdir] = t.path
+			pathToTarget[subdir] = t
+		}
+
+		if len(skillTargetMap) == 0 {
+			continue
+		}
+
+		batchOpts := uc.makeInstallOpts()
+		if ui.IsTTY() {
+			batchOpts.OnProgress = func(line string) {
+				if handleGroupedBatchProgress(progressBar, line) {
+					return
+				}
+				progressBar.UpdateTitle(line)
+			}
+		}
+
+		batchResult, err := install.UpdateSkillsFromRepo(repoURL, branch, skillTargetMap, batchOpts)
+		if err == nil {
+			uc.noteNewUpstream(batchResult.NewUpstream)
+		}
+		if err != nil {
+			fetchFailedEntries = append(fetchFailedEntries, fetchFailedEntry(repoURL, err))
+			for _, t := range pathToTarget {
+				progressBar.UpdateTitle(fmt.Sprintf("Failed %s: %v", t.name, err))
+				result.skipped++
+				progressBar.Increment()
+			}
+			continue
+		}
+
+		for subdir := range skillTargetMap {
+			t := pathToTarget[subdir]
+
+			if err := batchResult.Errors[subdir]; err != nil {
+				if isStaleError(err) {
+					if uc.opts.prune {
+						if pruneErr := pruneSkill(t.path, t.name, uc); pruneErr == nil {
+							prunedNames = append(prunedNames, t.name)
+							result.pruned++
+						} else {
+							result.skipped++
+						}
+					} else {
+						staleNames = append(staleNames, t.name)
+						result.skipped++
+					}
+				} else if isSecurityError(err) {
+					result.securityFailed++
+					blockedEntries = append(blockedEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+					result.items = append(result.items, securityBlockedItem(t.name, "skill", err))
+				} else {
+					result.skipped++
+				}
+			} else if res := batchResult.Results[subdir]; res != nil {
+				result.updated++
+				auditEntries = append(auditEntries, batchAuditEntryFromInstallResult(t.name, res))
+			} else if batchResult.Current[subdir] {
+				result.upToDate++
+			} else {
+				result.skipped++
+			}
+		}
+
+		// Non-TTY: increment progress bar for each skill in this group.
+		// In TTY mode, handleGroupedBatchProgress already increments via OnProgress.
+		if !ui.IsTTY() {
+			for range skillTargetMap {
+				progressBar.Increment()
+			}
+		}
+	}
+
+	// Phase 3: standalone skills
+	if len(standaloneSkills) > 0 {
+		phaseCurrent++
+		if phaseTotal > 1 {
+			progressBar.SetHeader(ui.FormatPhaseHeader(phaseCurrent, phaseTotal, "Updating %s...", plural(len(standaloneSkills), "standalone skill")))
+		}
+	}
+	for _, t := range standaloneSkills {
+		progressBar.UpdateTitle(fmt.Sprintf("Updating %s", t.name))
+		if !uc.opts.force && t.meta.LocallyModified(t.path, uc.follow) {
+			modifiedNames = append(modifiedNames, t.name)
+			result.skipped++
+			result.items = append(result.items, updateJSONItem{Name: t.name, Type: "skill", Status: "skipped", Error: modifiedSkillReason})
+			progressBar.Increment()
+			continue
+		}
+		updated, installRes, err := updateSkillFromMeta(uc, t.path, t.meta, false)
+		if err != nil {
+			if isStaleError(err) {
+				if uc.opts.prune {
+					if pruneErr := pruneSkill(t.path, t.name, uc); pruneErr == nil {
+						prunedNames = append(prunedNames, t.name)
+						result.pruned++
+					} else {
+						result.skipped++
+					}
+				} else {
+					staleNames = append(staleNames, t.name)
+					result.skipped++
+				}
+			} else if isSecurityError(err) {
+				result.securityFailed++
+				blockedEntries = append(blockedEntries, batchBlockedEntry{name: t.name, errMsg: err.Error()})
+				result.items = append(result.items, securityBlockedItem(t.name, "skill", err))
+			} else {
+				result.skipped++
+			}
+		} else if installRes != nil && installRes.Action == "up-to-date" {
+			result.upToDate++
+		} else if updated {
+			result.updated++
+		} else {
+			result.skipped++
+		}
+		if installRes != nil {
+			auditEntries = append(auditEntries, batchAuditEntryFromInstallResult(t.name, installRes))
+		}
+		progressBar.Increment()
+	}
+
+	progressBar.Stop()
+
+	// Registry cleanup for pruned skills
+	if len(prunedNames) > 0 {
+		pruneRegistry(prunedNames, uc)
+	}
+
+	// Render results
+	installedNew := 0
+	var upstreamErr error
+	if !uc.opts.dryRun {
+		blocked, declined := uc.splitDeclined(blockedEntries)
+		displayUpdateBlockedSection(blocked)
+		for _, e := range fetchFailedEntries {
+			ui.Warning("Could not fetch %s: %s", e.name, e.errMsg)
+		}
+		for _, e := range append(statusFailedEntries, linkRefusedEntries...) {
+			ui.Error("%s: %s", e.name, e.errMsg)
+		}
+		for _, e := range offBranchEntries {
+			ui.Error("%s: %s; switch back to update it", e.name, e.errMsg)
+		}
+		for _, e := range dirtyEntries {
+			ui.Warning("%s: %s", e.name, e.errMsg)
+		}
+		displayPrunedSection(prunedNames)
+		displayStaleWarning(staleNames)
+		displayModifiedWarning(modifiedNames)
+		displayNotMergedSection(notMergedEntries)
+		displayMissingTrackedReposWarning(missingRepoNames, uc.isProject())
+		displayUpdateAuditResults(auditEntries, uc.opts.auditVerbose)
+		installedNew, upstreamErr = uc.reportUpstream(&result)
+		ui.UpdateSummary(ui.UpdateStats{
+			Updated:        result.updated,
+			UpToDate:       result.upToDate,
+			Skipped:        result.skipped,
+			Pruned:         result.pruned,
+			Declined:       declined,
+			SecurityFailed: len(blocked),
+			Duration:       time.Since(start),
+		})
+	} else {
+		offBranch := make(map[string]string, len(offBranchEntries))
+		for _, e := range offBranchEntries {
+			offBranch[e.name] = e.errMsg
+		}
+		dirty := make(map[string]string, len(dirtyEntries))
+		for _, e := range dirtyEntries {
+			dirty[e.name] = e.errMsg
+		}
+		repos := 0
+		for _, t := range targets {
+			if reason, ok := dirty[t.name]; ok && t.isRepo {
+				printUpdateRow(ui.MarkFail, t.name, reason, 0)
+			} else if reason, ok := offBranch[t.name]; ok && t.isRepo {
+				printUpdateRow(ui.MarkFail, t.name, reason+"; would skip", 0)
+			} else if t.isRepo {
+				repos++
+				printUpdateRow(ui.MarkNone, t.name, "would run git pull", 0)
+			} else {
+				printUpdateRow(ui.MarkNone, t.name, "would reinstall", 0)
+			}
+		}
+		var parts []string
+		if repos > 0 {
+			parts = append(parts, plural(repos, "tracked repo"))
+		}
+		if skills := total - repos - len(offBranchEntries) - len(dirtyEntries); skills > 0 {
+			parts = append(parts, plural(skills, "skill"))
+		}
+		fmt.Println()
+		ui.Done(ui.MarkNone, "Would update "+strings.Join(parts, ", "), 0)
+		ui.DryRun()
+	}
+
+	var next []string
+	if (result.updated > 0 || result.pruned > 0 || installedNew > 0) && !uc.opts.dryRun {
+		next = append(next, "skillshare sync", "link the changes into your targets")
+	}
+	ui.Next(append(next, uc.upstreamNext()...)...)
+
+	var errs []error
+	if upstreamErr != nil {
+		errs = append(errs, upstreamErr)
+	}
+	if result.securityFailed > 0 {
+		errs = append(errs, fmt.Errorf("%s blocked by security audit", plural(result.securityFailed, "update")))
+	}
+	if len(statusFailedEntries) > 0 {
+		errs = append(errs, fmt.Errorf("%d repo(s) failed to check git status", len(statusFailedEntries)))
+	}
+	if len(offBranchEntries) > 0 {
+		errs = append(errs, fmt.Errorf("%s not updated: not on the tracked branch", plural(len(offBranchEntries), "tracked repo")))
+	}
+	if len(linkRefusedEntries) > 0 {
+		errs = append(errs, fmt.Errorf("%d repo(s) refused: links outside the repository", len(linkRefusedEntries)))
+	}
+	if len(notMergedEntries) > 0 {
+		errs = append(errs, fmt.Errorf("%s could not be merged", plural(len(notMergedEntries), "skill")))
+	}
+	return result, errors.Join(errs...)
+}
+
+func handleGroupedBatchProgress(progressBar *ui.ProgressBar, line string) bool {
+	if !strings.HasPrefix(line, install.BatchUpdateProgressPrefix) {
+		return false
+	}
+	payload := strings.TrimSpace(strings.TrimPrefix(line, install.BatchUpdateProgressPrefix))
+	if payload == "" {
+		progressBar.UpdateTitle("Updating skills")
+		progressBar.Increment()
+		return true
+	}
+
+	parts := strings.SplitN(payload, " ", 2)
+	if len(parts) == 2 && strings.TrimSpace(parts[1]) != "" {
+		progressBar.UpdateTitle(fmt.Sprintf("Updating %s", strings.TrimSpace(parts[1])))
+	} else {
+		progressBar.UpdateTitle("Updating skills")
+	}
+	progressBar.Increment()
+	return true
+}
+
+// isStaleError returns true if the error indicates a skill path was deleted
+// from the upstream repository.
+func isStaleError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "not found in repository") ||
+		strings.Contains(msg, "does not exist in repository")
+}
+
+// pruneSkill moves a stale skill to the trash directory.
+func pruneSkill(skillPath, name string, uc *updateContext) error {
+	var trashDir string
+	if uc.isProject() {
+		trashDir = trash.ProjectTrashDir(uc.projectRoot)
+	} else {
+		trashDir = trash.TrashDir()
+	}
+	if err := sourcefs.CheckMoveOut(uc.sourcePath, skillPath, uc.follow); err != nil {
+		return err
+	}
+	_, err := trash.MoveToTrash(skillPath, name, trashDir)
+	return err
+}
+
+// pruneRegistry removes pruned skill entries from the metadata store.
+func pruneRegistry(prunedNames []string, uc *updateContext) {
+	store, err := install.LoadMetadata(uc.sourcePath)
+	if err != nil {
+		return
+	}
+
+	changed := false
+	for _, name := range prunedNames {
+		if store.Has(name) {
+			store.Remove(name)
+			changed = true
+		}
+	}
+
+	if uc.isProject() {
+		// The config must not keep declaring a skill its source no longer has.
+		if cfg, cfgErr := config.LoadProject(uc.projectRoot); cfgErr != nil {
+			ui.Warning("Failed to update the project config after prune: %v", cfgErr)
+		} else if forgetErr := config.ForgetProjectSkills(uc.projectRoot, cfg, prunedNames); forgetErr != nil {
+			ui.Warning("Failed to update the project config after prune: %v", forgetErr)
+		}
+	}
+
+	if changed {
+		if saveErr := store.Save(uc.sourcePath); saveErr != nil {
+			ui.Warning("Failed to update metadata after prune: %v", saveErr)
+		}
+	}
+}
+
+// fetchFailedEntry describes a repo group that could not be fetched. A stored
+// HTTPS repo URL can carry a token as userinfo or in its query, and git's error
+// text echoes the URL, so both are redacted before they reach the terminal.
+func fetchFailedEntry(repoURL string, err error) batchBlockedEntry {
+	name, redact := install.RedactRepoURL(repoURL)
+	return batchBlockedEntry{name: name, errMsg: redact.Replace(err.Error())}
+}

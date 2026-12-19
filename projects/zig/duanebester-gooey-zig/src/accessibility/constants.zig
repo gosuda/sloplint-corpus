@@ -1,0 +1,1 @@
+pub const SCREEN_READER_CHECK_INTERVAL: u32 = 60;

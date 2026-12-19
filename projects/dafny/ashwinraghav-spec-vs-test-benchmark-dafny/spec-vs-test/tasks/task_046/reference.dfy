@@ -1,0 +1,21 @@
+ghost function Pow2Mod(n: nat, p: int): int
+  requires p >= 1
+{
+  if n == 0 then 1 else (2 * Pow2Mod(n - 1, p)) % p
+}
+
+method Modp(n: nat, p: int) returns (r: int)
+  requires p >= 1
+  ensures r == Pow2Mod(n, p)
+{
+  var ret := 1;
+  var i := 0;
+  while i < n
+    invariant 0 <= i <= n
+    invariant ret == Pow2Mod(i, p)
+  {
+    ret := (2 * ret) % p;
+    i := i + 1;
+  }
+  return ret;
+}

@@ -1,0 +1,917 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"k8s.io/apimachinery/pkg/util/validation"
+
+	"github.com/skyhook-io/radar/internal/argocd"
+	"github.com/skyhook-io/radar/internal/auth"
+	"github.com/skyhook-io/radar/internal/config"
+	"github.com/skyhook-io/radar/internal/connectionruntime"
+	"github.com/skyhook-io/radar/internal/connections"
+	"github.com/skyhook-io/radar/internal/errorlog"
+	"github.com/skyhook-io/radar/internal/helm"
+	"github.com/skyhook-io/radar/internal/investigationrefs"
+	"github.com/skyhook-io/radar/internal/k8s"
+	mcppkg "github.com/skyhook-io/radar/internal/mcp"
+	internalopencost "github.com/skyhook-io/radar/internal/opencost"
+	"github.com/skyhook-io/radar/internal/openobserve"
+	"github.com/skyhook-io/radar/internal/portforward"
+	"github.com/skyhook-io/radar/internal/server"
+	"github.com/skyhook-io/radar/internal/settings"
+	"github.com/skyhook-io/radar/internal/static"
+	"github.com/skyhook-io/radar/internal/timeline"
+	versionpkg "github.com/skyhook-io/radar/internal/version"
+	"github.com/skyhook-io/radar/pkg/argoapi"
+	"github.com/skyhook-io/radar/pkg/prom"
+)
+
+var clusterConnectionProbe = k8s.TestClusterConnection
+
+// Replaced in tests to observe when boot starts subsystem init.
+var initSubsystems = (*k8s.Connection).InitSubsystems
+
+// AppConfig holds all parsed configuration for the Radar application.
+type AppConfig struct {
+	Kubeconfig     string
+	KubeconfigDirs []string
+	// Zero value is the deliberate one: an entrypoint that never sets this
+	// starts on the kubeconfig's current-context. Only cmd/desktop opts in.
+	RestoreLastDesktopContext   bool
+	Namespace                   string
+	Namespaces                  []string
+	RBACNamespaces              []string
+	Port                        int
+	PortFallback                bool // Port is a preference, not a requirement (Desktop's remembered port)
+	ListenAddress               string
+	ShowRemoteAccessHint        bool
+	BasePath                    string
+	TrustedOrigins              []string
+	AllowedHosts                []string
+	NoBrowser                   bool
+	Browser                     string
+	DevMode                     bool
+	EnablePprof                 *bool
+	HistoryLimit                int
+	DebugEvents                 bool
+	FakeInCluster               bool
+	RemoteCluster               bool // --remote-cluster: Kubeconfig names a cluster this pod is not part of
+	DisableHelmWrite            bool
+	DisableExec                 bool
+	DisableSelfUpgrade          bool
+	SecretAccess                k8s.SecretAccess
+	DisableAutoPortForward      bool
+	DisableLocalTerminal        bool
+	PodShellDefault             string
+	DebugImage                  string
+	ReachabilityImage           string
+	ListPageSize                int64
+	NamespaceScope              bool
+	TimelineStorage             string
+	TimelineDBPath              string
+	TimelinePostgresDSN         string
+	TimelineRetention           time.Duration
+	TimelineMaxSizeBytes        int64
+	PrometheusURL               string
+	OpenCostCurrency            string
+	OpenCostFlagSet             bool
+	CostSource                  string
+	KubecostURL                 string
+	KubecostAPIKey              string
+	KubecostAPIKeyContext       string
+	KubecostClusterID           string
+	KubecostClusterIDContext    string
+	PrometheusHeaders           map[string]string
+	PrometheusHeadersFromEnv    map[string]string
+	PrometheusURLFlag           bool
+	PrometheusHeaderFlags       bool
+	PrometheusLiteralHeaderFlag bool
+	PrometheusEnvHeaderFlag     bool
+	PrometheusSavedURL          string
+	LocalConnections            *connections.Resolver
+	IntegrationRuntime          *connectionruntime.Runtime
+	recordLastContext           func(string)
+	operatorSettingsLoaded      bool
+	BeylaJobSelector            string
+	WorkloadMetricsScope        prom.WorkloadMetricsScope
+	Version                     string
+	MCPReadOnly                 bool
+	MCPEnabled                  bool
+	MCPExecTools                bool // register exec_pod (--mcp-exec-tools)
+	MCPHTTPTools                bool // register curl_service (--mcp-http-tools)
+	MCPOAuthEnabled             bool
+	AIHistory                   bool   // persist AI investigations across restarts
+	AIHistoryDBPath             string // "" = ~/.radar/ai-runs.db
+	AuthConfig                  auth.Config
+	HubAPIURL                   string // Hub API origin override ("" = hosted default)
+	HubAppURL                   string // Hub frontend origin override ("" = derived)
+	CloudTunnelConfigured       bool   // --cloud-url was set on this process
+	JoinedHubOrigin             string // origin of the Hub this process joins in Cloud mode ("" = none)
+	HubAppURLExplicit           bool   // RADAR_HUB_APP_URL was set, so HubAppURL is the browser address to use
+}
+
+// SetGlobals applies debug/test flags to global state.
+func SetGlobals(cfg AppConfig) {
+	mcppkg.SetExecToolsEnabled(cfg.MCPEnabled && cfg.MCPExecTools && !cfg.DisableExec && !cfg.MCPReadOnly)
+	k8s.DebugEvents = cfg.DebugEvents
+	k8s.TimingLogs = cfg.DevMode
+	// Init-only write, before any goroutine reads it; later reads happen under
+	// clientMu and assume no concurrent mutation.
+	k8s.ForceInCluster = cfg.FakeInCluster
+	mcppkg.SetHTTPToolsEnabled(cfg.MCPEnabled && cfg.MCPHTTPTools && !cfg.MCPReadOnly && k8s.IsInCluster())
+	k8s.ForceDisableHelmWrite = cfg.DisableHelmWrite
+	k8s.ForceDisableExec = cfg.DisableExec
+	// In remote cluster mode Radar's own Deployment is not in the cluster it
+	// reads, so an upgrade would patch the wrong cluster.
+	k8s.ForceDisableSelfUpgrade = cfg.DisableSelfUpgrade || cfg.RemoteCluster
+	k8s.ForceDisableSecretCollection = cfg.SecretAccess == k8s.SecretAccessNone
+	if k8s.ForceDisableSecretCollection {
+		log.Printf("[secrets] --secret-access=none: Radar does not read Secrets with its own identities")
+	}
+	k8s.ManualSecretAccess = cfg.SecretAccess == k8s.SecretAccessManual
+	if k8s.ManualSecretAccess {
+		log.Printf("[secrets] --secret-access=manual: Radar reads Secrets only where a cluster admin granted its ServiceAccount access")
+		k8s.StartManualSecretWatch()
+	}
+	mcppkg.SetAuthEnabled(cfg.AuthConfig.Enabled())
+	portforward.SetAutoDisabled(cfg.DisableAutoPortForward)
+	if cfg.DisableAutoPortForward {
+		log.Printf("[portforward] Automatic port-forwarding is turned off: metrics, traffic, cost, Argo CD and Agent Substrate will not open port-forwards")
+	}
+	k8s.ForceDisableLocalTerminal = cfg.DisableLocalTerminal
+	k8s.ListPageSize = cfg.ListPageSize
+	k8s.ForceNamespaceScope = cfg.NamespaceScope
+	server.DefaultPodShellCommand = cfg.PodShellDefault
+	versionpkg.SetCurrent(cfg.Version)
+}
+
+// NamespaceFanoutError reports a --namespaces list that, with the kubeconfig
+// context namespace, names more namespaces than the probe candidate cap. Each
+// entrypoint words the fix for its own settings: the CLI prints Error(),
+// Desktop points at config.json.
+type NamespaceFanoutError struct {
+	Listed int
+	// ContextNamespace is the kubeconfig context namespace when it is not in
+	// the list and so takes a cap slot of its own; empty otherwise.
+	ContextNamespace string
+	Cap              int
+}
+
+// Candidates is how many namespaces Radar would check: the cap value that fits.
+func (e *NamespaceFanoutError) Candidates() int {
+	if e.ContextNamespace != "" {
+		return e.Listed + 1
+	}
+	return e.Listed
+}
+
+func (e *NamespaceFanoutError) Error() string {
+	if e.ContextNamespace == "" {
+		return fmt.Sprintf("--namespaces lists %d namespaces but the RBAC probe fanout cap is %d; raise --max-scope-candidates (or RADAR_MAX_SCOPE_CANDIDATES) to cover all of them", e.Listed, e.Cap)
+	}
+	return fmt.Sprintf("--namespaces lists %d namespaces and the kubeconfig context namespace %q adds one more probe candidate, exceeding the fanout cap of %d; raise --max-scope-candidates or include the context namespace in the list", e.Listed, e.ContextNamespace, e.Cap)
+}
+
+// CheckNamespaceCount is the CLI's startup check of a --namespaces list
+// against the probe cap, before the kubeconfig is read.
+func CheckNamespaceCount(namespaces []string, maxCandidates int) error {
+	if len(namespaces) > maxCandidates {
+		return &NamespaceFanoutError{Listed: len(namespaces), Cap: maxCandidates}
+	}
+	return nil
+}
+
+// validateNamespaceFanout rejects a --namespaces list that cannot fully fit
+// in the probe candidate cap. The kubeconfig context namespace is prepended
+// to the candidates, so a distinct one occupies a cap slot the flag-time
+// length check could not account for (kubeconfig wasn't parsed yet). Failing
+// here beats silently dropping the last configured namespace from probing.
+func validateNamespaceFanout(namespaces []string, ctxNs string, maxCandidates int) error {
+	slots := len(namespaces)
+	distinctCtx := ""
+	if ctxNs != "" && !slices.Contains(namespaces, ctxNs) {
+		slots++
+		distinctCtx = ctxNs
+	}
+	if slots > maxCandidates {
+		return &NamespaceFanoutError{Listed: len(namespaces), ContextNamespace: distinctCtx, Cap: maxCandidates}
+	}
+	return nil
+}
+
+// InitializeK8s creates and configures the Kubernetes client.
+func InitializeK8s(cfg AppConfig) error {
+	preferredContext, err := startupContextPreference(cfg)
+	if err != nil {
+		log.Printf("[context] failed to read the remembered Desktop context: %v", err)
+		errorlog.Record("k8s-init", "warning",
+			"could not read the Desktop cluster memory from local settings. Starting on the kubeconfig's current-context instead; check ~/.radar/settings.json.")
+	}
+	err = k8s.Initialize(k8s.InitOptions{
+		KubeconfigPath:   cfg.Kubeconfig,
+		KubeconfigDirs:   cfg.KubeconfigDirs,
+		PreferredContext: preferredContext,
+		RemoteCluster:    cfg.RemoteCluster,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to initialize K8s client: %w", err)
+	}
+	if cfg.RemoteCluster {
+		log.Printf("[k8s] Remote cluster mode: reading %q only through its API server. Service addresses, the local terminal, port-forward listeners and context switching are off", k8s.GetContextName())
+	}
+
+	if len(cfg.RBACNamespaces) > 0 {
+		k8s.SetRBACNamespaces(cfg.RBACNamespaces)
+		probed := slices.DeleteFunc(slices.Concat([]string{k8s.GetContextNamespace()}, cfg.Namespaces, cfg.RBACNamespaces), func(ns string) bool { return ns == "" })
+		slices.Sort(probed)
+		if probed = slices.Compact(probed); len(probed) > k8s.MaxScopeCandidates {
+			return fmt.Errorf("--rbac-namespaces with the context namespace and --namespaces gives %d namespaces to probe, over the fanout cap of %d; raise --max-scope-candidates", len(probed), k8s.MaxScopeCandidates)
+		}
+		if _, source := k8s.GetAccessibleNamespacesWithSource(context.Background()); source == k8s.NamespaceListCluster {
+			log.Printf("[k8s] --rbac-namespaces is set, but this ServiceAccount can list namespaces cluster-wide, so Radar is not limited to %v. Remove the cluster-wide grant to limit it.", cfg.RBACNamespaces)
+		}
+	}
+	if len(cfg.Namespaces) > 0 {
+		k8s.SetFallbackNamespaces(cfg.Namespaces)
+		if err := validateNamespaceFanout(cfg.Namespaces, k8s.GetContextNamespace(), k8s.MaxScopeCandidates); err != nil {
+			return err
+		}
+	} else if cfg.Namespace != "" {
+		k8s.SetFallbackNamespace(cfg.Namespace)
+	}
+	configureNamespaceScopePreferenceResolver(cfg)
+	if cfg.NamespaceScope {
+		if err := validateNamespaceScopeTarget(k8s.GetNamespaceScopeTarget()); err != nil {
+			return err
+		}
+	}
+
+	k8s.SetConnectionStatus(k8s.ConnectionStatus{
+		State:       k8s.StateConnecting,
+		Context:     k8s.GetContextName(),
+		ProgressMsg: "Starting server...",
+	})
+
+	return nil
+}
+
+// validateNamespaceScopeTarget enforces that --namespace-scope resolves to
+// exactly one valid namespace. Multiple namespaces (e.g. --namespace=a,b) are
+// not supported yet — the informer cache pins to a single namespace — so reject
+// them at startup with a clear message instead of silently caching an invalid one.
+func validateNamespaceScopeTarget(target string) error {
+	if target == "" {
+		return fmt.Errorf("--namespace-scope requires --namespace or a namespace on the current kubeconfig context")
+	}
+	if errs := validation.IsDNS1123Label(target); len(errs) > 0 {
+		return fmt.Errorf("--namespace-scope supports a single namespace; %q is not a valid namespace name (multiple namespaces are not supported yet): %s", target, strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func configureNamespaceScopePreferenceResolver(cfg AppConfig) {
+	k8s.SetNamespaceScopePreferenceResolver(nil)
+	if !cfg.NamespaceScope || cfg.AuthConfig.Enabled() {
+		return
+	}
+	// Resolve the scoped namespace from the local per-context pick. Registered
+	// even when --namespace is set, so a UI rescope (which persists its pick)
+	// survives a reconnect / context switch instead of snapping back.
+	k8s.SetNamespaceScopePreferenceResolver(func(ctxName string) (string, bool) {
+		activeNamespaces := settings.Load().ActiveNamespaces
+		if len(activeNamespaces[ctxName]) == 1 && activeNamespaces[ctxName][0] != "" {
+			return activeNamespaces[ctxName][0], true
+		}
+		return "", false
+	})
+	// Treat an explicit --namespace like a UI pick of that namespace: seed it as
+	// this run's authoritative starting scope (overwriting a stale pick from a
+	// previous run). A later UI rescope overwrites it, and that rescope is what
+	// then survives reconnects.
+	if cfg.Namespace != "" {
+		seedNamespaceScopePick(k8s.GetContextName(), cfg.Namespace)
+	}
+	k8s.RestoreNamespaceScopePreference(k8s.GetContextName())
+}
+
+// seedNamespaceScopePick persists ns as the single active namespace for ctxName,
+// mirroring what a UI namespace pick stores. No-op on an empty context name.
+func seedNamespaceScopePick(ctxName, ns string) {
+	if ctxName == "" {
+		return
+	}
+	if _, err := settings.Update(func(st *settings.Settings) {
+		if st.ActiveNamespaces == nil {
+			st.ActiveNamespaces = map[string][]string{}
+		}
+		st.ActiveNamespaces[ctxName] = []string{ns}
+	}); err != nil {
+		log.Printf("[namespace] failed to seed namespace pick for context %q: %v", ctxName, err)
+	}
+}
+
+// BuildTimelineStoreConfig creates the timeline store configuration from app config.
+func BuildTimelineStoreConfig(cfg AppConfig) (timeline.StoreConfig, error) {
+	storeCfg := timeline.StoreConfig{
+		Type:    timeline.StoreTypeMemory,
+		MaxSize: cfg.HistoryLimit,
+	}
+
+	switch cfg.TimelineStorage {
+	case "", "memory":
+		return storeCfg, nil
+	case "sqlite":
+		storeCfg.Type = timeline.StoreTypeSQLite
+		dbPath := cfg.TimelineDBPath
+		if dbPath == "" {
+			homeDir, _ := os.UserHomeDir()
+			dbPath = filepath.Join(homeDir, ".radar", "timeline.db")
+		}
+		storeCfg.Path = dbPath
+		storeCfg.RetentionAge = cfg.TimelineRetention
+		storeCfg.MaxStorageBytes = cfg.TimelineMaxSizeBytes
+		return storeCfg, nil
+	case "postgres":
+		if cfg.TimelinePostgresDSN == "" {
+			return timeline.StoreConfig{}, fmt.Errorf("PostgreSQL timeline storage requires a DSN")
+		}
+		storeCfg.Type = timeline.StoreTypePostgres
+		storeCfg.DSN = cfg.TimelinePostgresDSN
+		storeCfg.RetentionAge = cfg.TimelineRetention
+		return storeCfg, nil
+	default:
+		return timeline.StoreConfig{}, fmt.Errorf("unknown timeline storage %q", cfg.TimelineStorage)
+	}
+}
+
+func validateStartupWorkloadMetricsScope(scope prom.WorkloadMetricsScope) error {
+	if !scope.SingleCluster && len(scope.ClusterLabels) == 0 {
+		return nil
+	}
+	_, err := scope.Matchers()
+	return err
+}
+
+// RegisterCallbacks configures Helm repositories, timeline hooks and the integration builder.
+// Call it before InitializeCluster and pass the returned config to CreateServer.
+func RegisterCallbacks(cfg AppConfig, timelineStoreCfg timeline.StoreConfig) AppConfig {
+	var err error
+	cfg, err = preparePrometheusConfiguration(cfg)
+	if err != nil {
+		log.Fatalf("Invalid startup configuration: %v", err)
+	}
+	helm.Initialize(connectionruntime.HelmMemoFor)
+	if k8s.RunsAsServer() && config.Load().OpenObserve != nil {
+		log.Print(openobserve.IgnoredInClusterMessage)
+	}
+
+	cfg.recordLastContext = RegisterLastContextMemory(cfg)
+
+	k8s.RegisterTimelineInit(func(binding *timeline.StoreBinding) error {
+		if err := binding.InitStore(timelineStoreCfg); err != nil {
+			log.Printf("Warning: timeline init failed, continuing degraded: %v", err)
+		}
+		return nil
+	})
+
+	if cfg.PrometheusURL != "" {
+		if err := validateStartupPrometheusURL(cfg.PrometheusURL); err != nil {
+			log.Fatalf("Invalid --prometheus-url: %v", err)
+		}
+	}
+	if err := validateStartupWorkloadMetricsScope(cfg.WorkloadMetricsScope); err != nil {
+		log.Fatalf("Invalid workload metrics scope: %v", err)
+	}
+	startup := connectionruntime.Settings{
+		Metrics:  prom.Connection{URL: cfg.PrometheusURL, Headers: cfg.PrometheusHeaders},
+		Currency: cfg.OpenCostCurrency, Scope: cfg.WorkloadMetricsScope, BeylaSelector: cfg.BeylaJobSelector,
+	}
+	if cfg.LocalConnections == nil {
+		cfg = persistKubecostContextBindings(cfg)
+		startup.Cost, startup.CostEnv, startup.CostError = internalopencost.ResolveEnvironmentConfig(internalopencost.ManagerConfig{
+			Source: internalopencost.Source(cfg.CostSource), URL: cfg.KubecostURL,
+			APIKey: cfg.KubecostAPIKey, APIKeyContext: cfg.KubecostAPIKeyContext,
+			ClusterID: cfg.KubecostClusterID, ClusterIDContext: cfg.KubecostClusterIDContext,
+		})
+		startup.ArgoCD, startup.ArgoEnv, startup.ArgoError = argocd.EnvironmentConfiguration()
+		if startup.ArgoError != nil {
+			log.Printf("[argocd] ERROR: ignoring the environment Argo CD config: %v", startup.ArgoError)
+		}
+		if !startup.ArgoEnv {
+			file := config.Load()
+			startup.ArgoCD = argoapi.Connection{URL: file.ArgoCDURL, Token: file.ArgoCDToken, InsecureTLS: file.ArgoCDInsecureTLS}
+			startup.ArgoTokenContext, startup.ArgoTokenBinding = file.ArgoCDTokenContext, file.ArgoCDTokenBinding
+		}
+	}
+	cfg.IntegrationRuntime = connectionruntime.New(cfg.LocalConnections, startup)
+	k8s.RegisterIntegrationBuilder(cfg.IntegrationRuntime.Build)
+	return cfg
+}
+
+func persistKubecostContextBindings(cfg AppConfig) AppConfig {
+	contextName := strings.TrimSpace(k8s.GetContextName())
+	if contextName == "" {
+		return cfg
+	}
+	stored := config.Load()
+	bindAPIKey := strings.TrimSpace(cfg.KubecostURL) == "" && cfg.KubecostAPIKey != "" && strings.TrimSpace(cfg.KubecostAPIKeyContext) == "" &&
+		strings.TrimSpace(stored.KubecostURL) == "" && stored.KubecostAPIKey == cfg.KubecostAPIKey && strings.TrimSpace(stored.KubecostAPIKeyContext) == ""
+	bindClusterID := strings.TrimSpace(cfg.KubecostClusterID) != "" && strings.TrimSpace(cfg.KubecostClusterIDContext) == "" &&
+		stored.KubecostClusterID == cfg.KubecostClusterID && strings.TrimSpace(stored.KubecostClusterIDContext) == ""
+	if !bindAPIKey && !bindClusterID {
+		return cfg
+	}
+	updated, err := config.Update(func(c *config.Config) {
+		if bindAPIKey && strings.TrimSpace(c.KubecostURL) == "" && c.KubecostAPIKey == cfg.KubecostAPIKey && strings.TrimSpace(c.KubecostAPIKeyContext) == "" {
+			c.KubecostAPIKeyContext = contextName
+		}
+		if bindClusterID && c.KubecostClusterID == cfg.KubecostClusterID && strings.TrimSpace(c.KubecostClusterIDContext) == "" {
+			c.KubecostClusterIDContext = contextName
+		}
+	})
+	if err != nil {
+		log.Printf("[opencost] Failed to persist Kubecost context binding: %v", err)
+		return cfg
+	}
+	if updated.KubecostAPIKey == cfg.KubecostAPIKey && strings.TrimSpace(updated.KubecostURL) == strings.TrimSpace(cfg.KubecostURL) {
+		cfg.KubecostAPIKeyContext = updated.KubecostAPIKeyContext
+	}
+	if updated.KubecostClusterID == cfg.KubecostClusterID {
+		cfg.KubecostClusterIDContext = updated.KubecostClusterIDContext
+	}
+	return cfg
+}
+
+// CreateServer creates the HTTP server with the given configuration.
+func CreateServer(cfg AppConfig) *server.Server {
+	if !cfg.operatorSettingsLoaded {
+		if err := loadOperatorSettings(cfg); err != nil {
+			log.Fatalf("Invalid operator settings: %v", err)
+		}
+	}
+	restoreLastDesktopContext := remembersLastContext(cfg)
+	costSource := cfg.CostSource
+	kubecostURL := cfg.KubecostURL
+	kubecostAPIKey := cfg.KubecostAPIKey
+	kubecostAPIKeyContext := cfg.KubecostAPIKeyContext
+	kubecostClusterID := cfg.KubecostClusterID
+	kubecostClusterIDContext := cfg.KubecostClusterIDContext
+	if cfg.IntegrationRuntime != nil && cfg.IntegrationRuntime.Settings().CostEnv {
+		costConfig := cfg.IntegrationRuntime.Settings().Cost
+		costSource = string(costConfig.Source)
+		kubecostURL = costConfig.URL
+		kubecostAPIKey = costConfig.APIKey
+		kubecostAPIKeyContext = costConfig.APIKeyContext
+		kubecostClusterID = costConfig.ClusterID
+		kubecostClusterIDContext = costConfig.ClusterIDContext
+	}
+	effectiveCfg := &config.Config{
+		Kubeconfig:                cfg.Kubeconfig,
+		KubeconfigDirs:            cfg.KubeconfigDirs,
+		Namespace:                 cfg.Namespace,
+		Namespaces:                cfg.Namespaces,
+		Port:                      cfg.Port,
+		NoBrowser:                 cfg.NoBrowser,
+		Browser:                   cfg.Browser,
+		TimelineStorage:           cfg.TimelineStorage,
+		TimelineDBPath:            cfg.TimelineDBPath,
+		TimelineMaxSize:           fmt.Sprintf("%d", cfg.TimelineMaxSizeBytes),
+		HistoryLimit:              cfg.HistoryLimit,
+		PrometheusURL:             cfg.PrometheusURL,
+		OpenCostCurrency:          cfg.OpenCostCurrency,
+		CostSource:                costSource,
+		KubecostURL:               kubecostURL,
+		KubecostAPIKey:            kubecostAPIKey,
+		KubecostAPIKeyContext:     kubecostAPIKeyContext,
+		KubecostClusterID:         kubecostClusterID,
+		KubecostClusterIDContext:  kubecostClusterIDContext,
+		PrometheusHeaders:         cfg.PrometheusHeaders,
+		PrometheusHeadersFromEnv:  cfg.PrometheusHeadersFromEnv,
+		DebugImage:                cfg.DebugImage,
+		ReachabilityImage:         cfg.ReachabilityImage,
+		MCP:                       &cfg.MCPEnabled,
+		MCPReadOnly:               &cfg.MCPReadOnly,
+		MCPExecTools:              &cfg.MCPExecTools,
+		MCPHTTPTools:              &cfg.MCPHTTPTools,
+		RestoreLastDesktopContext: &restoreLastDesktopContext,
+	}
+
+	serverCfg := server.Config{
+		Port:                  cfg.Port,
+		PortFallback:          cfg.PortFallback,
+		ListenAddress:         cfg.ListenAddress,
+		BasePath:              cfg.BasePath,
+		TrustedOrigins:        cfg.TrustedOrigins,
+		AllowedHosts:          cfg.AllowedHosts,
+		StartupLog:            true,
+		RemoteAccessHint:      cfg.ShowRemoteAccessHint,
+		DevMode:               cfg.DevMode,
+		EnablePprof:           cfg.EnablePprof,
+		StaticFS:              static.FS,
+		StaticRoot:            "dist",
+		EffectiveConfig:       effectiveCfg,
+		PrometheusURLFlag:     cfg.PrometheusURLFlag,
+		PrometheusHeaderFlags: cfg.PrometheusHeaderFlags,
+		LocalConnections:      cfg.LocalConnections,
+		IntegrationRuntime:    cfg.IntegrationRuntime,
+		RecordLastContext:     cfg.recordLastContext,
+		OpenCostCurrency:      cfg.OpenCostCurrency,
+		OpenCostManaged:       cfg.OpenCostFlagSet,
+		DiagConfig: &server.DiagConfig{
+			Port:                 cfg.Port,
+			DevMode:              cfg.DevMode,
+			Namespace:            cfg.Namespace,
+			TimelineStorage:      cfg.TimelineStorage,
+			HistoryLimit:         cfg.HistoryLimit,
+			DebugEvents:          cfg.DebugEvents,
+			MCPEnabled:           cfg.MCPEnabled,
+			MCPReadOnly:          cfg.MCPEnabled && cfg.MCPReadOnly,
+			OpenCostCurrency:     cfg.OpenCostCurrency,
+			HasPrometheusURL:     cfg.PrometheusURL != "",
+			HasPrometheusHeaders: len(cfg.PrometheusHeaders) > 0,
+		},
+		AuthConfig:      cfg.AuthConfig,
+		MCPOAuthEnabled: cfg.MCPOAuthEnabled,
+		CloudConnect: server.CloudConnectConfig{
+			HubAPIURL:             cfg.HubAPIURL,
+			HubAppURL:             cfg.HubAppURL,
+			Kubeconfig:            cfg.Kubeconfig,
+			CloudTunnelConfigured: cfg.CloudTunnelConfigured,
+			JoinedHubOrigin:       cfg.JoinedHubOrigin,
+			HubAppURLExplicit:     cfg.HubAppURLExplicit,
+		},
+	}
+
+	// AI-history DB path: resolved here (like the timeline DB) so the server
+	// only sees a ready-to-open path. Only meaningful where the AI engine can
+	// actually enable (no-auth + MCP mounted) — the server checks that gate.
+	if cfg.AIHistory {
+		dbPath := cfg.AIHistoryDBPath
+		if dbPath == "" {
+			homeDir, _ := os.UserHomeDir()
+			dbPath = filepath.Join(homeDir, ".radar", "ai-runs.db")
+		}
+		serverCfg.AIHistoryDB = dbPath
+	}
+
+	mcpExecTools := cfg.MCPEnabled && cfg.MCPExecTools && !cfg.DisableExec && !cfg.MCPReadOnly
+	effectiveCfg.MCPExecTools = &mcpExecTools
+	if cfg.MCPExecTools && !mcpExecTools {
+		log.Printf("[mcp] exec_pod opt-in suppressed (MCP enabled=%t, read-only=%t, disable-exec=%t)", cfg.MCPEnabled, cfg.MCPReadOnly, cfg.DisableExec)
+	}
+	mcppkg.SetExecToolsEnabled(mcpExecTools)
+	serverCfg.MCPExecTools = mcpExecTools
+	mcpHTTPTools := cfg.MCPEnabled && cfg.MCPHTTPTools && !cfg.MCPReadOnly && k8s.IsInCluster()
+	if cfg.MCPHTTPTools && !mcpHTTPTools {
+		log.Printf("[mcp] curl_service opt-in suppressed (MCP enabled=%t, read-only=%t, in-cluster=%t)", cfg.MCPEnabled, cfg.MCPReadOnly, k8s.IsInCluster())
+	}
+	effectiveCfg.MCPHTTPTools = &mcpHTTPTools
+	mcppkg.SetHTTPToolsEnabled(mcpHTTPTools)
+	serverCfg.MCPHTTPTools = mcpHTTPTools
+	if cfg.MCPEnabled {
+		// The same in-memory registry must back both ends of Radar's private
+		// evidence protocol: DiagnoseStream owns active turn scopes, while the MCP
+		// handler records exactly what Radar returned inside those scopes.
+		evidenceRefs := investigationrefs.NewRegistry()
+		serverCfg.InvestigationRefs = evidenceRefs
+		if !cfg.MCPReadOnly {
+			if !cfg.AuthConfig.Enabled() && !cfg.CloudTunnelConfigured {
+				serverCfg.MCPHandler = mcppkg.NewHandler()
+			} else {
+				serverCfg.MCPHandler = mcppkg.NewHandlerWithoutApplicationEvidence()
+			}
+			serverCfg.MCPApplyHandler = mcppkg.NewApplyHandler()
+		}
+		serverCfg.MCPReadOnlyHandler = mcppkg.NewReadOnlyHandler()
+		serverCfg.MCPInvestigationHandler = mcppkg.NewInvestigationHandler(evidenceRefs)
+	}
+
+	srv := server.New(serverCfg)
+	return srv
+}
+
+// InitializeCluster connects to the cluster and initializes all subsystems.
+// Progress is broadcast via SSE so the browser can show updates.
+// Callbacks must be registered via RegisterCallbacks before calling this.
+//
+// The /version connectivity check runs first, as a context switch does.
+// Subsystem init (discovery, RBAC checks, informers) starts only after it
+// passes: each of those calls runs the exec credential plugin, so starting
+// them alongside a failing check ran a broken or browser-based plugin dozens
+// of times at once.
+func InitializeCluster() {
+	log.Printf("── Kubernetes initialization · %s ─────────────────────────", k8s.SanitizeForLog(k8s.GetContextName()))
+
+	// Cancel any in-flight API calls from previous attempts (e.g., browser
+	// polling /api/capabilities with RBAC checks through a broken exec plugin).
+	operation, _ := k8s.CancelOngoingOperations()
+	build := k8s.Current()
+
+	clusterStart := time.Now()
+
+	k8s.SetConnectionStatusIfCurrent(operation, k8s.ConnectionStatus{
+		State:       k8s.StateConnecting,
+		Context:     k8s.GetContextName(),
+		ProgressMsg: "Testing cluster connectivity...",
+	})
+
+	// Derived from the operation context so a context switch or retry
+	// cancels this attempt immediately.
+	ctx, cancel := context.WithCancel(operation)
+	defer cancel()
+
+	// Exec credential plugins (EKS, GKE) may need 7-10s on first invocation
+	// to refresh SSO/OAuth tokens. Give them a longer deadline so the retry
+	// loop has room for two full attempts. Without exec auth, 10s is plenty
+	// for two 5s attempts.
+	versionDeadline := 10 * time.Second
+	if k8s.UsesExecAuth() {
+		versionDeadline = 25 * time.Second
+	}
+	versionCtx, versionCancel := context.WithTimeout(ctx, versionDeadline)
+	err := CheckClusterAccess(versionCtx)
+	versionCancel()
+	if err != nil {
+		errorType := k8s.ClassifyError(err)
+		// A plugin waiting on a sign-in nobody finished times out like a slow
+		// network. With the endpoint answering, it is the plugin: report it as
+		// a sign-in failure so the server's reconnect loop owns the retries
+		// instead of the page re-running the plugin on its own schedule.
+		if k8s.CurrentCredentialPluginStuck(ctx, err) {
+			errorType = "auth-plugin-stuck"
+		}
+		k8s.SetConnectionStatusIfCurrent(operation, k8s.ConnectionStatus{
+			State:     k8s.StateDisconnected,
+			Context:   k8s.GetContextName(),
+			Error:     err.Error(),
+			ErrorType: errorType,
+		})
+		log.Printf("[ops] InitializeCluster FAILED: %v (errorType=%s, %v elapsed)", err, errorType, time.Since(clusterStart))
+
+		build.Close()
+		return
+	}
+	k8s.LogTiming(" Cluster access check: %v", time.Since(clusterStart))
+
+	// Connectivity confirmed — kick off progress updates for remaining init
+	k8s.SetConnectionStatusIfCurrent(operation, k8s.ConnectionStatus{
+		State:       k8s.StateConnecting,
+		Context:     k8s.GetContextName(),
+		ProgressMsg: "Loading workloads...",
+	})
+
+	if err := initSubsystems(build, ctx, func(msg string) {
+		k8s.SetConnectionStatusIfCurrent(operation, k8s.ConnectionStatus{
+			State:       k8s.StateConnecting,
+			Context:     k8s.GetContextName(),
+			ProgressMsg: msg,
+		})
+	}); err != nil {
+		build.Close()
+		k8s.SetConnectionStatusIfCurrent(operation, k8s.ConnectionStatus{
+			State:     k8s.StateDisconnected,
+			Context:   k8s.GetContextName(),
+			Error:     err.Error(),
+			ErrorType: k8s.ClassifyError(err),
+		})
+		log.Printf("Warning: Subsystem init failed, starting in disconnected mode: %v", err)
+		return
+	}
+	k8s.LogTiming(" Total cluster init: %v", time.Since(clusterStart))
+
+	k8s.AdmitStartup(operation, build, k8s.ConnectionStatus{
+		State:       k8s.StateConnected,
+		Context:     build.ContextName(),
+		ClusterName: build.ClusterName(),
+	})
+}
+
+// mcpPortFileDisabled suppresses port-file writes AND removals — an ephemeral
+// instance (radar diagnose --standalone) must never clobber or delete the slot
+// a real long-running Radar owns.
+var mcpPortFileDisabled bool
+
+// DisableMCPPortFile makes Write/RemoveMCPPortFile no-ops for this process.
+func DisableMCPPortFile() { mcpPortFileDisabled = true }
+
+// Desktop and CLI installations share this file and can update independently.
+// Keep localhost discovery port-only unless a base path is needed; an explicit
+// host occupies line 3.
+func WriteMCPPortFile(address string, basePath string) {
+	path := mcpPortFilePath()
+	if path == "" || mcpPortFileDisabled {
+		return
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		log.Printf("[mcp] Invalid discovery address %q: %v", address, err)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		log.Printf("[mcp] Failed to create directory for port file: %v", err)
+		return
+	}
+	contents := fmt.Appendf(nil, "%s\n", port)
+	if basePath != "" || host != "localhost" {
+		contents = fmt.Appendf(contents, "%s\n", basePath)
+	}
+	if host != "localhost" {
+		contents = fmt.Appendf(contents, "%s\n", host)
+	}
+	if err := os.WriteFile(path, contents, 0o644); err != nil {
+		log.Printf("[mcp] Failed to write port file: %v", err)
+		return
+	}
+}
+
+// RemoveMCPPortFile removes the port discovery file on shutdown.
+func RemoveMCPPortFile() {
+	path := mcpPortFilePath()
+	if path == "" || mcpPortFileDisabled {
+		return
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		log.Printf("[mcp] Failed to remove port file %s: %v", path, err)
+	}
+}
+
+func mcpPortFilePath() string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		log.Printf("[mcp] Cannot determine home directory: %v (port file will not be written)", err)
+		return ""
+	}
+	return filepath.Join(homeDir, ".radar", "mcp-port")
+}
+
+// Shutdown performs graceful teardown of all subsystems and the HTTP server.
+func Shutdown(srv *server.Server) {
+	log.Println("Shutting down...")
+	RemoveMCPPortFile()
+	srv.StopInvestigations()
+	// Closed first, so nothing stopped below can admit a connection.
+	k8s.CloseConnectionAdmissions()
+	k8s.CancelOngoingOperations()
+	srv.Stop()
+	k8s.ResetAllSubsystems()
+	// A switch may still be closing the previous connection's timeline store;
+	// waiting here keeps the process from exiting mid-flush.
+	timeline.ResetStore()
+}
+
+// CheckClusterAccess verifies connectivity to the Kubernetes cluster.
+// The provided context controls the overall deadline — when it expires, the
+// check returns immediately even if the exec credential plugin (e.g., GKE,
+// EKS) is still blocking.
+//
+// Retries once after a 2-second pause to handle transient timeouts.
+// Deterministic errors (config, auth, RBAC, network, TLS) skip the retry —
+// retrying missing config, bad credentials, denied permissions, bad certs, or
+// unreachable hosts won't help. Timeout-shaped exec-auth failures are still
+// retryable because the first call may trigger a token refresh, with the cached
+// token ready by retry.
+func CheckClusterAccess(ctx context.Context) error {
+	execAuth := k8s.UsesExecAuth()
+
+	// Exec credential plugins (EKS aws, GKE gcloud) may need 7-10s on first
+	// invocation to refresh SSO/OAuth tokens. The standard 5s is too tight.
+	attemptTimeout := 5 * time.Second
+	if execAuth {
+		attemptTimeout = 10 * time.Second
+	}
+
+	var lastErr error
+	for attempt := range 2 {
+		if attempt > 0 {
+			// Don't retry errors that won't resolve on their own.
+			// Exception: exec auth timeouts are retryable — the first call
+			// triggers a token refresh, and the cached token is ready by retry.
+			errType := k8s.ClassifyError(lastErr)
+			if errType == "config" || errType == "auth" || errType == "auth-rejected" || errType == "rbac" || errType == "network" || errType == "tls" {
+				break
+			}
+			// Don't retry if the parent context is already done
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("failed to connect to cluster: %w", lastErr)
+			default:
+			}
+			log.Printf("Retrying cluster connectivity check...")
+			k8s.SetConnectionStatusIfCurrent(ctx, k8s.ConnectionStatus{
+				State:       k8s.StateConnecting,
+				Context:     k8s.GetContextName(),
+				ProgressMsg: "Retrying cluster connectivity...",
+			})
+			select {
+			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
+				return fmt.Errorf("failed to connect to cluster: %w", lastErr)
+			}
+		}
+
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		t := time.Now()
+		err := clusterConnectionProbe(attemptCtx)
+		cancel()
+
+		if err == nil {
+			k8s.LogTiming("   Cluster /version check (attempt %d): %v", attempt+1, time.Since(t))
+			return nil
+		}
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return fmt.Errorf("failed to connect to cluster: %w", lastErr)
+			}
+			return fmt.Errorf("failed to connect to cluster: %w", err)
+		}
+		log.Printf("Cluster connectivity check failed (attempt %d/2): %v (%v)", attempt+1, err, time.Since(t))
+		lastErr = err
+	}
+
+	return fmt.Errorf("failed to connect to cluster: %w", lastErr)
+}
+
+// ParseKubeconfigDirs splits a comma-separated directory string into a slice.
+func ParseKubeconfigDirs(dirs string) []string {
+	if dirs == "" {
+		return nil
+	}
+	var result []string
+	for dir := range strings.SplitSeq(dirs, ",") {
+		dir = strings.TrimSpace(dir)
+		if dir != "" {
+			result = append(result, dir)
+		}
+	}
+	return result
+}
+
+// ResolveKubeconfigSelection applies CLI-over-config precedence across the
+// kubeconfig source pair. Passing one non-empty flag replaces the saved source
+// pair; an explicit empty value clears only that member for compatibility.
+func ResolveKubeconfigSelection(kubeconfig, kubeconfigDirs string, kubeconfigSet, kubeconfigDirsSet bool) (string, []string) {
+	parsedDirs := ParseKubeconfigDirs(kubeconfigDirs)
+	if kubeconfigSet && !kubeconfigDirsSet {
+		if kubeconfig == "" {
+			return "", parsedDirs
+		}
+		return kubeconfig, nil
+	}
+	if kubeconfigDirsSet && !kubeconfigSet {
+		if len(parsedDirs) == 0 {
+			return kubeconfig, nil
+		}
+		return "", parsedDirs
+	}
+	return kubeconfig, parsedDirs
+}
+
+// ParseNamespaces splits a comma-separated namespace string into a de-duplicated
+// slice. Empty items are ignored so flags like "--namespaces a,,b" behave like
+// kubectl's comma-separated lists instead of creating an empty namespace pick.
+func ParseNamespaces(namespaces string) []string {
+	if namespaces == "" {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var result []string
+	for ns := range strings.SplitSeq(namespaces, ",") {
+		ns = strings.TrimSpace(ns)
+		if ns == "" {
+			continue
+		}
+		if _, ok := seen[ns]; ok {
+			continue
+		}
+		seen[ns] = struct{}{}
+		result = append(result, ns)
+	}
+	return result
+}
+
+// ResolveNamespaceSelection applies CLI/config precedence for --namespace and
+// --namespaces. Explicit flags win over config defaults; setting both flags
+// explicitly is ambiguous and returns an error.
+func ResolveNamespaceSelection(namespace, namespaces string, namespaceSet, namespacesSet bool) (string, []string, error) {
+	namespace = strings.TrimSpace(namespace)
+	parsedNamespaces := ParseNamespaces(namespaces)
+	if namespaceSet && namespacesSet && namespace != "" && len(parsedNamespaces) > 0 {
+		return "", nil, fmt.Errorf("--namespace and --namespaces are mutually exclusive")
+	}
+	if len(parsedNamespaces) > 0 && (namespacesSet || !namespaceSet) {
+		return "", parsedNamespaces, nil
+	}
+	if namespace == "" {
+		return "", nil, nil
+	}
+	return namespace, nil, nil
+}

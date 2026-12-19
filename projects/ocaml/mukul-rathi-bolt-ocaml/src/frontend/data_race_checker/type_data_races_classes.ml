@@ -1,0 +1,107 @@
+open Core
+open Type_data_races_expr
+open Type_capability_annotations
+open Type_subord_capabilities
+open Type_borrowing
+open Type_capability_constraints
+open Type_subtyping
+open Desugaring.Desugared_ast
+open Ast.Ast_types
+open Data_race_checker_env
+
+let type_capability_mode error_prefix (TCapability (mode, capability_name)) =
+  match mode with
+  | Linear | Read | Locked | ThreadLocal | Subordinate -> Ok ()
+  | ThreadSafe | Encapsulated ->
+      Error
+        (Error.of_string
+           (Fmt.str "%s Capability %s can't be assigned mode %s." error_prefix
+              (Capability_name.to_string capability_name)
+              (string_of_mode mode)))
+
+let type_field_defn class_name capabilities (TField (_, _, _, field_capabilities)) =
+  type_field_capability_annotations class_name capabilities field_capabilities
+
+(* check all fields in a capability have the same type *)
+let type_fields_capability_types fields error_prefix (TCapability (_, cap_name)) =
+  let capability_fields =
+    List.filter
+      ~f:(fun (TField (_, _, _, field_capabilities)) ->
+        List.exists
+          ~f:(fun field_capability -> field_capability = cap_name)
+          field_capabilities)
+      fields in
+  let field_types =
+    List.map ~f:(fun (TField (_, field_type, _, _)) -> field_type) capability_fields in
+  match field_types with
+  | []              -> Ok ()
+  | field_type :: _ ->
+      if List.for_all ~f:(fun fd_type -> field_type = fd_type) field_types then Ok ()
+      else
+        Error
+          (Error.of_string
+             (Fmt.str "%scapability %s should have fields of the same type@." error_prefix
+                (Capability_name.to_string cap_name)))
+
+let type_data_races_method_defn class_name class_defns function_defns ~ignore_data_races
+    (TMethod
+      (method_name, maybe_borrowed_ref_ret, ret_type, params, capabilities_used, body_expr))
+    =
+  let open Result in
+  let param_obj_var_capabilities =
+    params_to_obj_vars_and_capabilities class_defns params in
+  type_params_capability_annotations class_defns params
+  >>= fun () ->
+  let error_prefix =
+    Fmt.str "Potential data race in %s's method %s "
+      (Class_name.to_string class_name)
+      (Method_name.to_string method_name) in
+  type_function_reverse_borrowing class_defns error_prefix ret_type maybe_borrowed_ref_ret
+    body_expr
+  >>= fun () ->
+  type_subord_capabilities_method_prototype class_defns class_name method_name ret_type
+    param_obj_var_capabilities
+  >>= fun () ->
+  type_param_capability_constraints
+    ( (Var_name.of_string "this", class_name, capabilities_used)
+    :: param_obj_var_capabilities )
+    body_expr
+  |> fun param_constrained_body_expr ->
+  type_data_races_block_expr class_defns function_defns param_constrained_body_expr
+    ~ignore_data_races
+    ( (Var_name.of_string "this", class_name, capabilities_used)
+    :: param_obj_var_capabilities )
+  >>| fun data_race_checked_body_expr ->
+  TMethod
+    ( method_name
+    , maybe_borrowed_ref_ret
+    , ret_type
+    , params
+    , capabilities_used
+    , data_race_checked_body_expr )
+
+let type_data_races_class_defn class_defns function_defns ~ignore_data_races
+    (TClass (class_name, maybe_superclass, _, fields, method_defns) as curr_class_defn) =
+  let open Result in
+  get_class_capabilities class_name class_defns
+  |> fun capabilities ->
+  (* All type error strings for a particular class have same prefix *)
+  let error_prefix = Fmt.str "%s has a type error: " (Class_name.to_string class_name) in
+  Result.all_unit (List.map ~f:(type_capability_mode error_prefix) capabilities)
+  >>= fun () ->
+  type_subtyping class_defns curr_class_defn
+  >>= fun () ->
+  Result.all_unit
+    (List.map ~f:(type_fields_capability_types fields error_prefix) capabilities)
+  >>= fun () ->
+  Result.all (List.map ~f:(type_field_defn class_name capabilities) fields)
+  >>= fun _ ->
+  Result.all
+    (List.map
+       ~f:
+         (type_data_races_method_defn class_name class_defns function_defns
+            ~ignore_data_races)
+       method_defns)
+  >>| fun data_race_checked_method_defns ->
+  TClass
+    (class_name, maybe_superclass, capabilities, fields, data_race_checked_method_defns)

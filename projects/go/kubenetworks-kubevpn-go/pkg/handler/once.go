@@ -1,0 +1,109 @@
+package handler
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/kubectl/pkg/cmd/rollout"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+
+	"github.com/wencaiwulue/kubevpn/v2/pkg/cluster/manager"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
+)
+
+func Once(ctx context.Context, f cmdutil.Factory) error {
+	clientset, err := f.KubernetesClientSet()
+	if err != nil {
+		return err
+	}
+	namespace, err := util.GetNamespace(f)
+	if err != nil {
+		return err
+	}
+	err = labelNs(ctx, namespace, clientset)
+	if err != nil {
+		return err
+	}
+	err = genTLS(ctx, namespace, clientset)
+	if err != nil {
+		return err
+	}
+	err = restartDeploy(ctx, f)
+	if err != nil {
+		return err
+	}
+	err = getCIDR(ctx, f)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+func labelNs(ctx context.Context, namespace string, clientset kubernetes.Interface) error {
+	plog.G(ctx).Infof("Labeling Namespace %s", namespace)
+	ns, err := clientset.CoreV1().Namespaces().Get(ctx, namespace, metav1.GetOptions{})
+	if err != nil {
+		plog.G(ctx).Errorf("Failed to get namespace: %v", err)
+		return err
+	}
+	if ns.Labels == nil {
+		ns.Labels = map[string]string{}
+	}
+	if ns.Labels["ns"] == namespace {
+		plog.G(ctx).Infof("Namespace %s already labeled", namespace)
+		return nil
+	}
+	ns.Labels["ns"] = namespace
+	_, err = clientset.CoreV1().Namespaces().Update(ctx, ns, metav1.UpdateOptions{})
+	if err != nil {
+		plog.G(ctx).Infof("Failed to label namespace: %v", err)
+		return err
+	}
+	return nil
+}
+
+func genTLS(ctx context.Context, namespace string, clientset kubernetes.Interface) error {
+	plog.G(ctx).Infof("Generating TLS for Namespace %s", namespace)
+	return manager.RotateTLS(ctx, clientset, namespace)
+}
+
+func restartDeploy(ctx context.Context, f cmdutil.Factory) error {
+	deployName := config.ConfigMapPodTrafficManager
+	plog.G(ctx).Infof("Restarting Deployment %s", deployName)
+	o := rollout.NewRolloutRestartOptions(genericiooptions.IOStreams{
+		In:     os.Stdin,
+		Out:    os.Stdout,
+		ErrOut: os.Stderr,
+	})
+	if err := o.Complete(f, nil, []string{fmt.Sprintf("deploy/%s", deployName)}); err != nil {
+		return err
+	}
+	if err := o.Validate(); err != nil {
+		return err
+	}
+	return o.RunRestart()
+}
+
+func getCIDR(ctx context.Context, factory cmdutil.Factory) error {
+	plog.G(ctx).Infof("Getting CIDR")
+	ds := &DataSession{
+		Image: config.Image,
+	}
+	err := ds.InitClient(factory)
+	if err != nil {
+		return err
+	}
+	cidrs, _, err := ds.getCIDR(ctx)
+	if err != nil {
+		plog.G(ctx).Errorf("Failed to get CIDR: %v", err)
+		return err
+	}
+	plog.G(ctx).Infof("Get CIDR: %v", encodeCIDRs(cidrs))
+	return nil
+}

@@ -1,0 +1,619 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Application;
+use App\Exceptions\BlockedUrlException;
+use App\Helpers\SafeUrlFetcher;
+use App\Item;
+use App\Jobs\ProcessApps;
+use App\User;
+use GuzzleHttp\Exception\GuzzleException;
+use Illuminate\Contracts\View\View;
+use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Routing\Redirector;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\URL;
+use Illuminate\Validation\ValidationException;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\StreamInterface;
+use Illuminate\Http\Response;
+use enshrined\svgSanitize\Sanitizer;
+
+class ItemController extends Controller
+{
+    public function __construct()
+    {
+        parent::__construct();
+        $this->middleware('allowed');
+    }
+
+    /**
+     * Display a listing of the resource on the dashboard.
+     */
+    public function dash(Request $request): View
+    {
+        $treat_tags_as = \App\Setting::fetch('treat_tags_as');
+
+        $data["treat_tags_as"] = $treat_tags_as;
+
+        // In roles mode, leave out tags that hold no tiles for the visitor.
+        $roles_enabled = config('app.auth_roles_enable');
+        $visible = fn ($query) => $query->forRoles($request)->pinned();
+
+        if ($treat_tags_as == 'categories') {
+            $data['categories'] = Item::whereHas('children', $roles_enabled ? $visible : null)
+                ->with('children', fn ($query) => $visible($query)->orderBy('order', 'asc'))
+                ->pinned()->orderBy('order', 'asc')->get();
+        } elseif ($treat_tags_as == 'tags') {
+            $data['apps'] = Item::with('parents')->where('type', 0)->forRoles($request)
+                ->pinned()->orderBy('order', 'asc')->get();
+            $data['all_apps'] = Item::where('type', 0)->orderBy('order', 'asc')->get();
+            $data['taglist'] = Item::taglist()
+                ->when($roles_enabled, fn ($query) => $query->whereHas('children', $visible))
+                ->orderBy('order', 'asc')->get();
+        } else {
+            $data['apps'] = Item::whereHas('parents', function ($query) {
+                $query->where('id', 0);
+            })->forRoles($request)->orWhere('type', 1)->pinned()->orderBy('order', 'asc')->get();
+
+            $data['all_apps'] = Item::whereHas('parents', function ($query) {
+                $query->where('id', 0);
+            })->orWhere(function ($query) {
+                $query->where('type', 1)->whereNot('id', 0);
+            })->orderBy('order', 'asc')->get();
+        }
+
+        //$data['all_apps'] = Item::doesntHave('parents')->get();
+        // die(print_r($data));
+        return view('welcome', $data);
+    }
+
+    /**
+     * Set order on the dashboard.
+     *
+     * @return void
+     */
+    public function setOrder(Request $request)
+    {
+        // Drop blanks only: "0" is the home dashboard tag, which is a valid
+        // id when categories are being reordered.
+        $order = array_filter(
+            (array) $request->input('order', []),
+            fn ($id) => $id !== null && $id !== ''
+        );
+        foreach (array_values($order) as $o => $id) {
+            $item = Item::find($id);
+            if ($item === null) {
+                continue;
+            }
+            $item->order = $o;
+            $item->save();
+        }
+    }
+
+    /**
+     * Pin item on the dashboard.
+     *
+     * @param $id
+     */
+    public function pin($id): RedirectResponse
+    {
+        $item = Item::findOrFail($id);
+        $item->pinned = true;
+        $item->save();
+        $route = route('dash', []);
+
+        return redirect($route);
+    }
+
+    /**
+     * Unpin item on the dashboard.
+     *
+     * @param $id
+     */
+    public function unpin($id): RedirectResponse
+    {
+        $item = Item::findOrFail($id);
+        $item->pinned = false;
+        $item->save();
+        $route = route('dash', []);
+
+        return redirect($route);
+    }
+
+    /**
+     * Unpin item on the dashboard.
+     *
+     * @return RedirectResponse|View
+     */
+    public function pinToggle(Request $request, $id, $ajax = false, $tag = false)
+    {
+        $item = Item::findOrFail($id);
+        $new = !(((bool)$item->pinned === true));
+        $item->pinned = $new;
+        $item->save();
+
+        if ($ajax) {
+            $item = Item::whereId($tag)->first();
+
+            $data['apps'] = new Collection;
+
+            if ((int)$tag === 0) {
+                $tags = Item::where('type', 1)->pinned()->orderBy('order', 'asc')->get();
+                $data['apps'] = $data['apps']->merge($tags);
+            }
+
+            $apps = $item->children()->forRoles($request)->pinned()->orderBy('order', 'asc')->get();
+            $data['apps'] = $data['apps']->merge($apps);
+
+
+            $data['ajax'] = true;
+
+            return view('sortable', $data);
+        } else {
+            $route = route('dash', []);
+
+            return redirect($route);
+        }
+    }
+
+    /**
+     * Display a listing of the resource.
+     */
+    public function index(Request $request): View
+    {
+        $trash = (bool)$request->input('trash');
+
+        $data['apps'] = Item::ofType('item')->orderBy('title', 'asc')->get();
+        $data['trash'] = Item::ofType('item')->onlyTrashed()->get();
+        if ($trash) {
+            return view('items.trash', $data);
+        } else {
+            return view('items.list', $data);
+        }
+    }
+
+    /**
+     * Show the form for creating a new resource.
+     */
+    public function create(): View
+    {
+        //
+        $data['item'] = new \App\Item();
+        $data['tags'] = Item::ofType('tag')->orderBy('title', 'asc')->pluck('title', 'id');
+        $data['tags']->prepend(__('app.dashboard'), 0);
+        $data['current_tags'] = '0';
+
+        return view('items.create', $data);
+    }
+
+    /**
+     * Show the form for editing the specified resource.
+     */
+    public function edit(int $id): View
+    {
+        // Get the item
+        $item = Item::find($id);
+        if ($item->appid === null && $item->class !== null) { // old apps won't have an app id so set it
+            $app = Application::where('class', $item->class)->first();
+            if ($app) {
+                $item->appid = $app->appid;
+            }
+        }
+        $data['item'] = $item;
+        $data['tags'] = Item::ofType('tag')->orderBy('title', 'asc')->pluck('title', 'id');
+        $data['tags']->prepend(__('app.dashboard'), 0);
+        $data['current_tags'] = $data['item']->tags();
+        //$data['current_tags'] = $data['item']->parent;
+        //die(print_r($data['current_tags']));
+        // show the edit form and pass the nerd
+        return view('items.edit', $data);
+    }
+
+    /**
+     * Strip scripts and other active content from an SVG icon.
+     *
+     * @throws ValidationException
+     */
+    private static function sanitizeSvg(string $svg): string
+    {
+        $sanitized = (new Sanitizer())->sanitize($svg);
+
+        // The sanitizer returns false when the SVG is not well-formed XML;
+        // storing that would leave an empty, extensionless icon.
+        if ($sanitized === false) {
+            throw ValidationException::withMessages(['file' => 'SVG could not be parsed and cannot be uploaded.']);
+        }
+
+        // Verify that the sanitization removed malicious content
+        if (stripos($sanitized, '<script') !== false) {
+            throw ValidationException::withMessages(['file' => 'SVG contains malicious content and cannot be uploaded.']);
+        }
+
+        return $sanitized;
+    }
+
+    /**
+     * @param null $id
+     * @throws ValidationException
+     */
+    public static function storelogic(Request $request, $id = null): Item
+    {
+        $application = Application::single($request->input('appid'));
+        $validatedData = $request->validate([
+            'title' => 'required|max:255',
+            'url' => 'required',
+            // SVG icons are accepted here because they are sanitized below.
+            'file' => 'image:allow_svg'
+        ]);
+
+        if ($request->hasFile('file')) {
+            $image = $request->file('file');
+
+            // Validation and the stored file name both go by the detected
+            // type, not the client file name, so the sanitizer does too.
+            if ($image->guessExtension() === 'svg') {
+                // Save the sanitized SVG back to the file
+                file_put_contents(
+                    $image->getRealPath(),
+                    self::sanitizeSvg(file_get_contents($image->getRealPath()))
+                );
+            }
+
+            $path = $image->store('icons', 'public');
+            $request->merge([
+                'icon' => $path,
+            ]);
+        } elseif (strpos($request->input('icon'), 'http') === 0) {
+            $file = $request->input('icon');
+            $path_parts = pathinfo($file);
+            if (!array_key_exists('extension', $path_parts)) {
+                throw ValidationException::withMessages(['file' => 'Icon URL must have a valid file extension.']);
+            }
+            $extension = $path_parts['extension'];
+
+            // The icon is fetched server-side, so it goes through the same SSRF
+            // guard as website lookups: http(s) only, public addresses only, and
+            // every redirect hop re-checked. Proxy settings come from the
+            // HTTP(S)_PROXY environment, which Guzzle reads by default.
+            try {
+                $response = app(SafeUrlFetcher::class)->fetch($file);
+            } catch (BlockedUrlException $e) {
+                throw ValidationException::withMessages(['file' => 'Icon URL is not allowed: ' . $e->getMessage()]);
+            }
+
+            if ($response === null || $response->getStatusCode() !== 200) {
+                throw ValidationException::withMessages(['file' => 'Icon could not be downloaded from the given URL.']);
+            }
+
+            $contents = (string) $response->getBody();
+
+            if ($extension === 'svg') {
+                $contents = self::sanitizeSvg($contents);
+            }
+
+            if (!isImage($contents, $extension)) {
+                throw ValidationException::withMessages(['file' => 'Icon must be an image.']);
+            }
+
+            $path = 'icons/' . ($application ? $application->icon : md5($contents) . '.' . $extension);
+
+            // Private apps could have here duplicated icons folder
+            if (strpos($path, 'icons/icons/') !== false) {
+                $path = str_replace('icons/icons/', 'icons/', $path);
+            }
+            if (!Storage::disk('public')->exists($path)) {
+                Storage::disk('public')->put($path, $contents);
+            }
+            $request->merge([
+                'icon' => $path,
+            ]);
+        }
+
+        $config = Item::checkConfig($request->input('config'));
+
+        // Don't overwrite the stored password if it wasn't submitted when updating the item
+        if ($id !== null && strpos($config, '"password":null') !== false) {
+            $storedItem = Item::find($id);
+            $storedConfigObject = json_decode($storedItem->getAttribute('description'));
+
+            $configObject = json_decode($config);
+            if ($storedConfigObject && property_exists($storedConfigObject, 'password')) {
+                $configObject->password = $storedConfigObject->password;
+            } else {
+                $configObject->password = null;
+            }
+
+            $config = json_encode($configObject);
+        }
+
+        $request->merge([
+            'description' => $config,
+        ]);
+
+        // Only assign ownership when creating; updates must keep the existing owner.
+        if ($id === null) {
+            $current_user = User::currentUser();
+            $request->merge([
+                'user_id' => $current_user->getId(),
+            ]);
+        }
+
+        if ($request->input('appid') === 'null' || $request->input('appid') === null) {
+            $request->merge([
+                'class' => null,
+            ]);
+        } else {
+            $request->merge([
+                'class' => Application::classFromName($application->name),
+            ]);
+        }
+
+        if ($id === null) {
+            $item = Item::create($request->all());
+        } else {
+            $item = Item::find($id);
+            // Exclude user_id so an update can never reassign ownership
+            $item->update($request->except(['user_id']));
+        }
+
+        $item->parents()->sync($request->tags);
+        return $item;
+    }
+
+    /**
+     * Store a newly created resource in storage.
+     */
+    public function store(Request $request): RedirectResponse
+    {
+        self::storelogic($request);
+
+        $route = route('dash', []);
+
+        return redirect($route)
+            ->with('success', __('app.alert.success.item_created'));
+    }
+
+    /**
+     * Display the specified resource.
+     */
+    public function show(int $id): void
+    {
+        //
+    }
+
+    /**
+     * Update the specified resource in storage.
+     */
+    public function update(Request $request, int $id): RedirectResponse
+    {
+        self::storelogic($request, $id);
+        $route = route('dash', []);
+
+        return redirect($route)
+            ->with('success', __('app.alert.success.item_updated'));
+    }
+
+    /**
+     * Remove the specified resource from storage.
+     */
+    public function destroy(Request $request, int $id): RedirectResponse
+    {
+        //
+        $force = (bool)$request->input('force');
+        if ($force) {
+            Item::withTrashed()
+                ->where('id', $id)
+                ->forceDelete();
+        } else {
+            Item::find($id)->delete();
+        }
+
+        $route = route('items.index', []);
+
+        return redirect($route)
+            ->with('success', __('app.alert.success.item_deleted'));
+    }
+
+    /**
+     * Restore the specified resource from soft deletion.
+     */
+    public function restore(int $id): RedirectResponse
+    {
+        //
+        Item::withTrashed()
+            ->where('id', $id)
+            ->restore();
+
+        $route = route('items.index', []);
+
+        return redirect($route)
+            ->with('success', __('app.alert.success.item_restored'));
+    }
+
+    /**
+     * Return details for supported apps
+     *
+     * @throws GuzzleException
+     */
+    public function appload(Request $request): \Illuminate\Http\JsonResponse|string|null
+    {
+        $output = [];
+        $appid = $request->input('app');
+        $itemId = $request->input('item_id');
+
+        if ($appid === 'null') {
+            return null;
+        }
+
+        $app = Application::single($appid);
+
+        if (!$app) {
+            return response()->json(['error' => 'Application not found.'], 404);
+        }
+
+        $output = (array)$app;
+
+        $appdetails = Application::getApp($appid);
+
+        if (!$appdetails) {
+            return response()->json(['error' => 'Application details not found.'], 404);
+        }
+
+        if ((bool)$app->enhanced === true) {
+            $item = $itemId ? Item::find($itemId) : Item::where('appid', $appid)->first();
+
+            if ($item) {
+                $output['custom'] = className($appdetails->name) . '.config';
+                $output['appvalue'] = $item->description;
+            } else {
+                // Ensure the app is installed if not found
+                $output['custom'] = className($appdetails->name) . '.config';
+                $output['appvalue'] = null;
+            }
+        }
+
+        $output['colour'] = ($app->tile_background == 'light') ? '#fafbfc' : '#161b1f';
+
+        if (strpos($app->icon, '://') !== false) {
+            $output['iconview'] = $app->icon;
+        } elseif (strpos($app->icon, 'icons/') !== false) {
+            $output['iconview'] = URL::to('/') . '/storage/' . $app->icon;
+            $output['icon'] = str_replace('icons/', '', $output['icon']);
+        } else {
+            $output['iconview'] = config('app.appsource') . 'icons/' . $app->icon;
+        }
+
+        return json_encode($output);
+    }
+
+    /**
+     * @return void
+     */
+    public function testConfig(Request $request)
+    {
+        $data = $request->input('data');
+        //$url = $data[array_search('url', array_column($data, 'name'))]['value'];
+        $single = Application::single($data['type']);
+        $app = $single->class;
+
+        // If password is not resubmitted fill it from the database when in edit mode
+        if (array_key_exists('password', $data) &&
+            $data['password'] === null &&
+            array_key_exists('id', $data)
+        ) {
+            $item = Item::find($data['id']);
+            if ($item) {
+                $itemConfig = $item->getConfig();
+                $data['password'] = $itemConfig->password;
+            }
+        }
+
+        $app_details = new $app();
+        $app_details->config = (object)$data;
+        $app_details->test();
+    }
+
+    /**
+     * Fetch a caller-supplied URL through the SSRF guard. Every redirect hop
+     * is re-checked; a blocked URL aborts with 403.
+     *
+     * @param $url
+     * @param array|bool $overridevars Guzzle client options replacing the defaults
+     */
+    public function execute($url, array $attrs = [], $overridevars = false): ?ResponseInterface
+    {
+        try {
+            return app(SafeUrlFetcher::class)->fetch($url, $overridevars === false ? [] : $overridevars, $attrs);
+        } catch (BlockedUrlException $e) {
+            Log::warning('SSRF attempt blocked.', ['url' => $url, 'reason' => $e->getMessage()]);
+            abort(Response::HTTP_FORBIDDEN, 'Access to private or reserved IPs is not allowed.');
+        }
+    }
+
+    /**
+     * Fetch the body of a caller-supplied URL for the add-item form's
+     * title and icon discovery. Blocked or unreachable URLs return 403.
+     *
+     * @param $url base64-encoded URL
+     */
+    public function websitelookup($url): StreamInterface
+    {
+        $decodedUrl = base64_decode($url);
+
+        // Validate the URL format.
+        if (filter_var($decodedUrl, FILTER_VALIDATE_URL) === false) {
+            abort(Response::HTTP_BAD_REQUEST, 'Invalid URL format provided.');
+        }
+
+        $response = $this->execute($decodedUrl);
+
+        // If execute() returns null, it means the connection failed.
+        // This can happen for many reasons, including our SSRF protection kicking in.
+        if ($response === null) {
+            abort(Response::HTTP_FORBIDDEN, 'Access to the requested resource is not allowed or the resource is unavailable.');
+        }
+
+        return $response->getBody();
+    }
+
+    /**
+     * Return live stats for an enhanced application tile.
+     *
+     * Always responds with HTTP 200 and valid JSON so the frontend refresh
+     * loop (liveStatRefresh.js) keeps re-queueing the tile. On any failure we
+     * degrade gracefully to an inactive, empty tile instead of a 500.
+     *
+     * @param  int|string  $id
+     * @return \Illuminate\Http\JsonResponse|\Illuminate\Http\Response
+     */
+    public function getStats($id)
+    {
+        $graceful = response()->json(['status' => 'inactive', 'html' => '']);
+
+        $item = Item::find($id);
+        if ($item === null) {
+            return $graceful;
+        }
+
+        // Non-enhanced items (or stale records) have no live-stats class.
+        if (empty($item->class)) {
+            return $graceful;
+        }
+
+        try {
+            $config = $item->getconfig();
+
+            // Guard against a stale/renamed class string from the remote apps repo.
+            if (! class_exists($item->class)) {
+                return $graceful;
+            }
+
+            $application = new $item->class;
+            $application->config = $config;
+
+            // livestats() returns a JSON string; return it verbatim (no re-encoding).
+            return response($application->livestats());
+        } catch (\Throwable $e) {
+            Log::error('getStats failed for item '.$id.' ('.$item->class.'): '.$e->getMessage());
+
+            return $graceful;
+        }
+    }
+
+    /**
+     * @return \Illuminate\Contracts\Foundation\Application|RedirectResponse|Redirector
+     */
+    public function checkAppList(): RedirectResponse
+    {
+        ProcessApps::dispatch();
+        $route = route('items.index');
+
+        return redirect($route)
+            ->with('success', __('app.alert.success.updating'));
+    }
+}

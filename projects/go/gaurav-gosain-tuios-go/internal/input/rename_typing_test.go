@@ -1,0 +1,131 @@
+package input
+
+import (
+	"testing"
+	"unicode/utf8"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/Gaurav-Gosain/tuios/internal/app"
+	"github.com/Gaurav-Gosain/tuios/internal/overlay"
+)
+
+func typeInto(o *app.OS, s string) *app.OS {
+	for _, r := range s {
+		msg := tea.KeyPressMsg{Code: r, Text: string(r)}
+		if r == ' ' {
+			msg = tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
+		}
+		o, _ = HandleKeyPress(msg, o)
+	}
+	return o
+}
+
+// TestRenameTakesNonASCII covers the rename editor's character filter. It
+// compared bytes, so every rune above 127 was silently dropped and a user could
+// not spell their own project's name. The filter's other half, a space the key
+// names "space", is held end to end by
+// TestOptionBackspaceDeletesAWordInTheRenameEditor in e2e/tui.
+func TestRenameTakesNonASCII(t *testing.T) {
+	for _, name := range []string{"café", "日本語", "über builds"} {
+		o := twoPaneOS(t)
+		w := o.Windows[0]
+		o.BeginRenameWindow(w)
+		o.SetRenameText("")
+		o = typeInto(o, name)
+
+		if o.RenameText() != name {
+			t.Errorf("typing %q left buffer %q", name, o.RenameText())
+		}
+		_, _ = HandleKeyPress(tea.KeyPressMsg{Code: tea.KeyEnter}, o)
+		if w.CustomName != name {
+			t.Errorf("committed name = %q, want %q", w.CustomName, name)
+		}
+	}
+}
+
+// TestRenameRefusesUnprintable keeps the reason the filter existed. A control
+// character, a lone combining mark and, with Nerd Fonts off, a private-use
+// icon all reach the editor as text; none of them may land in a name.
+func TestRenameRefusesUnprintable(t *testing.T) {
+	overlay.SetNerdFonts(false)
+	t.Cleanup(func() { overlay.SetNerdFonts(false) })
+	o := twoPaneOS(t)
+	o.BeginRenameWindow(o.Windows[0])
+	o.SetRenameText("")
+
+	for _, text := range []string{"\x07", "\x1b", "\u0301", "\ue0a0", "\U0001f600"} {
+		o, _ = HandleKeyPress(tea.KeyPressMsg{Code: 'x', Text: text}, o)
+		if o.RenameText() != "" {
+			t.Fatalf("%q reached the rename buffer: %q", text, o.RenameText())
+		}
+	}
+
+	o, _ = HandleKeyPress(tea.KeyPressMsg{Code: 'x', Text: "a\x00b"}, o)
+	if o.RenameText() != "ab" {
+		t.Fatalf("buffer = %q, want the control character dropped", o.RenameText())
+	}
+
+	overlay.SetNerdFonts(true)
+	o, _ = HandleKeyPress(tea.KeyPressMsg{Code: 'x', Text: "\ue0a0"}, o)
+	if o.RenameText() != "ab\ue0a0" {
+		t.Fatalf("buffer = %q, want the Nerd Font icon taken", o.RenameText())
+	}
+}
+
+// TestSessionSearchCanSpellASpacedName closes the loop the rename opens: a
+// session called "Payments API" is only findable if go-to's search field
+// takes the same characters the rename editor now does.
+func TestSessionSearchCanSpellASpacedName(t *testing.T) {
+	o := twoPaneOS(t)
+	o.OpenGotoPicker()
+
+	for _, r := range "payments api" {
+		msg := tea.KeyPressMsg{Code: r, Text: string(r)}
+		if r == ' ' {
+			msg = tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
+		}
+		o, _ = HandleKeyPress(msg, o)
+	}
+	if o.GotoPickerQuery() != "payments api" {
+		t.Fatalf("search query = %q, want %q", o.GotoPickerQuery(), "payments api")
+	}
+
+	o.SetGotoPickerQuery("")
+	for _, r := range "café" {
+		o, _ = HandleKeyPress(tea.KeyPressMsg{Code: r, Text: string(r)}, o)
+	}
+	if o.GotoPickerQuery() != "café" {
+		t.Fatalf("search query = %q, want café", o.GotoPickerQuery())
+	}
+	o, _ = HandleKeyPress(tea.KeyPressMsg{Code: tea.KeyBackspace}, o)
+	if o.GotoPickerQuery() != "caf" {
+		t.Fatalf("backspace left %q, want caf", o.GotoPickerQuery())
+	}
+	if !utf8.ValidString(o.GotoPickerQuery()) {
+		t.Fatalf("backspace broke the encoding: %q", o.GotoPickerQuery())
+	}
+}
+
+// TestRenameBackspaceCountsRunes: once a name can hold multi-byte text, cutting
+// one byte off the end leaves the buffer holding a broken sequence.
+func TestRenameBackspaceCountsRunes(t *testing.T) {
+	o := twoPaneOS(t)
+	o.BeginRenameWindow(o.Windows[0])
+	o.SetRenameText("")
+	o = typeInto(o, "日本語")
+
+	o, _ = HandleKeyPress(tea.KeyPressMsg{Code: tea.KeyBackspace}, o)
+	if o.RenameText() != "日本" {
+		t.Fatalf("backspace left %q, want 日本", o.RenameText())
+	}
+	if !utf8.ValidString(o.RenameText()) {
+		t.Fatalf("backspace broke the encoding: %q", o.RenameText())
+	}
+
+	for range 5 {
+		o, _ = HandleKeyPress(tea.KeyPressMsg{Code: tea.KeyBackspace}, o)
+	}
+	if o.RenameText() != "" {
+		t.Fatalf("buffer = %q after backspacing past the start", o.RenameText())
+	}
+}

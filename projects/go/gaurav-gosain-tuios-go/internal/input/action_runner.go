@@ -1,0 +1,30 @@
+package input
+
+import (
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/Gaurav-Gosain/tuios/internal/app"
+)
+
+func init() {
+	app.SetActionRunner(RunActionByName)
+}
+
+// RunActionByName runs a keybinding action the way the key bound to it would,
+// through the same dispatcher, so the action is noted for a crash report,
+// recorded into a tape and heard by Learn mode like a key press. The prefix
+// work keys go through the path the prefix gives them first, as they do from
+// a key. handled is false when nothing knows the action.
+func RunActionByName(name string, o *app.OS) (handled bool, cmd tea.Cmd) {
+	if app.PrefixWorkActions[name] {
+		if cmd, handled := runPrefixWork(name, o); handled {
+			return true, cmd
+		}
+	}
+	d := GetDispatcher()
+	if !d.HasAction(name) {
+		return false, nil
+	}
+	_, cmd = d.dispatch(name, tea.KeyPressMsg{}, o, false)
+	return true, cmd
+}

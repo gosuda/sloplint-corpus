@@ -1,0 +1,2171 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	"github.com/compozy/compozy/internal/agentidentity"
+	"github.com/compozy/compozy/internal/agentinstance"
+	"github.com/compozy/compozy/internal/api/contract"
+	compozyconfig "github.com/compozy/compozy/internal/config"
+)
+
+func TestAgentListAndInfoCommands(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should list and inspect agents from the inferred workspace", func(t *testing.T) {
+		t.Parallel()
+
+		agent := AgentRecord{
+			Name: "coder",
+			EffectiveRuntime: &contract.AgentEffectiveRuntimePayload{
+				Provider: "fake",
+				SessionEnvStatus: []contract.SettingsProviderCredentialStatusPayload{
+					{
+						Name:      "GH_TOKEN",
+						TargetEnv: "GH_TOKEN",
+						SecretRef: "env:GH_TOKEN",
+						Source:    "env",
+						Present:   true,
+						Required:  true,
+					},
+				},
+			},
+			Provider:        "fake",
+			Command:         "codex",
+			Model:           "gpt-5.4",
+			ReasoningEffort: "max",
+			Speed:           contract.SpeedFast,
+			ACPOptions: []contract.AgentACPOptionSelection{
+				{ID: "context", ValueID: "1m"}, {ID: "thinking", BoolValue: new(true)},
+			},
+			Tools:        []string{"shell", "git"},
+			Permissions:  "standard",
+			CategoryPath: []string{"Marketing", "Sales"},
+			Origin:       contract.AgentOriginWorkspace,
+			WorkspaceID:  "ws-1",
+			Layer:        "project_profile",
+			Shadows: []contract.AgentDefinitionShadowPayload{
+				{Layer: "profile", Path: "/profiles/marketing/agents/coder/AGENT.md"},
+				{Layer: "user", Path: "/agents/coder/AGENT.md"},
+			},
+			Skills:           &contract.CreateAgentSkillsConfig{Disabled: []string{"legacy-review"}},
+			DefinitionDigest: "digest-coder",
+			Prompt:           "You are coder.",
+			MCPServers: []AgentMCPServer{{
+				Name:    "github",
+				Command: "compozy-github",
+				Args:    []string{"serve"},
+			}},
+		}
+
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			listAgentsFn: func(_ context.Context, query AgentQuery) ([]AgentRecord, error) {
+				if query.Workspace != "/workspace/project" {
+					t.Fatalf("ListAgents() workspace = %q, want inferred workspace", query.Workspace)
+				}
+				return []AgentRecord{agent}, nil
+			},
+			getAgentFn: func(_ context.Context, name string, query AgentQuery) (AgentRecord, error) {
+				if name != agent.Name {
+					t.Fatalf("GetAgent() name = %q, want %q", name, agent.Name)
+				}
+				if query.Workspace != "/workspace/project" {
+					t.Fatalf("GetAgent() workspace = %q, want inferred workspace", query.Workspace)
+				}
+				return agent, nil
+			},
+		})
+
+		stdout, _, err := executeRootCommand(t, deps, "agent", "list", "-o", "json")
+		if err != nil {
+			t.Fatalf("agent list error = %v", err)
+		}
+
+		var listed []AgentRecord
+		if err := json.Unmarshal([]byte(stdout), &listed); err != nil {
+			t.Fatalf("json.Unmarshal(agent list) error = %v", err)
+		}
+		if len(listed) != 1 || listed[0].Name != agent.Name {
+			t.Fatalf("listed agents = %#v, want one %q record", listed, agent.Name)
+		}
+		if listed[0].Layer != agent.Layer || !slices.Equal(listed[0].Shadows, agent.Shadows) {
+			t.Fatalf(
+				"listed agent provenance = %#v/%#v, want %q/%#v",
+				listed[0].Layer,
+				listed[0].Shadows,
+				agent.Layer,
+				agent.Shadows,
+			)
+		}
+		if got, want := strings.Join(listed[0].CategoryPath, ","), "Marketing,Sales"; got != want {
+			t.Fatalf("listed agent category_path = %#v, want %q", listed[0].CategoryPath, want)
+		}
+
+		listHuman, _, err := executeRootCommand(t, deps, "agent", "list", "-o", "human")
+		if err != nil {
+			t.Fatalf("agent list human error = %v", err)
+		}
+		if !strings.Contains(listHuman, "Category") || !strings.Contains(listHuman, "Marketing / Sales") ||
+			!strings.Contains(listHuman, "Origin") || !strings.Contains(listHuman, "workspace") ||
+			!strings.Contains(listHuman, "Layer") || !strings.Contains(listHuman, "project_profile") ||
+			!strings.Contains(listHuman, "Shadows") || !strings.Contains(listHuman, "profile, user") {
+			t.Fatalf("agent list human output = %q, want category column", listHuman)
+		}
+
+		listToon, _, err := executeRootCommand(t, deps, "agent", "list", "-o", "toon")
+		if err != nil {
+			t.Fatalf("agent list toon error = %v", err)
+		}
+		const wantHeader = "agents[1]{name,provider,model,category,origin,workspace_id," +
+			"disabled_skills,layer,shadows,definition_digest,tool_count,permissions}:"
+		if !strings.Contains(listToon, wantHeader) ||
+			!strings.Contains(listToon, "Marketing / Sales") {
+			t.Fatalf("agent list toon output = %q, want category key", listToon)
+		}
+
+		human, _, err := executeRootCommand(t, deps, "agent", "info", agent.Name, "-o", "human")
+		if err != nil {
+			t.Fatalf("agent info human error = %v", err)
+		}
+		if !strings.Contains(human, "env:GH_TOKEN") || !strings.Contains(human, "Session Environment") {
+			t.Fatalf("agent environment metadata missing: %s", human)
+		}
+		if !strings.Contains(human, "Agent") || !strings.Contains(human, agent.Name) ||
+			!strings.Contains(human, "MCP Servers") ||
+			!strings.Contains(human, "Marketing / Sales") ||
+			!strings.Contains(human, "digest-coder") ||
+			!strings.Contains(human, "legacy-review") ||
+			!strings.Contains(human, "Reasoning Effort") ||
+			!strings.Contains(human, "max") || !strings.Contains(human, "Speed") ||
+			!strings.Contains(human, "fast") || !strings.Contains(human, "ACP Options") ||
+			!strings.Contains(human, "context=1m, thinking=true") {
+			t.Fatalf("agent info human output = %q, want agent details", human)
+		}
+
+		toon, _, err := executeRootCommand(t, deps, "agent", "info", agent.Name, "-o", "toon")
+		if err != nil {
+			t.Fatalf("agent info toon error = %v", err)
+		}
+		if !strings.Contains(toon, "session_env[1]{name,ref,source,present,required}") ||
+			!strings.Contains(toon, "env:GH_TOKEN") {
+			t.Fatalf("agent environment metadata missing: %s", toon)
+		}
+		if !strings.Contains(
+			toon,
+			"agent{name,provider,command,model,reasoning_effort,speed,acp_options,category,origin,workspace_id,disabled_skills,layer,shadows,definition_digest,tools,permissions,effective_permissions,effective_permissions_source,prompt}:",
+		) ||
+			!strings.Contains(toon, agent.Name) ||
+			!strings.Contains(toon, "max") || !strings.Contains(toon, "fast") ||
+			!strings.Contains(toon, "context=1m, thinking=true") || !strings.Contains(toon, "project_profile") ||
+			!strings.Contains(toon, "profile, user") {
+			t.Fatalf("agent info toon output = %q, want TOON agent object", toon)
+		}
+	})
+}
+
+func TestAgentInfoToonFallbackChain(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should emit every configured fallback route in order with all route fields", func(t *testing.T) {
+		t.Parallel()
+
+		agent := AgentRecord{
+			Name:     "reviewer",
+			Provider: "codex",
+			FallbackChain: []contract.RoleFallbackStatus{
+				{
+					Provider: "claude", Model: "opus-4-8", ReasoningEffort: "high", Speed: contract.SpeedFast,
+					ACPOptions:         []contract.AgentACPOptionSelection{{ID: "context", ValueID: "1m"}},
+					Command:            "SEAT=2 claude --acp",
+					CommandFingerprint: "sha256:seat-two",
+				},
+				{Provider: "codex", Model: "gpt-5.4"},
+			},
+		}
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+				return agent, nil
+			},
+		})
+
+		toon, _, err := executeRootCommand(t, deps, "agent", "info", agent.Name, "-o", "toon")
+		if err != nil {
+			t.Fatalf("agent info toon error = %v", err)
+		}
+		header := "fallback_chain[2]{provider,model,reasoning_effort,speed,acp_options,command,command_fingerprint}:"
+		first := strings.Index(toon, "claude,opus-4-8,high,fast,context=1m,SEAT=2 claude --acp,sha256:seat-two")
+		second := strings.Index(toon, "codex,gpt-5.4,")
+		if !strings.Contains(toon, header) || first < 0 || second < first {
+			t.Fatalf("agent info toon output = %q, want ordered fallback_chain rows", toon)
+		}
+	})
+}
+
+func TestAgentCommandsPassWorkspaceQuery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should pass workspace query to list and info calls", func(t *testing.T) {
+		t.Parallel()
+
+		const workspace = "ws-test"
+		agent := AgentRecord{Name: "founder", Provider: "codex", Prompt: "lead"}
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			listAgentsFn: func(_ context.Context, query AgentQuery) ([]AgentRecord, error) {
+				if query.Workspace != workspace {
+					t.Fatalf("ListAgents() workspace = %q, want %q", query.Workspace, workspace)
+				}
+				return []AgentRecord{agent}, nil
+			},
+			getAgentFn: func(_ context.Context, name string, query AgentQuery) (AgentRecord, error) {
+				if name != agent.Name {
+					t.Fatalf("GetAgent() name = %q, want %q", name, agent.Name)
+				}
+				if query.Workspace != workspace {
+					t.Fatalf("GetAgent() workspace = %q, want %q", query.Workspace, workspace)
+				}
+				return agent, nil
+			},
+		})
+
+		stdout, _, err := executeRootCommand(t, deps, "agent", "list", "--workspace", workspace, "-o", "json")
+		if err != nil {
+			t.Fatalf("agent list --workspace error = %v", err)
+		}
+		if !strings.Contains(stdout, agent.Name) {
+			t.Fatalf("agent list --workspace output = %q, want %q", stdout, agent.Name)
+		}
+
+		stdout, _, err = executeRootCommand(
+			t,
+			deps,
+			"agent",
+			"info",
+			agent.Name,
+			"--workspace",
+			workspace,
+			"-o",
+			"json",
+		)
+		if err != nil {
+			t.Fatalf("agent info --workspace error = %v", err)
+		}
+		if !strings.Contains(stdout, agent.Name) {
+			t.Fatalf("agent info --workspace output = %q, want %q", stdout, agent.Name)
+		}
+	})
+
+	t.Run("Should carry the selected profile through agent reads", func(t *testing.T) {
+		t.Parallel()
+
+		client := &stubClient{
+			listProfilesFn: func(context.Context) ([]contract.Profile, error) {
+				return []contract.Profile{{ID: "profile-marketing", Name: "marketing", State: "active"}}, nil
+			},
+			listAgentsFn: func(ctx context.Context, _ AgentQuery) ([]AgentRecord, error) {
+				if got, want := profileQueryValues(ctx, nil).Get(profileFlagName), "marketing"; got != want {
+					t.Fatalf("ListAgents() profile query = %q, want %q", got, want)
+				}
+				return []AgentRecord{{Name: "marketer"}}, nil
+			},
+		}
+		deps := newWorkspaceTestDeps(t, client)
+
+		if _, _, err := executeRootCommand(
+			t,
+			deps,
+			"agent",
+			"list",
+			"--profile",
+			"marketing",
+			"-o",
+			"json",
+		); err != nil {
+			t.Fatalf("agent list --profile error = %v", err)
+		}
+	})
+}
+
+func TestAgentCreateCommand(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{
+			name: "Should require one prompt source",
+			args: []string{"agent", "create", "coder", "--provider", "claude"},
+			want: "--prompt or --prompt-file is required",
+		},
+		{
+			name: "Should reject conflicting prompt sources",
+			args: []string{
+				"agent", "create", "coder", "--provider", "claude",
+				"--prompt", "Code.", "--prompt-file", "prompt.md",
+			},
+			want: "use either --prompt or --prompt-file",
+		},
+		{
+			name: "Should reject non-boolean ACP toggle values",
+			args: []string{
+				"agent", "create", "coder", "--provider", "claude",
+				"--prompt", "Code.", "--acp-toggle", "thinking=1",
+			},
+			want: "expected id=true|false",
+		},
+		{
+			name: "Should reject a fallback route command without an executable",
+			args: []string{
+				"agent", "create", "reviewer", "--provider", "claude", "--prompt", "Review.",
+				"--fallback-route", "provider=claude,model=opus-4-8,command=FOO=bar",
+			},
+			want: `agent "reviewer" fallback_chain[0].command: command is missing an executable`,
+		},
+		{
+			name: "Should reject a fallback route whose command is not the last key",
+			args: []string{
+				"agent", "create", "reviewer", "--provider", "claude", "--prompt", "Review.",
+				"--fallback-route", "command=claude --acp,provider=claude,model=opus-4-8",
+			},
+			want: `agent "reviewer" fallback_chain[0].provider is required`,
+		},
+		{
+			name: "Should reject an unknown fallback route key",
+			args: []string{
+				"agent", "create", "reviewer", "--provider", "claude", "--prompt", "Review.",
+				"--fallback-route", "provider=claude,model=opus-4-8,comand=claude",
+			},
+			want: `unknown key "comand"`,
+		},
+		{
+			name: "Should reject a duplicated fallback route key",
+			args: []string{
+				"agent", "create", "reviewer", "--provider", "claude", "--prompt", "Review.",
+				"--fallback-route", "provider=claude,provider=codex,model=opus-4-8",
+			},
+			want: `duplicate key "provider"`,
+		},
+		{
+			name: "Should reject combining fallback routes with clearing the chain",
+			args: []string{
+				"agent", "create", "reviewer", "--provider", "claude", "--prompt", "Review.",
+				"--fallback-route", "provider=claude,model=opus-4-8", "--clear-fallback-chain",
+			},
+			want: "use either --fallback-route or --clear-fallback-chain",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			called := false
+			deps := newWorkspaceTestDeps(t, &stubClient{
+				createAgentFn: func(context.Context, contract.CreateAgentRequest) (AgentRecord, error) {
+					called = true
+					return AgentRecord{}, nil
+				},
+			})
+			_, _, err := executeRootCommand(t, deps, tc.args...)
+			assertErrorContains(t, err, tc.want)
+			if called {
+				t.Fatal("CreateAgent() called after invalid input")
+			}
+		})
+	}
+
+	t.Run("Should create a workspace-local agent through the daemon", func(t *testing.T) {
+		t.Parallel()
+
+		workspaceRoot := t.TempDir()
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			createAgentFn: func(_ context.Context, request contract.CreateAgentRequest) (AgentRecord, error) {
+				if request.Scope != contract.AgentCreateScopeWorkspace || request.Workspace != workspaceRoot {
+					t.Fatalf("CreateAgent() scope/workspace = %q/%q", request.Scope, request.Workspace)
+				}
+				if request.Agent.Name != "pricing_strategist" || request.Agent.Provider != "claude" ||
+					request.Agent.ReasoningEffort != "max" || request.Agent.Speed != contract.SpeedFast ||
+					len(request.Agent.ACPOptions) != 2 || request.Agent.ACPOptions[0].ID != "context" ||
+					request.Agent.ACPOptions[0].ValueID != "1m" || request.Agent.ACPOptions[1].ID != "thinking" ||
+					request.Agent.ACPOptions[1].BoolValue == nil || !*request.Agent.ACPOptions[1].BoolValue ||
+					len(request.Agent.Tools) != 1 ||
+					request.Agent.Skills == nil ||
+					!slices.Equal(request.Agent.Skills.Disabled, []string{"legacy-review"}) {
+					t.Fatalf("CreateAgent() request = %#v", request)
+				}
+				return AgentRecord{
+					Name:             request.Agent.Name,
+					Provider:         request.Agent.Provider,
+					Model:            request.Agent.Model,
+					ReasoningEffort:  request.Agent.ReasoningEffort,
+					Prompt:           request.Agent.Prompt,
+					Origin:           contract.AgentOriginWorkspace,
+					WorkspaceID:      "ws-alpha",
+					DefinitionDigest: "digest-create",
+				}, nil
+			},
+		})
+
+		stdout, _, err := executeRootCommand(
+			t,
+			deps,
+			"agent",
+			"create",
+			"pricing_strategist",
+			"--workspace",
+			workspaceRoot,
+			"--provider",
+			"claude",
+			"--model",
+			"claude-sonnet-5",
+			"--reasoning-effort",
+			"max",
+			"--speed",
+			"fast",
+			"--acp-option",
+			"context=1m",
+			"--acp-toggle",
+			"thinking=true",
+			"--prompt",
+			"You own Ad8 pricing strategy.",
+			"--tool",
+			"builtin__shell",
+			"--disable-skill",
+			"legacy-review",
+			"--category",
+			"Strategy",
+			"-o",
+			"json",
+		)
+		if err != nil {
+			t.Fatalf("agent create error = %v", err)
+		}
+		var created AgentRecord
+		if err := json.Unmarshal([]byte(stdout), &created); err != nil {
+			t.Fatalf("json.Unmarshal(agent create) error = %v", err)
+		}
+		if created.Name != "pricing_strategist" || created.Provider != "claude" ||
+			created.Model != "claude-sonnet-5" || created.ReasoningEffort != "max" ||
+			created.Prompt != "You own Ad8 pricing strategy." {
+			t.Fatalf("created agent = %#v, want pricing strategist metadata", created)
+		}
+
+		if _, err := os.Stat(filepath.Join(workspaceRoot, compozyconfig.DirName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("CLI filesystem authoring path exists or stat failed: %v", err)
+		}
+	})
+
+	t.Run("Should allow onboarding as an ordinary agent name", func(t *testing.T) {
+		t.Parallel()
+
+		deps := newWorkspaceTestDeps(t, &stubClient{createAgentFn: func(
+			_ context.Context,
+			request contract.CreateAgentRequest,
+		) (AgentRecord, error) {
+			return AgentRecord{Name: request.Agent.Name, Provider: request.Agent.Provider}, nil
+		}})
+		stdout, _, err := executeRootCommand(
+			t,
+			deps,
+			"agent",
+			"create",
+			"onboarding",
+			"--provider",
+			"claude",
+			"--prompt",
+			"Reserved.",
+			"-o",
+			"json",
+		)
+		if err != nil {
+			t.Fatalf("agent create onboarding error = %v", err)
+		}
+		var created AgentRecord
+		if err := json.Unmarshal([]byte(stdout), &created); err != nil {
+			t.Fatalf("json.Unmarshal(agent create onboarding) error = %v", err)
+		}
+		if created.Name != "onboarding" {
+			t.Fatalf("created.Name = %q, want onboarding", created.Name)
+		}
+	})
+}
+
+func TestAgentUpdateCommand(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should require an expected digest before reading the agent", func(t *testing.T) {
+		t.Parallel()
+
+		called := false
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+				called = true
+				return AgentRecord{}, nil
+			},
+		})
+		_, _, err := executeRootCommand(t, deps, "agent", "update", "coder", "--model", "new")
+		if err == nil || !strings.Contains(err.Error(), "--expected-digest is required") || called {
+			t.Fatalf("agent update digest error/called = %v/%t", err, called)
+		}
+	})
+
+	t.Run("Should merge field flags and prompt file into a digest-guarded update", func(t *testing.T) {
+		t.Parallel()
+
+		promptPath := filepath.Join(t.TempDir(), "prompt.md")
+		if err := os.WriteFile(promptPath, []byte("Review every edge.\n"), 0o600); err != nil {
+			t.Fatalf("os.WriteFile(prompt) error = %v", err)
+		}
+		current := AgentRecord{
+			Name: "coder", Provider: "fake", Model: "old", Prompt: "Code.", Speed: contract.SpeedNormal,
+			ACPOptions: []contract.AgentACPOptionSelection{
+				{ID: "context", ValueID: "512k"}, {ID: "thinking", BoolValue: new(true)},
+			},
+			Origin: contract.AgentOriginWorkspace, WorkspaceID: "ws-1", DefinitionDigest: "digest-1",
+			Skills: &contract.CreateAgentSkillsConfig{Disabled: []string{"legacy"}},
+		}
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getAgentFn: func(_ context.Context, name string, query AgentQuery) (AgentRecord, error) {
+				if name != "coder" || query.Workspace != "ws-1" {
+					t.Fatalf("GetAgent() = %q/%#v", name, query)
+				}
+				return current, nil
+			},
+			updateAgentFn: func(_ context.Context, name string, request contract.UpdateAgentRequest) (AgentRecord, error) {
+				if name != "coder" || request.Workspace != "ws-1" || request.ExpectedDigest != "digest-1" {
+					t.Fatalf("UpdateAgent() route/request = %q/%#v", name, request)
+				}
+				if len(request.Agent.MCPServers) != 1 || request.Agent.MCPServers[0].Name != "team-docs" ||
+					!request.Agent.MCPServers[0].Reference {
+					t.Fatalf("MCP reference = %#v", request.Agent.MCPServers)
+				}
+				if request.Agent.Model != "new" || request.Agent.Prompt != "Review every edge." ||
+					request.Agent.Speed != contract.SpeedFast || len(request.Agent.ACPOptions) != 2 ||
+					request.Agent.ACPOptions[0].ID != "context" || request.Agent.ACPOptions[0].ValueID != "1m" ||
+					request.Agent.ACPOptions[1].ID != "thinking" || request.Agent.ACPOptions[1].BoolValue == nil ||
+					!*request.Agent.ACPOptions[1].BoolValue ||
+					request.Agent.Skills == nil ||
+					!slices.Equal(request.Agent.Skills.Disabled, []string{"security-audit"}) {
+					t.Fatalf("UpdateAgent() agent = %#v", request.Agent)
+				}
+				updated := current
+				updated.Model = request.Agent.Model
+				updated.Prompt = request.Agent.Prompt
+				updated.DefinitionDigest = "digest-2"
+				return updated, nil
+			},
+		})
+
+		stdout, _, err := executeRootCommand(
+			t, deps, "agent", "update", "coder", "--workspace", "ws-1",
+			"--expected-digest", "digest-1", "--model", "new", "--prompt-file", promptPath, "-o", "json",
+			"--disable-skill", "security-audit", "--speed", "fast", "--acp-option", "context=1m",
+			"--acp-toggle", "thinking=true", "--mcp-server", " team-docs ",
+		)
+		if err != nil || !strings.Contains(stdout, `"definition_digest": "digest-2"`) {
+			t.Fatalf("agent update = %q, %v", stdout, err)
+		}
+	})
+
+	t.Run("Should clear disabled skills when the flag is explicitly empty", func(t *testing.T) {
+		t.Parallel()
+
+		current := AgentRecord{
+			Name:             "coder",
+			Provider:         "fake",
+			Prompt:           "Code.",
+			DefinitionDigest: "digest-1",
+			Skills:           &contract.CreateAgentSkillsConfig{Disabled: []string{"legacy"}},
+		}
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+				return current, nil
+			},
+			updateAgentFn: func(
+				_ context.Context,
+				_ string,
+				request contract.UpdateAgentRequest,
+			) (AgentRecord, error) {
+				if request.Agent.Skills == nil || len(request.Agent.Skills.Disabled) != 0 {
+					t.Fatalf("UpdateAgent() skills = %#v, want explicit empty disabled list", request.Agent.Skills)
+				}
+				return current, nil
+			},
+		})
+
+		if _, _, err := executeRootCommand(
+			t, deps, "agent", "update", "coder", "--expected-digest", "digest-1",
+			"--disable-skill", "",
+		); err != nil {
+			t.Fatalf("agent update clear disabled skills error = %v", err)
+		}
+	})
+
+	t.Run("Should replace, keep, and clear the fallback chain in declaration order", func(t *testing.T) {
+		t.Parallel()
+
+		seatTwo := "CLAUDE_CONFIG_DIR=/Users/ada/.claude-work claude --acp"
+		current := AgentRecord{
+			Name: "reviewer", Provider: "claude", Model: "opus-4-8", Prompt: "Review.",
+			DefinitionDigest: "digest-1",
+			FallbackChain: []contract.RoleFallbackStatus{{
+				Provider: "claude", Model: "opus-4-8", Command: "claude --acp", CommandFingerprint: "sha256:old",
+			}},
+		}
+		for _, tc := range []struct {
+			name string
+			args []string
+			want []contract.AgentFallbackRoutePayload
+		}{
+			{
+				name: "replace",
+				args: []string{
+					"--fallback-route", "provider=claude,model=opus-4-8,command=" + seatTwo + ",x='a, b'",
+					"--fallback-route", "provider=cursor,model=grok-4.6,reasoning_effort=high",
+				},
+				want: []contract.AgentFallbackRoutePayload{
+					{Provider: "claude", Model: "opus-4-8", Command: seatTwo + ",x='a, b'"},
+					{Provider: "cursor", Model: "grok-4.6", ReasoningEffort: "high"},
+				},
+			},
+			{
+				name: "keep",
+				args: []string{"--model", "opus-4-8"},
+				want: []contract.AgentFallbackRoutePayload{
+					{Provider: "claude", Model: "opus-4-8", Command: "claude --acp"},
+				},
+			},
+			{name: "clear", args: []string{"--clear-fallback-chain"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				var got []contract.AgentFallbackRoutePayload
+				deps := newWorkspaceTestDeps(t, &stubClient{
+					getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+						return current, nil
+					},
+					updateAgentFn: func(
+						_ context.Context,
+						_ string,
+						request contract.UpdateAgentRequest,
+					) (AgentRecord, error) {
+						got = request.Agent.FallbackChain
+						return current, nil
+					},
+				})
+				args := append([]string{"agent", "update", "reviewer", "--expected-digest", "digest-1"}, tc.args...)
+				if _, _, err := executeRootCommand(t, deps, args...); err != nil {
+					t.Fatalf("agent update fallback chain error = %v", err)
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("UpdateAgent() fallback_chain = %#v, want %#v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("Should print the fallback chain in agent human output", func(t *testing.T) {
+		t.Parallel()
+
+		seatTwo := "CLAUDE_CONFIG_DIR=/Users/ada/.claude-work claude --acp"
+		record := AgentRecord{
+			Name: "reviewer", Provider: "claude", Prompt: "Review.", DefinitionDigest: "digest-1",
+			FallbackChain: []contract.RoleFallbackStatus{{Provider: "claude", Model: "opus-4-8", Command: seatTwo}},
+		}
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+				return record, nil
+			},
+			updateAgentFn: func(context.Context, string, contract.UpdateAgentRequest) (AgentRecord, error) {
+				return record, nil
+			},
+		})
+		stdout, _, err := executeRootCommand(
+			t, deps, "agent", "update", "reviewer", "--expected-digest", "digest-1",
+			"--fallback-route", "provider=claude,model=opus-4-8,command="+seatTwo,
+		)
+		if err != nil {
+			t.Fatalf("agent update human output error = %v", err)
+		}
+		for _, want := range []string{"Fallback Chain", "opus-4-8", seatTwo} {
+			if !strings.Contains(stdout, want) {
+				t.Fatalf("agent human output missing %q:\n%s", want, stdout)
+			}
+		}
+	})
+
+	t.Run(
+		"Should clear provider-specific settings when provider changes without explicit override flags",
+		func(t *testing.T) {
+			t.Parallel()
+
+			current := AgentRecord{
+				Name:             "coder",
+				Provider:         "claude",
+				Command:          "claude-runtime",
+				Model:            "claude-sonnet-5",
+				ReasoningEffort:  "high",
+				Prompt:           "Code.",
+				DefinitionDigest: "digest-1",
+				ACPOptions: []contract.AgentACPOptionSelection{
+					{ID: "context", ValueID: "1m"},
+				},
+			}
+			deps := newWorkspaceTestDeps(t, &stubClient{
+				getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+					return current, nil
+				},
+				updateAgentFn: func(
+					_ context.Context,
+					_ string,
+					request contract.UpdateAgentRequest,
+				) (AgentRecord, error) {
+					if request.Agent.Provider != "mock" {
+						t.Fatalf("UpdateAgent() provider = %q, want mock", request.Agent.Provider)
+					}
+					if request.Agent.Command != "" {
+						t.Fatalf("UpdateAgent() command = %q, want empty", request.Agent.Command)
+					}
+					if request.Agent.Model != "" {
+						t.Fatalf("UpdateAgent() model = %q, want empty", request.Agent.Model)
+					}
+					if request.Agent.ReasoningEffort != "" {
+						t.Fatalf("UpdateAgent() reasoning_effort = %q, want empty", request.Agent.ReasoningEffort)
+					}
+					if len(request.Agent.ACPOptions) != 0 {
+						t.Fatalf("UpdateAgent() acp_options = %#v, want empty", request.Agent.ACPOptions)
+					}
+					return current, nil
+				},
+			})
+			if _, _, err := executeRootCommand(
+				t, deps, "agent", "update", "coder", "--expected-digest", "digest-1",
+				"--provider", "mock",
+			); err != nil {
+				t.Fatalf("agent update error = %v", err)
+			}
+		},
+	)
+
+	t.Run("Should preserve provider-specific settings for equivalent provider names", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name              string
+			currentProvider   string
+			requestedProvider string
+		}{
+			{
+				name:              "Should preserve settings across a provider alias",
+				currentProvider:   "kimi",
+				requestedProvider: "moonshot",
+			},
+			{
+				name:              "Should preserve settings across provider casing",
+				currentProvider:   "CLAUDE",
+				requestedProvider: "claude",
+			},
+		}
+		for _, test := range tests {
+			t.Run(test.name, func(t *testing.T) {
+				t.Parallel()
+
+				current := AgentRecord{
+					Name:             "coder",
+					Provider:         test.currentProvider,
+					Command:          "provider-runtime",
+					Model:            "provider-model",
+					ReasoningEffort:  "high",
+					Prompt:           "Code.",
+					DefinitionDigest: "digest-1",
+					ACPOptions: []contract.AgentACPOptionSelection{
+						{ID: "context", ValueID: "1m"},
+					},
+				}
+				deps := newWorkspaceTestDeps(t, &stubClient{
+					getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+						return current, nil
+					},
+					updateAgentFn: func(
+						_ context.Context,
+						_ string,
+						request contract.UpdateAgentRequest,
+					) (AgentRecord, error) {
+						if request.Agent.Provider != test.requestedProvider {
+							t.Fatalf(
+								"UpdateAgent() provider = %q, want %q",
+								request.Agent.Provider,
+								test.requestedProvider,
+							)
+						}
+						if request.Agent.Command != current.Command || request.Agent.Model != current.Model ||
+							request.Agent.ReasoningEffort != current.ReasoningEffort ||
+							!slices.Equal(request.Agent.ACPOptions, current.ACPOptions) {
+							t.Fatalf("UpdateAgent() runtime settings = %#v, want %#v", request.Agent, current)
+						}
+						return current, nil
+					},
+				})
+				if _, _, err := executeRootCommand(
+					t, deps, "agent", "update", "coder", "--expected-digest", "digest-1",
+					"--provider", test.requestedProvider,
+				); err != nil {
+					t.Fatalf("agent update error = %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("Should name a missing prompt file", func(t *testing.T) {
+		t.Parallel()
+
+		missing := filepath.Join(t.TempDir(), "missing.md")
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+				return AgentRecord{Name: "coder", Provider: "fake", Prompt: "Code."}, nil
+			},
+		})
+		_, _, err := executeRootCommand(
+			t, deps, "agent", "update", "coder", "--expected-digest", "digest-1", "--prompt-file", missing,
+		)
+		if err == nil || !strings.Contains(err.Error(), missing) {
+			t.Fatalf("agent update missing prompt error = %v, want path %q", err, missing)
+		}
+	})
+
+	t.Run("Should render a digest conflict as structured invalid input", func(t *testing.T) {
+		t.Parallel()
+
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+				return AgentRecord{Name: "coder", Provider: "fake", Prompt: "Code."}, nil
+			},
+			updateAgentFn: func(context.Context, string, contract.UpdateAgentRequest) (AgentRecord, error) {
+				return AgentRecord{}, &daemonAPIError{
+					statusCode: http.StatusConflict,
+					payload:    contract.ErrorPayload{Error: "api: agent definition conflict"},
+				}
+			},
+		})
+		exitCode, _, stderr := executeRootCommandWithExit(
+			t, deps, "agent", "update", "coder", "--expected-digest", "stale", "-o", "json",
+		)
+		const wantStderr = "{\"error\":\"api: agent definition conflict\"}\n"
+		if exitCode != agentidentity.ExitIdentityInvalid || stderr != wantStderr {
+			t.Fatalf("agent update conflict exit/stderr = %d/%q", exitCode, stderr)
+		}
+	})
+}
+
+func TestAgentDeleteCommand(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should decline a TTY prompt without calling the daemon", func(t *testing.T) {
+		t.Parallel()
+
+		called := false
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			deleteAgentFn: func(context.Context, string, string) (contract.DeleteAgentResponse, error) {
+				called = true
+				return contract.DeleteAgentResponse{}, nil
+			},
+		})
+		deps.inputIsTerminal = func(io.Reader) bool { return true }
+		cmd := newRootCommand(deps)
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		cmd.SetIn(strings.NewReader("n\n"))
+		cmd.SetArgs([]string{"agent", "delete", "coder"})
+		err := cmd.ExecuteContext(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "declined") || called {
+			t.Fatalf("agent delete decline error/called = %v/%t", err, called)
+		}
+		if !strings.Contains(stderr.String(), `Delete agent "coder"? [y/N]`) {
+			t.Fatalf("agent delete prompt = %q", stderr.String())
+		}
+	})
+
+	t.Run("Should require yes for structured output before calling the daemon", func(t *testing.T) {
+		t.Parallel()
+
+		called := false
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			deleteAgentFn: func(context.Context, string, string) (contract.DeleteAgentResponse, error) {
+				called = true
+				return contract.DeleteAgentResponse{}, nil
+			},
+		})
+		_, _, err := executeRootCommand(t, deps, "agent", "delete", "coder", "-o", "toon")
+		if err == nil || !strings.Contains(err.Error(), "requires --yes") || called {
+			t.Fatalf("agent delete structured consent error/called = %v/%t", err, called)
+		}
+	})
+
+	t.Run("Should emit the unshadowed origin in structured output", func(t *testing.T) {
+		t.Parallel()
+
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			deleteAgentFn: func(_ context.Context, name string, workspace string) (contract.DeleteAgentResponse, error) {
+				if name != "coder" || workspace != "ws-1" {
+					t.Fatalf("DeleteAgent() = %q/%q", name, workspace)
+				}
+				return contract.DeleteAgentResponse{
+					Name: name, Origin: contract.AgentOriginWorkspace, UnshadowedOrigin: contract.AgentOriginGlobal,
+				}, nil
+			},
+		})
+		stdout, _, err := executeRootCommand(
+			t, deps, "agent", "delete", "coder", "--workspace", "ws-1", "--yes", "-o", "json",
+		)
+		if err != nil || !strings.Contains(stdout, `"unshadowed_origin": "global"`) {
+			t.Fatalf("agent delete output/error = %q/%v", stdout, err)
+		}
+	})
+}
+
+func TestAgentDuplicateCommand(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should infer a workspace for workspace scope", func(t *testing.T) {
+		t.Parallel()
+
+		var captured contract.DuplicateAgentRequest
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getWorkspaceFn: func(_ context.Context, ref string) (WorkspaceDetailRecord, error) {
+				if ref != "/workspace/project" {
+					t.Fatalf("GetWorkspace() ref = %q, want cwd", ref)
+				}
+				return WorkspaceDetailRecord{Workspace: WorkspaceRecord{ID: "ws-cwd"}}, nil
+			},
+			duplicateAgentFn: func(
+				_ context.Context,
+				_ string,
+				request contract.DuplicateAgentRequest,
+			) (AgentRecord, error) {
+				captured = request
+				return AgentRecord{Name: "reviewer"}, nil
+			},
+		})
+		_, _, err := executeRootCommand(
+			t, deps, "agent", "duplicate", "coder", "reviewer", "--scope", "workspace",
+		)
+		if err != nil {
+			t.Fatalf("agent duplicate error = %v", err)
+		}
+		if captured.Workspace != "ws-cwd" {
+			t.Fatalf("request.Workspace = %q, want ws-cwd", captured.Workspace)
+		}
+	})
+
+	t.Run("Should map override flags to one server-side duplicate request", func(t *testing.T) {
+		t.Parallel()
+
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			duplicateAgentFn: func(_ context.Context, source string, request contract.DuplicateAgentRequest) (AgentRecord, error) {
+				if source != "coder" {
+					t.Fatalf("DuplicateAgent() source = %q", source)
+				}
+				if request.Name != "reviewer" ||
+					request.Scope != contract.AgentCreateScopeWorkspace ||
+					request.Workspace != "ws-1" ||
+					request.Overrides == nil ||
+					request.Overrides.Model != "new" || request.Overrides.Speed != contract.SpeedFast ||
+					len(request.Overrides.ACPOptions) != 2 || request.Overrides.ACPOptions[0].ID != "context" ||
+					request.Overrides.ACPOptions[0].ValueID != "1m" || request.Overrides.ACPOptions[1].ID != "thinking" ||
+					request.Overrides.ACPOptions[1].BoolValue == nil || !*request.Overrides.ACPOptions[1].BoolValue ||
+					request.Overrides.Prompt != "Review." ||
+					request.Overrides.Skills == nil ||
+					!slices.Equal(request.Overrides.Skills.Disabled, []string{"legacy-review"}) {
+					t.Fatalf("DuplicateAgent() = %q/%#v", source, request)
+				}
+				return AgentRecord{
+					Name: "reviewer", Provider: "fake", Model: "new", Prompt: "Review.",
+					Origin: contract.AgentOriginWorkspace, WorkspaceID: "ws-1", DefinitionDigest: "copy-digest",
+				}, nil
+			},
+		})
+		stdout, _, err := executeRootCommand(
+			t, deps, "agent", "duplicate", "coder", "reviewer", "--scope", "workspace",
+			"--workspace", "ws-1", "--model", "new", "--prompt", "Review.",
+			"--disable-skill", "legacy-review", "--speed", "fast", "--acp-option", "context=1m",
+			"--acp-toggle", "thinking=true", "-o", "json",
+		)
+		if err != nil || !strings.Contains(stdout, `"name": "reviewer"`) {
+			t.Fatalf("agent duplicate output/error = %q/%v", stdout, err)
+		}
+	})
+
+	t.Run("Should render an existing target conflict deterministically", func(t *testing.T) {
+		t.Parallel()
+
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			duplicateAgentFn: func(context.Context, string, contract.DuplicateAgentRequest) (AgentRecord, error) {
+				return AgentRecord{}, &daemonAPIError{
+					statusCode: http.StatusConflict,
+					payload:    contract.ErrorPayload{Error: "api: agent definition already exists"},
+				}
+			},
+		})
+		exitCode, _, stderr := executeRootCommandWithExit(
+			t, deps, "agent", "duplicate", "coder", "reviewer", "-o", "json",
+		)
+		if exitCode != agentidentity.ExitIdentityInvalid || !strings.Contains(stderr, "already exists") {
+			t.Fatalf("agent duplicate conflict exit/stderr = %d/%q", exitCode, stderr)
+		}
+	})
+}
+
+func TestAgentWorkspaceFlagRejectsEmptyExplicitValue(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should reject an explicitly blank workspace flag", func(t *testing.T) {
+		t.Parallel()
+
+		deps := newWorkspaceTestDeps(t, &stubClient{})
+		_, _, err := executeRootCommand(t, deps, "agent", "list", "--workspace", " ")
+		if err == nil {
+			t.Fatal("agent list --workspace blank error = nil, want error")
+		}
+		if !strings.Contains(err.Error(), "workspace flag cannot be empty") {
+			t.Fatalf("agent list --workspace blank error = %v, want workspace flag message", err)
+		}
+	})
+}
+
+func TestAgentDefinitionDaemonErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should preserve a not-found API error and unavailable exit code", func(t *testing.T) {
+		t.Parallel()
+
+		deps := newWorkspaceTestDeps(t, &stubClient{
+			getAgentFn: func(context.Context, string, AgentQuery) (AgentRecord, error) {
+				return AgentRecord{}, &daemonAPIError{
+					statusCode: http.StatusNotFound,
+					payload:    contract.ErrorPayload{Error: `uds: agent "missing" is not available`},
+				}
+			},
+		})
+		exitCode, _, stderr := executeRootCommandWithExit(
+			t,
+			deps,
+			"agent",
+			"info",
+			"missing",
+			"-o",
+			"json",
+		)
+		if exitCode != agentidentity.ExitUnavailable {
+			t.Fatalf("agent info missing exit code = %d, want %d", exitCode, agentidentity.ExitUnavailable)
+		}
+		var payload contract.ErrorPayload
+		if err := json.Unmarshal([]byte(stderr), &payload); err != nil {
+			t.Fatalf("json.Unmarshal(agent info error) = %v; stderr=%s", err, stderr)
+		}
+		if !strings.Contains(payload.Error, "missing") {
+			t.Fatalf("agent info error payload = %#v, want missing agent", payload)
+		}
+	})
+}
+
+func TestAgentIdentityFlags(t *testing.T) {
+	// Invariant: changing avatar modes clears incompatible fields; owner: CLI request construction.
+	t.Run("Should switch an existing icon to a valid generated avatar", func(t *testing.T) {
+		t.Parallel()
+		cmd := newAgentCreateCommand(commandDeps{})
+		if err := cmd.ParseFlags([]string{"--appearance-avatar", "generated"}); err != nil {
+			t.Fatal(err)
+		}
+		p := contract.CreateAgentPayload{
+			Name:       "triage",
+			Appearance: map[string]any{"version": 1, "avatar": "icon", "icon": "compass", "color": "#123456"},
+		}
+		if err := applyAgentIdentityFlags(cmd, &p, agentDefinitionFlags{avatar: "generated"}); err != nil {
+			t.Fatal(err)
+		}
+		if p.Appearance["icon"] != nil || p.Appearance["emoji"] != nil || p.Appearance["seed"] != "triage" ||
+			p.Appearance["generation"] != 1 {
+			t.Fatalf("appearance=%v", p.Appearance)
+		}
+		overrides, err := duplicateAgentOverridesFromFlags(cmd, "copy", agentDefinitionFlags{avatar: "generated"})
+		if err != nil || overrides.Appearance["seed"] != "copy" {
+			t.Fatalf("duplicate=%+v %v", overrides, err)
+		}
+	})
+	t.Run("Should send an icon without its plate and drop the plate choice on a generated face", func(t *testing.T) {
+		t.Parallel()
+		cmd := newAgentCreateCommand(commandDeps{})
+		if err := cmd.ParseFlags(
+			[]string{"--appearance-icon", "code-xml", "--appearance-background", "none"},
+		); err != nil {
+			t.Fatal(err)
+		}
+		p := contract.CreateAgentPayload{Name: "builder"}
+		if err := applyAgentIdentityFlags(
+			cmd, &p, agentDefinitionFlags{icon: "code-xml", background: "none", color: "#7c5cff"},
+		); err != nil {
+			t.Fatal(err)
+		}
+		if p.Appearance["avatar"] != "icon" || p.Appearance["background"] != "none" ||
+			compozyconfig.ValidateAgentAppearance(p.Appearance) != nil {
+			t.Fatalf("appearance=%v", p.Appearance)
+		}
+		generated := newAgentCreateCommand(commandDeps{})
+		if err := generated.ParseFlags([]string{"--appearance-avatar", "generated"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := applyAgentIdentityFlags(generated, &p, agentDefinitionFlags{avatar: "generated"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, kept := p.Appearance["background"]; kept || compozyconfig.ValidateAgentAppearance(p.Appearance) != nil {
+			t.Fatalf("generated appearance=%v", p.Appearance)
+		}
+	})
+	t.Run("Should refuse a lone plate choice that would replace a duplicate's face", func(t *testing.T) {
+		t.Parallel()
+		cmd := newAgentCreateCommand(commandDeps{})
+		if err := cmd.ParseFlags([]string{"--appearance-background", "none"}); err != nil {
+			t.Fatal(err)
+		}
+		overrides, err := duplicateAgentOverridesFromFlags(cmd, "copy", agentDefinitionFlags{background: "none"})
+		if !errors.Is(err, errAppearanceBackgroundNeedsSymbol) || overrides != nil {
+			t.Fatalf("duplicate=%+v err=%v", overrides, err)
+		}
+	})
+	t.Parallel()
+	t.Run("Should send explicit identity and emoji appearance flags", func(t *testing.T) {
+		t.Parallel()
+		cmd := newAgentCreateCommand(commandDeps{})
+		if err := cmd.ParseFlags(
+			[]string{"--display-name", "Triage Lead", "--kind", "always_on", "--appearance-emoji", "🦊"},
+		); err != nil {
+			t.Fatal(err)
+		}
+		f := agentDefinitionFlags{displayName: "Triage Lead", kind: "always_on", emoji: "🦊"}
+		p := contract.CreateAgentPayload{Name: "triage"}
+		if err := applyAgentIdentityFlags(cmd, &p, f); err != nil {
+			t.Fatal(err)
+		}
+		if p.DisplayName == nil || *p.DisplayName != "Triage Lead" || p.Kind != "always_on" ||
+			p.Appearance["avatar"] != "emoji" {
+			t.Fatalf("identity flags: %#v", p)
+		}
+	})
+}
+
+func TestAgentInstanceCommands(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"create", []string{"create", "triage"}, "Triage Lead is always-on in Global\nMain session: sess-main\n"},
+		{"adopt", []string{"adopt", "triage", "--session", "sess-main"}, "Triage Lead is always-on in Global\nMain session: sess-main\n"},
+		{"pick", []string{"pick", "ainst-test", "report-test", "1", "--global"}, "Picked proposal 1 (queued)\n"},
+		{"dismiss", []string{"dismiss", "triage", "report-test", "2"}, "Proposal 2 dismissed\n"},
+		{"snooze", []string{"snooze", "ainst-test", "report-test", "2", "--workspace", "work", "--until", "2027-01-09T08:00:00Z"}, "Proposal 2 snoozed until 2027-01-09T08:00:00Z\n"},
+		{"unsnooze", []string{"unsnooze", "ainst-test", "report-test", "2", "--json"}, "{\"cleared\":true}\n"},
+		{"pause", []string{"pause", "ainst-test"}, "Triage Lead paused in Global\n"},
+		{"resume", []string{"resume", "ainst-test"}, "Triage Lead resumed in Global\n"},
+		{"archive", []string{"archive", "ainst-test"}, "Triage Lead archived in Global. Its sessions stay in history.\n"},
+		{"unarchive by ID", []string{"unarchive", "ainst-test", "--global"}, "Triage Lead restored in Global\n"},
+		{"unarchive by name", []string{"unarchive", "triage", "--global"}, "Triage Lead restored in Global\n"},
+		{"checks off", []string{"checks", "off", "ainst-test"}, "Checks off for Triage Lead in Global\n"},
+		{"ensure-main", []string{"ensure-main", "ainst-test"}, "Main session: sess-main\n"},
+		{"clear-main", []string{"clear-main", "ainst-test"}, "Triage Lead main session cleared in Global. " +
+			"Queued inputs and memory are kept.\nMain session: sess-main\n"},
+		{"show", []string{"show", "ainst-test", "--all-profiles"}, "ainst-test\ttriage\tactive\nProfile: work\nMain session: sess-main\n" +
+			"Pause reason: \nUnattended turns: 0/0\nHeld wakes: 0\nChecks: off\nSkill auto-approve: off\n"},
+		{
+			"authorization-filtered peer list",
+			[]string{"list", "--peers", "--all-workspaces", "--profile", "default"},
+			"Access restrictions hid every peer candidate.\n",
+		},
+		{"reported check", []string{"check", "ainst-test"}, "Check finished: 1 proposal delivered\n"},
+	} {
+		t.Run("Should render the approved "+tc.name+" result", func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				body := `{"instance":{"id":"ainst-test","agent_name":"triage","label":"Triage Lead","scope":"Global","state":"active","main_session_id":"sess-main","profile_id":"profile-work","profile_name":"work"}}`
+				switch r.URL.Path {
+				case "/api/profiles":
+					body = `[{"name":"default","state":"active"}]`
+				case "/api/workspaces/work":
+					body = `{"workspace":{"id":"ws-work","name":"work"}}`
+				case "/api/agent-instances",
+					"/api/agent-instances/adopt",
+					"/api/agent-instances/ainst-test/pause",
+					"/api/agent-instances/ainst-test/resume",
+					"/api/agent-instances/ainst-test/unarchive",
+					"/api/agent-instances/ainst-test/ensure-main":
+					switch {
+					case tc.name == "dismiss" && r.URL.Path == "/api/agent-instances" && r.Method == http.MethodGet:
+						if r.URL.Query().Get("workspace") != "@user" || r.URL.Query().Get("agent") != "triage" {
+							t.Errorf("dismiss scope=%s", r.URL.RawQuery)
+						}
+						body = `{"instances":[{"id":"ainst-test","agent_name":"triage"}]}`
+					case r.URL.Path == "/api/agent-instances" && r.Method == http.MethodGet &&
+						r.URL.Query().Get("state") == "archived":
+						if r.URL.Query().Get("workspace") != "@user" || r.URL.Query().Get("agent") != "triage" {
+							t.Errorf("unexpected archive scope: %s", r.URL.RawQuery)
+						}
+						body = `{"instances":[{"id":"ainst-test","agent_name":"triage"}]}`
+					case r.URL.Path == "/api/agent-instances" &&
+						r.Method == http.MethodGet &&
+						r.URL.Query().Get("peers") == "true":
+						if query := r.URL.Query(); query.Get("all_workspaces") != "true" ||
+							query.Get("profile") != "default" || query.Get("all_profiles") == "true" ||
+							query.Get("workspace") != "" {
+							t.Errorf("unexpected peer list scope: %s", r.URL.RawQuery)
+						}
+						body = `{"instances":[],"peers_note":"Access restrictions hid every peer candidate."}`
+					case r.Method != http.MethodPost:
+						t.Errorf("unexpected method %s", r.Method)
+					}
+				case "/api/agent-instances/ainst-test":
+					if tc.name == "snooze" {
+						body = `{"instance":{"id":"ainst-test","agent_name":"triage","workspace_id":"ws-work"}}`
+					}
+					if r.Method == http.MethodDelete {
+						w.WriteHeader(204)
+						return
+					}
+					if wantAll := slices.Contains(tc.args, "--all-profiles"); r.Method == http.MethodGet &&
+						(r.URL.Query().Get("all_profiles") == "true") != wantAll {
+						t.Errorf("all_profiles query = %q, want selector %v", r.URL.RawQuery, wantAll)
+					}
+					if r.Method != http.MethodGet && r.Method != http.MethodPatch {
+						t.Errorf("unexpected method %s", r.Method)
+					}
+				case "/api/workspaces/@user/sessions/sess-main/clear":
+					if r.Method != http.MethodPost || tc.name != "clear-main" {
+						t.Errorf("unexpected session clear: %s for %s", r.Method, tc.name)
+					}
+					body = `{"session":{"id":"sess-main"}}`
+				case "/api/agent-instances/ainst-test/check":
+					body = `{"occurrence_id":"occ-test"}`
+				case "/api/agent-instances/ainst-test/occurrences/occ-test":
+					body = `{"state":"finished","result":"reported","reason":"reported","report_id":"report-test"}`
+				case "/api/agent-instances/ainst-test/reports/report-test/dismiss",
+					"/api/agent-instances/ainst-test/reports/report-test/snooze",
+					"/api/agent-instances/ainst-test/reports/report-test/unsnooze":
+					var request contract.AgentInstanceSnoozeRequest
+					if err := json.NewDecoder(r.Body).
+						Decode(&request); err != nil || request.Proposal == nil || *request.Proposal != 1 || r.Method != "POST" ||
+						!strings.HasSuffix(r.URL.Path, "/"+tc.name) {
+						t.Errorf("%s request=%+v err=%v", r.URL.Path, request, err)
+					}
+					switch tc.name {
+					case "snooze":
+						if request.Until != "2027-01-09T08:00:00Z" {
+							t.Errorf("until=%s", request.Until)
+						}
+						body = `{"disposition":{"state":"snoozed","snoozed_until":"2027-01-09T08:00:00Z"}}`
+					case "dismiss":
+						body = `{"disposition":{"state":"dismissed"}}`
+					case "unsnooze":
+						body = `{"cleared":true}`
+					}
+				case "/api/agent-instances/ainst-test/reports/report-test/pick":
+					var request contract.AgentInstancePickRequest
+					if err := json.NewDecoder(r.Body).
+						Decode(&request); err != nil || request.Proposal == nil || *request.Proposal != 0 ||
+						r.Method != "POST" {
+						t.Errorf("pick request=%+v method=%s err=%v", request, r.Method, err)
+					}
+					body = `{"pick":{"report_id":"report-test","proposal_index":0,"actor":"operator","state":"queued"}}`
+				case "/api/agent-instances/ainst-test/reports":
+					body = `{"reports":[{"id":"report-test","kind":"proposal","state":"delivered","proposals":[{"title":"Review","body":"Review work"}]}]}`
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(404)
+					return
+				}
+				if _, err := io.WriteString(w, body); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			target, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &daemonClient{
+				target: LocalClientTarget("/tmp/compozy.sock"),
+				httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+					return server.Client().Transport.RoundTrip(r)
+				})},
+			}
+			args := append([]string{"agent", "instance"}, tc.args...)
+			if !slices.Contains(tc.args, "--all-workspaces") && !slices.Contains(tc.args, "--workspace") &&
+				!slices.Contains(tc.args, "--global") {
+				args = append(args, "--global")
+			}
+			stdout, _, err := executeRootCommand(t, newWorkspaceTestDeps(t, client), args...)
+			if err != nil || stdout != tc.want {
+				t.Fatalf("output=%q err=%v, want %q", stdout, err, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		verb, code string
+		status     int
+	}{
+		{"dismiss", "proposal_disposition_operator_only", 403},
+		{"unsnooze", "report_not_found", 404},
+		{"dismiss", "proposal_already_picked", 409},
+		{"snooze", "invalid_snooze_time", 422},
+	} {
+		t.Run("Should return exit one and the daemon code for "+tc.code, func(t *testing.T) {
+			t.Parallel()
+			client := &daemonClient{
+				target: LocalClientTarget("/tmp/compozy.sock"),
+				httpClient: &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					res := httptest.NewRecorder()
+					res.Header().Set("Content-Type", "application/json")
+					body := `{"instance":{"id":"ainst-test"}}`
+					if req.URL.Path == "/api/profiles" {
+						body = `[{"name":"default","state":"active"}]`
+					} else if req.Method == http.MethodPost {
+						res.WriteHeader(tc.status)
+						body = `{"code":"` + tc.code + `","error":"invalid proposal"}`
+					}
+					if _, err := res.WriteString(body); err != nil {
+						return nil, err
+					}
+					return res.Result(), nil
+				})},
+			}
+			args := []string{"agent", "instance", tc.verb, "ainst-test", "report", "1", "--global", "--json"}
+			if tc.verb == "snooze" {
+				args = append(args, "--until", "2020-01-01T00:00:00Z")
+			}
+			exit, stdout, stderr := executeRootCommandWithExit(t, newWorkspaceTestDeps(t, client), args...)
+			var failure contract.ErrorPayload
+			if err := json.Unmarshal(
+				[]byte(stderr),
+				&failure,
+			); err != nil || exit != 1 || stdout != "" ||
+				failure.Code != tc.code {
+				t.Fatalf("exit=%d stdout=%q stderr=%q err=%v", exit, stdout, stderr, err)
+			}
+		})
+	}
+
+	for _, verb := range []string{"dismiss", "snooze", "unsnooze"} {
+		t.Run("Should refuse "+verb+" from an agent before client creation", func(t *testing.T) {
+			t.Parallel()
+			deps := newWorkspaceTestDeps(t, nil)
+			deps.getenv = func(key string) string {
+				if key == agentidentity.EnvSessionID {
+					return "session"
+				}
+				return ""
+			}
+			deps.newClient = func(ClientTarget) (DaemonClient, error) {
+				t.Error("unexpected client")
+				return nil, errors.New("unexpected client")
+			}
+			_, _, err := executeRootCommand(t, deps, "agent", "instance", verb, "ainst-test", "report", "1", "--global")
+			if err == nil || !strings.Contains(err.Error(), "proposal_disposition_operator_only") {
+				t.Fatalf("operator guard: %v", err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		code string
+	}{
+		{"zero", []string{"dismiss", "ainst-test", "report", "0"}, "proposal_out_of_range"},
+		{"missing time", []string{"snooze", "ainst-test", "report", "1"}, "invalid_snooze_time"},
+		{"invalid time", []string{"snooze", "ainst-test", "report", "1", "--until", "tomorrow"}, "invalid_snooze_time"},
+	} {
+		t.Run("Should reject invalid proposal input "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := append([]string{"agent", "instance"}, tc.args...)
+			_, _, err := executeRootCommand(t, newWorkspaceTestDeps(t, nil), args...)
+			if err == nil || !strings.Contains(err.Error(), tc.code) {
+				t.Fatalf("expected %s, got %v", tc.code, err)
+			}
+		})
+	}
+	t.Run("Should refuse a pick from an agent session before calling the daemon", func(t *testing.T) {
+		t.Parallel()
+		deps := newWorkspaceTestDeps(t, nil)
+		deps.newClient = func(ClientTarget) (DaemonClient, error) {
+			t.Error("agent pick reached the daemon client")
+			return nil, errors.New("unexpected client")
+		}
+		deps.getenv = func(key string) string {
+			if key == agentidentity.EnvSessionID {
+				return "sess-agent"
+			}
+			return ""
+		}
+		_, _, err := executeRootCommand(
+			t,
+			deps,
+			"agent", "instance", "pick", "ainst-test", "report-test", "1", "--global",
+		)
+		if err == nil || !strings.Contains(err.Error(), "proposal_pick_operator_only") {
+			t.Fatalf("agent pick err=%v", err)
+		}
+	})
+
+	t.Run("Should refuse clear-main from an agent session before calling the daemon", func(t *testing.T) {
+		t.Parallel()
+		deps := newWorkspaceTestDeps(t, nil)
+		deps.newClient = func(ClientTarget) (DaemonClient, error) {
+			t.Error("agent clear-main reached the daemon client")
+			return nil, errors.New("unexpected client")
+		}
+		deps.getenv = func(key string) string {
+			if key == agentidentity.EnvSessionID {
+				return "sess-agent"
+			}
+			return ""
+		}
+		_, _, err := executeRootCommand(t, deps, "agent", "instance", "clear-main", "ainst-test", "--global")
+		if err == nil || !strings.Contains(err.Error(), "clear_main_operator_only") {
+			t.Fatalf("agent clear-main err=%v", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		status string
+		exit   int
+	}{
+		{"ok", 0}, {"skipped", 0}, {"failed", 1}, {"incomplete_read", 1}, {"no-wait", 0}, {"conflict", 2},
+	} {
+		t.Run("Should poll a read preview and exit for "+tc.status+" [IT-003]", func(t *testing.T) {
+			t.Parallel()
+			var polls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				var body string
+				switch r.URL.Path {
+				case "/api/agent-instances":
+					body = `{"instances":[{"id":"ainst-test"}]}`
+				case "/api/agent-instances/ainst-test/check":
+					var req contract.AgentInstanceCheckRequest
+					if err := json.NewDecoder(r.Body).
+						Decode(&req); err != nil || req.Mode != "read_preview" || req.Instruction == nil ||
+						*req.Instruction != "Verify A" || len(req.RequiredReads) != 1 ||
+						req.RequiredReads[0].ExpectedArgs["threadId"] != "A" {
+						t.Errorf("preview request %+v: %v", req, err)
+					}
+					w.WriteHeader(http.StatusAccepted)
+					body = `{"preview":true,"state":"running","occurrence_id":"occ-test"}`
+				case "/api/agent-instances/ainst-test/occurrences/occ-test":
+					polls.Add(1)
+					body = `{"preview":true,"state":"finished","read_status":"` + tc.status + `"}`
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+				if _, err := io.WriteString(w, body); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			target, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &daemonClient{
+				target: LocalClientTarget("/tmp/compozy.sock"),
+				httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+					return server.Client().Transport.RoundTrip(r)
+				})},
+			}
+			args := []string{
+				"agent",
+				"instance",
+				"check",
+				"ainst-test",
+				"--global",
+				"--json",
+				"--read-preview",
+				"--instruction",
+				"Verify A",
+				"--require-read",
+				"id=thread,tool=mcp__fixture__read,arg:threadId=A,complete=true",
+			}
+			switch tc.status {
+			case "no-wait":
+				args = append(args, "--no-wait")
+			case "conflict":
+				args = append(args, "--dry-run")
+			}
+			stdout, _, err := executeRootCommand(t, newWorkspaceTestDeps(t, client), args...)
+			if tc.exit == 0 && err != nil {
+				t.Fatal(err)
+			}
+			if tc.exit > 0 {
+				exit, ok := errors.AsType[*commandExitError](err)
+				if !ok || exit.cliExitCode() != tc.exit {
+					t.Fatalf("exit error %v", err)
+				}
+				if tc.exit == 2 {
+					return
+				}
+			}
+			if tc.status == "no-wait" {
+				var start contract.AgentInstanceCheckResponse
+				decodeJSONOutput(t, stdout, &start)
+				if polls.Load() != 0 || !start.Preview || start.State != "running" || start.OccurrenceID != "occ-test" {
+					t.Fatalf("start %+v", start)
+				}
+				return
+			}
+			var row contract.AgentInstanceOccurrenceResponse
+			decodeJSONOutput(t, stdout, &row)
+			if polls.Load() != 1 || !row.Preview || row.State != "finished" || row.ReadStatus != tc.status {
+				t.Fatalf("occurrence %+v", row)
+			}
+		})
+	}
+	for _, command := range []string{"check", "occurrence"} {
+		t.Run("Should read the completed occurrence through "+command, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				body := `{"state":"finished","result":"quiet","reason":"quiet"}`
+				switch r.URL.Path {
+				case "/api/agent-instances":
+					body = `{"instances":[{"id":"ainst-test"}]}`
+				case "/api/agent-instances/ainst-test/check":
+					w.WriteHeader(202)
+					body = `{"occurrence_id":"occ-test"}`
+				case "/api/agent-instances/ainst-test/occurrences/occ-test":
+				default:
+					t.Errorf("unexpected path: %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+				if _, err := io.WriteString(w, body); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			target, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &daemonClient{
+				target: LocalClientTarget("/tmp/compozy.sock"),
+				httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+					return server.Client().Transport.RoundTrip(r)
+				})},
+			}
+			args := []string{"agent", "instance", "occurrence", "occ-test", "-o", "json"}
+			if command == "check" {
+				args = []string{"agent", "instance", "check", "ainst-test", "--global", "-o", "json"}
+			}
+			stdout, _, err := executeRootCommand(t, newWorkspaceTestDeps(t, client), args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result contract.AgentInstanceOccurrenceResponse
+			if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.State != "finished" || result.Result != "quiet" {
+				t.Fatalf("result=%+v", result)
+			}
+		})
+	}
+	t.Run("Should create a global instance through the HTTP client", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/api/agent-instances" {
+				t.Errorf("request: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(404)
+				return
+			}
+			var request contract.AgentInstanceCreateRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			if request.Agent != "triage" || request.Workspace != "@user" {
+				t.Errorf("request: %#v", request)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(201)
+			if _, err := io.WriteString(
+				w,
+				`{"instance":{"id":"ainst-test","agent_name":"triage","state":"active","main_session_id":"sess-test"}}`,
+			); err != nil {
+				t.Error(err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		target, err := url.Parse(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &daemonClient{
+			target: LocalClientTarget("/tmp/compozy.sock"),
+			httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+				return server.Client().Transport.RoundTrip(r)
+			})},
+		}
+		deps := newWorkspaceTestDeps(t, client)
+		stdout, _, err := executeRootCommand(t, deps, "agent", "instance", "create", "triage", "--global", "-o", "json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response contract.AgentInstanceResponse
+		if err := json.Unmarshal([]byte(stdout), &response); err != nil {
+			t.Fatal(err)
+		}
+		if response.Instance.ID != "ainst-test" || response.Instance.MainSessionID != "sess-test" {
+			t.Fatalf("response: %#v", response)
+		}
+	})
+}
+
+func TestAgentReadCommands(t *testing.T) {
+	t.Run("Should render proposal state and tool summaries in CLI text", func(t *testing.T) {
+		t.Parallel()
+		reports := instanceReportsText(
+			contract.AgentInstanceReportsResponse{
+				Reports: []contract.AgentInstanceReportPayload{
+					{
+						ID:    "report",
+						Kind:  "proposal",
+						State: "published",
+						Proposals: []contract.AgentInstanceProposal{
+							{Title: "Review", AutoAcceptStatus: contract.AutoAcceptPicked},
+						},
+						Picks:     []agentinstance.Pick{{ProposalIndex: 0, Actor: "auto_accept", State: "queued"}},
+						ToolCalls: agentinstance.CheckInToolSummary{Total: 3, WritesDone: 1, WritesMaybe: 1, Denied: 1},
+					},
+				},
+			},
+		)
+		for _, want := range []string{"1 Review [queued; auto_accept_status=picked]", "tools: 3 (1 writes done, 1 writes maybe, 1 denied)"} {
+			if !strings.Contains(reports, want) {
+				t.Fatalf("missing %q in %s", want, reports)
+			}
+		}
+		checks := instanceCheckInsText(
+			contract.AgentInstanceCheckInsResponse{
+				CheckIns: []contract.AgentInstanceCheckInPayload{
+					{Result: "reported", Proposals: agentinstance.CheckInProposalSummary{AutoAccepted: 1, Waiting: 1}},
+				},
+			},
+		)
+		for _, want := range []string{"WHEN\tOUTCOME\tTOOLS\tPROPOSALS", "1 auto-accepted, 1 waiting"} {
+			if !strings.Contains(checks, want) {
+				t.Fatalf("missing %q in %s", want, checks)
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name, method, path, body string
+		args                     []string
+	}{
+		{"Should read away reports", "GET", "/api/agent-instances/ainst-test/away", `{"last_seen_at":null,"quiet_check_ins":2,"reports":[]}`, []string{"agent", "instance", "away", "ainst-test", "--global", "-o", "json"}},
+		{"Should mark an instance seen", "POST", "/api/agent-instances/ainst-test/away", `{"last_seen_at":"2026-11-01T12:00:00Z"}`, []string{"agent", "instance", "mark-seen", "ainst-test", "--global", "-o", "json"}},
+		{"Should page check-ins", "GET", "/api/agent-instances/ainst-test/check-ins", `{"check_ins":[],"next_cursor":""}`, []string{"agent", "instance", "check-ins", "ainst-test", "--global", "--limit", "10", "-o", "json"}},
+		{"Should read agent activity", "GET", "/api/agents/coder/activity", `{"reports_by_day":[],"cost_by_project":[],"busy_by_hour":[]}`, []string{"agent", "activity", "coder", "--days", "7", "-o", "json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != tc.method || r.URL.Path != tc.path {
+					t.Errorf("request = %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(404)
+					return
+				}
+				if strings.HasSuffix(tc.path, "check-ins") && r.URL.Query().Get("limit") != "10" {
+					t.Error("missing page limit")
+				}
+				if strings.HasSuffix(tc.path, "activity") && r.URL.Query().Get("days") != "7" {
+					t.Error("missing time window")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if _, err := io.WriteString(w, tc.body); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			target, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &daemonClient{
+				target: LocalClientTarget("/tmp/compozy.sock"),
+				httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+					return server.Client().Transport.RoundTrip(r)
+				})},
+			}
+			stdout, _, err := executeRootCommand(t, newWorkspaceTestDeps(t, client), tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got, want any
+			if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal([]byte(tc.body), &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("output = %s", stdout)
+			}
+		})
+	}
+}
+
+func TestAgentDraftCommand(t *testing.T) {
+	t.Run("Should draft instructions through the approved command without saving a definition", func(t *testing.T) {
+		t.Parallel()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/api/agents/draft-instructions" {
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(404)
+				return
+			}
+			var request contract.DraftAgentInstructionsRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			if request.Goal != "Review work" || request.Runtime.Provider != "claude" {
+				t.Errorf("request = %+v", request)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if err := json.NewEncoder(w).
+				Encode(contract.DraftAgentInstructionsResponse{Instructions: "Review pending tasks."}); err != nil {
+				t.Error(err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		target, err := url.Parse(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &daemonClient{
+			target: LocalClientTarget("/tmp/compozy.sock"),
+			httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+				return server.Client().Transport.RoundTrip(r)
+			})},
+		}
+		stdout, _, err := executeRootCommand(
+			t,
+			newWorkspaceTestDeps(t, client),
+			"agent",
+			"draft",
+			"Review work",
+			"--provider",
+			"claude",
+		)
+		if err != nil || stdout != "Review pending tasks.\n" {
+			t.Fatalf("draft output=%q err=%v", stdout, err)
+		}
+	})
+}
+
+// Invariant: CLI decisions bind the shown digest, and explicit digests remain authoritative.
+// Owning layer: CLI transport; canonical suite: TestAgentSkillReviewCommands.
+func TestAgentSkillReviewCommands(t *testing.T) {
+	for _, action := range []string{"list", "show", "approve", "reject", "revert"} {
+		t.Run("Should forward skill review "+action, func(t *testing.T) {
+			t.Parallel()
+			var decisions atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if action == "list" {
+					if r.Method != "GET" || r.URL.Path != "/api/agent-skill-reviews" ||
+						r.URL.Query().Get("state") != "pending" ||
+						r.URL.Query().Get("limit") != "2" {
+						t.Errorf("list request: %s %s", r.Method, r.URL)
+					}
+					if _, err := io.WriteString(w, `{"reviews":[],"next_cursor":"next"}`); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				if r.Method == "POST" {
+					decisions.Add(1)
+					if r.URL.Path != "/api/agent-skill-reviews/skr-test/"+action {
+						t.Errorf("decision path: %s", r.URL)
+					}
+					var input contract.AgentSkillReviewDecisionRequest
+					if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+						t.Error(err)
+					}
+					want := "sha256:shown"
+					if action == "reject" || action == "revert" {
+						want = "sha256:expected"
+					}
+					if input.Digest != want {
+						t.Errorf("digest: %s", input.Digest)
+					}
+				} else if r.URL.Path != "/api/agent-skill-reviews/skr-test" {
+					t.Errorf("read path: %s", r.URL)
+				}
+				if _, err := io.WriteString(
+					w,
+					`{"review":{"id":"skr-test","name":"review","state":"pending","digest":"sha256:shown","runs_automatically":{"hooks":0,"mcp_servers":0,"scripts":1},"files":[{"path":"SKILL.md","content":"Review changes."}]}}`,
+				); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			target, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &daemonClient{
+				target: LocalClientTarget("/tmp/compozy.sock"),
+				httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+					return server.Client().Transport.RoundTrip(r)
+				})},
+			}
+			args := []string{"agent", "skill", "review", action}
+			if action == "list" {
+				args = append(args, "--workspace", "@user", "--state", "pending", "--limit", "2")
+			} else {
+				args = append(args, "skr-test")
+			}
+			if action == "reject" || action == "revert" {
+				args = append(args, "--expected-digest", "sha256:expected")
+			}
+			output, _, err := executeRootCommand(t, newWorkspaceTestDeps(t, client), args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action == "revert" && decisions.Load() != 1 {
+				t.Fatalf("revert sent %d decision requests, want one", decisions.Load())
+			}
+			if action == "show" &&
+				(!strings.Contains(output, "Runs automatically") || !strings.Contains(output, "Review changes.")) {
+				t.Fatalf("review: %s", output)
+			}
+			// E2E-004 output contract: a reverted new skill says it was removed.
+			if action == "revert" && output != "Reverted review. The skill was removed.\n" {
+				t.Fatalf("revert output = %q", output)
+			}
+		})
+	}
+	t.Run("Should describe a reverted edit as its previous contents [E2E-004]", func(t *testing.T) {
+		t.Parallel()
+		got := agentSkillDecisionText(
+			"revert",
+			contract.AgentSkillReviewPayload{Name: "release-checklist", Kind: "edit"},
+		)
+		if got != "Reverted release-checklist to its previous contents.\n" {
+			t.Fatalf("revert text = %q", got)
+		}
+	})
+	showReview := func(t *testing.T, review string) string {
+		t.Helper()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := io.WriteString(w, `{"review":`+review+`}`); err != nil {
+				t.Error(err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		target, err := url.Parse(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &daemonClient{
+			target: LocalClientTarget("/tmp/compozy.sock"),
+			httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+				return server.Client().Transport.RoundTrip(r)
+			})},
+		}
+		output, _, err := executeRootCommand(
+			t,
+			newWorkspaceTestDeps(t, client),
+			"agent",
+			"skill",
+			"review",
+			"show",
+			"skr-test",
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return output
+	}
+	t.Run("Should print the lesson block before the files [UT-040]", func(t *testing.T) {
+		t.Parallel()
+		output := showReview(t, `{"id":"skr-test","name":"release-checklist","kind":"new","state":"pending",`+
+			`"digest":"sha256:7d1e","lesson":{"cue":"Tagging a release","lesson":"Check CHANGELOG.md first.",`+
+			`"evidence":"Session sess-4f1c failed.","confidence":"high"},`+
+			`"evidence_session_ids":["sess-4f1c0b2a9d3e4f51","sess-9a2e7c1d0b4f3a62"],`+
+			`"runs_automatically":{"hooks":0,"mcp_servers":0,"scripts":0},`+
+			`"files":[{"path":"SKILL.md","content":"Check the changelog."}]}`)
+		want := "release-checklist (new) · pending\n" +
+			"Digest: sha256:7d1e\n" +
+			"Lesson (high confidence)\n" +
+			"  Cue:      Tagging a release\n" +
+			"  Lesson:   Check CHANGELOG.md first.\n" +
+			"  Evidence: Session sess-4f1c failed.\n" +
+			"  Sessions: sess-4f1c0b2a9d3e4f51, sess-9a2e7c1d0b4f3a62\n" +
+			"Runs automatically: 0 hooks, 0 MCP servers\n" +
+			"Supporting scripts: 0\n" +
+			"--- SKILL.md\n" +
+			"Check the changelog.\n"
+		if output != want {
+			t.Fatalf("show output:\n%s\nwant:\n%s", output, want)
+		}
+	})
+	t.Run("Should print base counts, change counts and the diff of an edit [UT-044 UT-045]", func(t *testing.T) {
+		t.Parallel()
+		output := showReview(t, `{"id":"skr-test","name":"release-checklist","kind":"edit","state":"pending",`+
+			`"digest":"sha256:a90b","base_digest":"sha256:5c2d","evidence_session_ids":[],`+
+			`"runs_automatically":{"hooks":0,"mcp_servers":0,"scripts":1},`+
+			`"base_runs_automatically":{"hooks":0,"mcp_servers":0,"scripts":2},`+
+			`"changes":[{"path":"SKILL.md","change":"modified"},{"path":"assets/flow.png","change":"unchanged"},`+
+			`{"path":"scripts/old.sh","change":"removed"},{"path":"scripts/tool","change":"modified"},`+
+			`{"path":"added.md","change":"added"},{"path":"removed.md","change":"removed"}],`+
+			`"files":[{"path":"SKILL.md","content":"1. Run make gate.\n2. Confirm the freeze calendar.\n"},`+
+			`{"path":"scripts/tool","content":"echo replacement\n"},{"path":"added.md","content":""}],`+
+			`"base_files":[{"path":"SKILL.md","content":"1. Run make gate.\n","redacted":true},`+
+			`{"path":"assets/flow.png","binary":true,"size":18234},{"path":"scripts/old.sh","content":"echo old\n"},`+
+			`{"path":"scripts/tool","binary":true,"size":3615},{"path":"removed.md","content":""}]}`)
+		for _, want := range []string{
+			"release-checklist (edit) · pending\nDigest: sha256:a90b   Base: sha256:5c2d\n",
+			"Runs automatically: 0 hooks, 0 MCP servers (base: 0 hooks, 0 MCP servers)\n",
+			"Supporting scripts: 1 (base: 2)\n",
+			"Files: 2 modified, 1 added, 2 removed\n",
+			"File added.md added\n",
+			"File removed.md removed\n",
+			"SKILL.md: The diff may hide changes to redacted text in the installed file.\n",
+			"--- a/SKILL.md\n+++ b/SKILL.md\n",
+			"+2. Confirm the freeze calendar.\n",
+			"--- a/scripts/old.sh\n+++ /dev/null\n",
+			"-echo old\n",
+			"Binary file scripts/tool (3615 bytes) modified\n",
+			"--- /dev/null\n+++ b/scripts/tool\n",
+			"+echo replacement\n",
+		} {
+			if !strings.Contains(output, want) {
+				t.Fatalf("edit show output missing %q:\n%s", want, output)
+			}
+		}
+		if strings.Contains(output, "flow.png") {
+			t.Fatalf("unchanged binary file printed:\n%s", output)
+		}
+	})
+	t.Run("Should say no lesson was recorded for a legacy review [UT-042]", func(t *testing.T) {
+		t.Parallel()
+		output := showReview(t, `{"id":"skr-test","name":"legacy","kind":"new","state":"approved","digest":"sha256:1",`+
+			`"evidence_session_ids":[],"runs_automatically":{"hooks":0,"mcp_servers":0,"scripts":0}}`)
+		if !strings.Contains(
+			output,
+			"legacy (new) · approved\nDigest: sha256:1\nNo lesson recorded\nRuns automatically",
+		) {
+			t.Fatalf("legacy show output: %s", output)
+		}
+	})
+}
+
+type agentInstanceNameClient struct {
+	agentInstancesClient
+	instances []contract.AgentInstancePayload
+}
+
+func (c agentInstanceNameClient) ListAgentInstances(
+	context.Context,
+	url.Values,
+) (contract.AgentInstanceListResponse, error) {
+	return contract.AgentInstanceListResponse{Instances: c.instances}, nil
+}
+
+// Invariant: an agent name resolves to one instance or refuses; an all-profiles read never picks
+// one profile's instance silently.
+func TestResolveInstanceIDShouldRefuseAnAgentNameOwnedBySeveralProfiles(t *testing.T) {
+	t.Parallel()
+	client := agentInstanceNameClient{instances: []contract.AgentInstancePayload{
+		{ID: "ainst-a", AgentName: "triage", ProfileID: "profile-a", ProfileName: "work"},
+		{ID: "ainst-b", AgentName: "triage", ProfileID: "profile-b", ProfileName: "home"},
+	}}
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	_, err := resolveInstanceID(cmd, client, "triage", "")
+	if err == nil || !strings.Contains(err.Error(), "ainst-a (work)") ||
+		!strings.Contains(err.Error(), "ainst-b (home)") {
+		t.Fatalf("ambiguous resolve error = %v, want both owners named", err)
+	}
+	restore := &cobra.Command{Use: "unarchive <agent-or-instance-id>"}
+	restore.SetContext(t.Context())
+	if _, err := resolveInstanceID(restore, client, "triage", "@user"); err == nil ||
+		!strings.Contains(err.Error(), "multiple archives") {
+		t.Fatalf("ambiguous archive selection = %v", err)
+	}
+	id, err := resolveInstanceID(cmd, agentInstanceNameClient{instances: client.instances[:1]}, "triage", "")
+	if err != nil || id != "ainst-a" {
+		t.Fatalf("single resolve = %q, %v", id, err)
+	}
+}
+
+func TestAgentInstanceSourceOutput(t *testing.T) {
+	t.Parallel()
+	// Invariant: human source results follow the public CLI contract; JSON and legacy checks keep their shape.
+	// Owner and canonical suite: agent instance commands at the CLI HTTP boundary.
+	sources := `[{"id":"new-issues","kind":"forge-github/issues","status":"ok","last_item_count":1,"last_polled_at":"2026-11-03T15:00:02Z"},{"id":"deploys","script":"failed-deploys","status":"failing","failure_streak":2,"error":{"code":"source_exit_nonzero","detail":"exit 1: gh: authentication required"}},{"id":"pending","kind":"forge-github/issues","status":"pending_first_poll"},{"id":"disabled","script":"off","status":"disabled","error":{"code":"source_scripts_disabled","detail":"scripts are disabled"}},{"id":"linear","kind":"linear/issues","status":"unavailable","error":{"code":"source_kind_unavailable","detail":"extension linear is not enabled in compozy"}},{"id":"unapproved","script":"new","status":"unapproved","error":{"code":"source_script_unapproved","detail":"review first"}}]`
+	for _, tc := range []struct {
+		name, action, body, want string
+		json, dry                bool
+		showFails                bool
+	}{
+		{name: "Should show all source statuses", action: "show", want: "Sources\n  new-issues  forge-github/issues  ok  1 item  polled 15:00\n  deploys  script failed-deploys  failing  source_exit_nonzero: exit 1: gh: authentication required (2 in a row)\n  pending  forge-github/issues  pending_first_poll\n  disabled  script off  disabled  source_scripts_disabled: scripts are disabled\n  linear  linear/issues  unavailable  source_kind_unavailable: extension linear is not enabled in compozy\n  unapproved  script new  unapproved  source_script_unapproved: review first\n"},
+		{name: "Should preserve source status JSON", action: "show", json: true, want: `"status":"pending_first_poll"`},
+		{name: "Should preview source items and digest", action: "check", dry: true, body: `{"gate":"would_run","sources":[{"id":"new-issues","result":"ok","items":1,"duration_ms":412},{"id":"deploys","result":"ok","items":2,"duration_ms":5}],"digest":[{"key":"source:new-issues:repo#1201","summary":"#1201 Terminal"}]}`, want: "Would run: yes\nSources:\n  new-issues  forge-github/issues  ok  1 item  (412 ms)\n  deploys  script failed-deploys  ok  2 items  (5 ms)\nDigest:\n  source:new-issues:repo#1201  #1201 Terminal\n"},
+		{name: "Should preserve check results when source references cannot be read", action: "check", dry: true, showFails: true, body: `{"gate":"digest_empty","sources":[{"id":"new-issues","result":"ok","items":0,"duration_ms":1}]}`, want: "Would run: no\nSources:\n  new-issues    ok  0 items  (1 ms)\nDigest:\n"},
+		{name: "Should explain an empty source gate", action: "check", body: `{"gate":"digest_empty","sources":[{"id":"new-issues","result":"ok","items":0,"duration_ms":1}],"digest":[]}`, want: "Would run: no\nSources:\n  new-issues  forge-github/issues  ok  0 items  (1 ms)\nDigest:\n"},
+		{name: "Should show source errors", action: "check", dry: true, body: `{"gate":"digest_empty","sources":[{"id":"deploys","result":"failing","items":0,"error":{"code":"source_timeout","detail":"timed out"}}],"digest":[]}`, want: "Would run: no\nSources:\n  deploys  script failed-deploys  failing  0 items  (0 ms)\n    source_timeout: timed out\nDigest:\n"},
+		{name: "Should explain an in flight check", action: "check", body: `{"gate":"source_poll_in_flight"}`, want: "Not started: a source check is already running for triage (source_poll_in_flight)\n"},
+		{name: "Should preserve legacy check wording", action: "check", dry: true, body: `{"gate":"digest_empty","digest":[]}`, want: "digest_empty\n"},
+		{name: "Should preserve source check JSON", action: "check", dry: true, json: true, body: `{"gate":"would_run","sources":[{"id":"new-issues","result":"ok","items":1,"more":false,"duration_ms":412}],"digest":[]}`, want: `"duration_ms":412`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				body := `{"instance":{"agent_name":"triage","sources":` + sources + `}}`
+				switch r.URL.Path {
+				case "/api/agent-instances":
+					body = `{"instances":[{"id":"ainst-test","agent_name":"triage"}]}`
+				case "/api/agent-instances/ainst-test":
+					if tc.showFails {
+						w.WriteHeader(503)
+						if _, err := io.WriteString(w, `{"error":"unavailable"}`); err != nil {
+							t.Error(err)
+						}
+						return
+					}
+					if tc.json && tc.action == "check" {
+						t.Error("JSON check fetched instance status")
+					}
+				case "/api/agent-instances/ainst-test/check":
+					var req contract.AgentInstanceCheckRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+						t.Error(err)
+					}
+					if req.DryRun != tc.dry {
+						t.Errorf("dry_run=%v", req.DryRun)
+					}
+					body = tc.body
+				default:
+					t.Errorf("unexpected request %s", r.URL.Path)
+					w.WriteHeader(404)
+					return
+				}
+				if _, err := io.WriteString(w, body); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(server.Close)
+			target, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &daemonClient{
+				target: LocalClientTarget("/tmp/compozy.sock"),
+				httpClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					r.URL.Scheme, r.URL.Host = target.Scheme, target.Host
+					return server.Client().Transport.RoundTrip(r)
+				})},
+			}
+			args := []string{"agent", "instance", tc.action, "triage", "--global"}
+			if tc.action == "show" {
+				args = append(args, "--all-profiles")
+			}
+			if tc.dry {
+				args = append(args, "--dry-run")
+			}
+			if tc.json {
+				args = append(args, "-o", "json")
+			}
+			stdout, _, err := executeRootCommand(t, newWorkspaceTestDeps(t, client), args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.json {
+				var value any
+				if err := json.Unmarshal([]byte(stdout), &value); err != nil {
+					t.Fatal(err)
+				}
+				compact, err := json.Marshal(value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				stdout = string(compact)
+			}
+			if !strings.Contains(stdout, tc.want) {
+				t.Fatalf("output=%q, want %q", stdout, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgentKindFlagAlias(t *testing.T) {
+	t.Parallel()
+	for _, verb := range []string{"create", "update", "duplicate"} {
+		t.Run("Should reject retired kind on "+verb, func(t *testing.T) {
+			t.Parallel()
+			client := &stubClient{}
+			deps := newTestDeps(t, client)
+			cmd := newAgentCreateCommand(deps)
+			if err := cmd.ParseFlags([]string{"--kind", "stays_on", "--prompt", "Watch."}); err != nil {
+				t.Fatal(err)
+			}
+			flags := agentDefinitionFlags{kind: "stays_on", prompt: "Watch."}
+			var err error
+			switch verb {
+			case "create":
+				_, err = createAgentRequestFromFlags(cmd, deps, client, "triage", flags)
+			case "update":
+				_, err = updateAgentRequestFromFlags(cmd, client, "triage", "", "sha256:digest", flags)
+			case "duplicate":
+				_, err = duplicateAgentRequestFromFlags(cmd, deps, client, "triage", "global", flags)
+			}
+			if err == nil || !strings.Contains(err.Error(), "agent_kind_invalid") ||
+				!strings.Contains(err.Error(), compozyconfig.ErrAgentKindInvalid.Error()) {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}

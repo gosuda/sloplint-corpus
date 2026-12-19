@@ -1,0 +1,360 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	actorpkg "github.com/compozy/compozy/internal/actor"
+	looppkg "github.com/compozy/compozy/internal/loop"
+	"github.com/compozy/compozy/internal/loop/execution"
+	"github.com/compozy/compozy/internal/session"
+	"github.com/compozy/compozy/internal/store"
+)
+
+const (
+	loopActionLivenessPollMaxInterval = time.Minute
+	loopActionReasonNodeTimeout       = string(looppkg.ReasonCodeActionTimeout)
+	loopActionReasonNodeDeadline      = string(looppkg.FailureBudgetExhausted)
+)
+
+type loopActionSessionStatus interface {
+	Status(context.Context, string) (*session.Info, error)
+	Events(context.Context, string, store.EventQuery) ([]store.SessionEvent, error)
+}
+
+type loopActionSilenceWindowRunner interface {
+	ActionRunSilenceWindow(context.Context, *execution.Execution) (time.Duration, error)
+}
+
+func (r *loopActionRuntime) executeClaimedRun(
+	ctx context.Context,
+	claimed *claimedLoopAction,
+	actor actorpkg.Context,
+	leaseDuration time.Duration,
+	actionTimeout time.Duration,
+	timeoutReason string,
+	workspaceID looppkg.WorkspaceID,
+	silenceWindow time.Duration,
+	deathStreakLimit int,
+) (execution.ActionResult, bool, error) {
+	runCtx, cancelRun := loopActionExecutionContext(ctx, actionTimeout)
+	usage := newLoopActionUsageState(r.now, func(sessionID string) bool {
+		return r.persistBoundActionSession(ctx, claimed, sessionID)
+	})
+	runCtx = looppkg.ContextWithActionUsageReporter(runCtx, usage)
+	heartbeatErrC := r.startHeartbeat(
+		runCtx,
+		cancelRun,
+		claimed,
+		leaseDuration,
+		usage,
+		workspaceID,
+		silenceWindow,
+	)
+	result, runErr := r.runner.ExecuteActionRun(runCtx, &claimed.exec, actor)
+	deadlineExceeded := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	cancelRun()
+	heartbeatErr := <-heartbeatErrC
+	usage.retryPendingSessionBinding()
+	if ctx.Err() != nil && runErr != nil {
+		return execution.ActionResult{}, false, ctx.Err()
+	}
+	if tokensUsed := usage.TokensUsed(); tokensUsed > result.TokensUsed {
+		result.TokensUsed = tokensUsed
+	}
+	if result.TokensUsed <= 0 {
+		result.TokensUsed = r.sessionProjectedTokens(ctx, usage.snapshot().sessionID)
+	}
+	if deadlineExceeded && runErr != nil {
+		return result, false, errors.Join(newLoopActionTimeoutError(timeoutReason), heartbeatErr, runErr)
+	}
+	if runErr != nil {
+		handled, resumeErr := r.resumeConfirmedDeadAction(
+			ctx, &claimed.exec, actor, workspaceID, usage.snapshot().sessionID, deathStreakLimit,
+		)
+		if handled {
+			return result, true, errors.Join(heartbeatErr, resumeErr)
+		}
+		runErr = errors.Join(runErr, resumeErr)
+	}
+	return result, false, errors.Join(heartbeatErr, runErr)
+}
+
+func loopActionExecutionContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+	return context.WithCancel(ctx)
+}
+
+func (r *loopActionRuntime) startHeartbeat(
+	ctx context.Context,
+	cancelRun context.CancelFunc,
+	claimed *claimedLoopAction,
+	leaseDuration time.Duration,
+	usage *loopActionUsageState,
+	workspaceID looppkg.WorkspaceID,
+	silenceWindow time.Duration,
+) <-chan error {
+	errC := make(chan error, 1)
+	go func() {
+		err := r.heartbeatClaim(
+			ctx,
+			claimed,
+			leaseDuration,
+			usage,
+			workspaceID,
+			silenceWindow,
+		)
+		if err != nil {
+			cancelRun()
+		}
+		errC <- err
+	}()
+	return errC
+}
+
+func (r *loopActionRuntime) heartbeatClaim(
+	ctx context.Context,
+	claimed *claimedLoopAction,
+	leaseDuration time.Duration,
+	usage *loopActionUsageState,
+	workspaceID looppkg.WorkspaceID,
+	silenceWindow time.Duration,
+) error {
+	heartbeatInterval := r.heartbeatInterval(leaseDuration)
+	pollInterval := r.livenessPollInterval(leaseDuration)
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	nextHeartbeat := time.Now().Add(heartbeatInterval)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			evidence, err := r.refreshActionProgress(ctx, usage)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				r.logger.Warn("daemon: read loop action session activity", "error", err)
+			} else if err == nil {
+				if recordErr := r.recordActionLiveness(
+					ctx, &claimed.exec, workspaceID, evidence, silenceWindow,
+				); recordErr != nil && !errors.Is(recordErr, context.Canceled) {
+					r.logger.Warn("daemon: persist loop action liveness", "error", recordErr)
+				}
+			}
+			snapshot := usage.snapshot()
+			if time.Now().Before(nextHeartbeat) {
+				continue
+			}
+			usage.retryPendingSessionBinding()
+			snapshot = usage.snapshot()
+			if err := r.extendActionLease(ctx, claimed, leaseDuration, snapshot.tokensUsed); err != nil {
+				return err
+			}
+			nextHeartbeat = time.Now().Add(heartbeatInterval)
+		}
+	}
+}
+
+func (r *loopActionRuntime) refreshActionProgress(
+	ctx context.Context,
+	usage *loopActionUsageState,
+) (bool, error) {
+	snapshot := usage.snapshot()
+	sessionID := snapshot.activitySessionID()
+	if r.sessions == nil || sessionID == "" {
+		return false, nil
+	}
+	info, err := r.sessions.Status(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	if info == nil {
+		return false, nil
+	}
+	if info.Liveness == nil {
+		return true, nil
+	}
+	stalled := info.Liveness.StallState == store.SessionStallStateDetected
+	activity := info.Liveness.Activity
+	if activity == nil {
+		return !stalled, nil
+	}
+	if stalled {
+		// Leave the activity unobserved so it can still clear silence once the stall ends.
+		return false, nil
+	}
+	fresh := activity.LastActivityAt != nil && usage.observeActivity(*activity.LastActivityAt)
+	inFlightTool := strings.TrimSpace(activity.CurrentTool) != "" || strings.TrimSpace(activity.ToolCallID) != ""
+	// Only activity newer than the last observation is evidence; a stale timestamp would
+	// otherwise renew liveness forever and hide a stuck node from its silence window.
+	return fresh || inFlightTool, nil
+}
+
+func (r *loopActionRuntime) recordActionLiveness(
+	ctx context.Context,
+	exec *execution.Execution,
+	workspaceID looppkg.WorkspaceID,
+	evidence bool,
+	silenceWindow time.Duration,
+) error {
+	recorder, ok := r.store.(looppkg.NodeLivenessRecorder)
+	if !ok || exec == nil {
+		return nil
+	}
+	return recorder.RecordNodeLiveness(ctx, looppkg.NodeLivenessObservation{
+		WorkspaceID:  workspaceID,
+		LoopRunID:    looppkg.RunID(strings.TrimSpace(exec.LoopRunID)),
+		ExecutionID:  strings.TrimSpace(exec.ID),
+		ObservedAt:   r.now().UTC(),
+		Evidence:     evidence,
+		SilenceAfter: silenceWindow,
+	})
+}
+
+func (r *loopActionRuntime) extendActionLease(
+	ctx context.Context,
+	claimed *claimedLoopAction,
+	leaseDuration time.Duration,
+	tokensUsed int64,
+) error {
+	err := retrySQLitePersistence(ctx, r.persistenceAttemptTimeout, func(heartbeatCtx context.Context) error {
+		_, err := r.executions.Heartbeat(heartbeatCtx, claimed.fence, execution.Usage{
+			TokensUsed:    tokensUsed,
+			LeaseDuration: leaseDuration,
+		})
+		return err
+	})
+	if err != nil && ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+func (r *loopActionRuntime) actionTimeoutSpecForRun(
+	ctx context.Context,
+	exec *execution.Execution,
+) (time.Duration, bool, error) {
+	timeout, authored, err := r.runner.ActionRunTimeout(ctx, exec)
+	if err != nil {
+		return 0, false, err
+	}
+	return timeout, authored, nil
+}
+
+func (r *loopActionRuntime) actionSilenceWindowForRun(
+	ctx context.Context,
+	exec *execution.Execution,
+) (time.Duration, error) {
+	provider, ok := r.runner.(loopActionSilenceWindowRunner)
+	if !ok {
+		defaults := looppkg.DefaultLifecycleConfig()
+		return *defaults.LivenessSilenceWindow, nil
+	}
+	return provider.ActionRunSilenceWindow(ctx, exec)
+}
+
+type loopActionDeathStreakRunner interface {
+	ActionRunDeathStreakLimit(context.Context, *execution.Execution) (int, error)
+}
+
+func (r *loopActionRuntime) actionDeathStreakLimitForRun(
+	ctx context.Context,
+	exec *execution.Execution,
+) (int, error) {
+	provider, ok := r.runner.(loopActionDeathStreakRunner)
+	if !ok {
+		defaults := looppkg.DefaultLifecycleConfig()
+		return *defaults.ResumeDeathStreakLimit, nil
+	}
+	return provider.ActionRunDeathStreakLimit(ctx, exec)
+}
+
+type loopActionTimeoutReasonRunner interface {
+	ActionRunTimeoutReason(context.Context, *execution.Execution) (string, error)
+}
+
+func (r *loopActionRuntime) actionTimeoutReasonForRun(
+	ctx context.Context,
+	exec *execution.Execution,
+) (string, error) {
+	reasonRunner, ok := r.runner.(loopActionTimeoutReasonRunner)
+	if !ok {
+		return loopActionReasonNodeTimeout, nil
+	}
+	reason, err := reasonRunner.ActionRunTimeoutReason(ctx, exec)
+	if err != nil {
+		return "", err
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return loopActionReasonNodeTimeout, nil
+	}
+	return reason, nil
+}
+
+func leaseDurationForActionTimeout(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return execution.DefaultLeaseDuration
+	}
+	leaseDuration := max(execution.DefaultLeaseDuration, timeout)
+	return min(leaseDuration, execution.MaxLeaseDuration)
+}
+
+func loopActionHeartbeatInterval(leaseDuration time.Duration) time.Duration {
+	interval := leaseDuration / 3
+	if interval <= 0 {
+		return time.Second
+	}
+	return min(interval, loopActionHeartbeatMaxInterval)
+}
+
+func loopActionLivenessPollInterval(leaseDuration time.Duration) time.Duration {
+	interval := loopActionHeartbeatInterval(leaseDuration) / 3
+	if interval <= 0 {
+		return time.Millisecond
+	}
+	return min(interval, loopActionLivenessPollMaxInterval)
+}
+
+type loopActionTimeoutError struct {
+	reasonCode string
+}
+
+func newLoopActionTimeoutError(reasonCode string) error {
+	return &loopActionTimeoutError{reasonCode: reasonCode}
+}
+
+func (e *loopActionTimeoutError) Error() string {
+	return fmt.Sprintf("loop action terminalized: %s", e.reasonCode)
+}
+
+func (e *loopActionTimeoutError) loopActionReasonCode() string {
+	return e.reasonCode
+}
+
+func (e *loopActionTimeoutError) SafeActionFailure() looppkg.ActionFailure {
+	switch e.reasonCode {
+	case loopActionReasonNodeTimeout:
+		return looppkg.NewActionFailure(
+			e.reasonCode,
+			"The action exceeded its wall-clock deadline.",
+			"Review the action scope or set a larger node timeout before retrying.",
+		)
+	case loopActionReasonNodeDeadline:
+		return looppkg.NewActionFailure(
+			e.reasonCode,
+			"The action exhausted its authored total deadline.",
+			"Review the total deadline and prior attempts before starting a new generation.",
+		)
+	default:
+		return looppkg.NewActionFailure(
+			e.reasonCode,
+			"The action exceeded its authored time limit.",
+			"Review the authored timeout or deadline before retrying.",
+		)
+	}
+}

@@ -1,0 +1,170 @@
+package cmds
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	log "github.com/sirupsen/logrus"
+	"github.com/spf13/cobra"
+	"google.golang.org/grpc"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+	"k8s.io/kubectl/pkg/util/i18n"
+	"k8s.io/kubectl/pkg/util/templates"
+	"k8s.io/utils/ptr"
+
+	"github.com/wencaiwulue/kubevpn/v2/pkg/config"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
+	pkgssh "github.com/wencaiwulue/kubevpn/v2/pkg/ssh"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/util"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/util/regctl"
+)
+
+func CmdConnect(f cmdutil.Factory) *cobra.Command {
+	var extraRoute = &handler.ExtraRouteInfo{}
+	var sshConf = &pkgssh.SshConfig{}
+	var transferImage, foreground bool
+	var enableSocks bool
+	var enableEgress bool
+	var socksListen string
+	var imagePullSecretName string
+	var managerNamespace string
+	cmd := &cobra.Command{
+		Use:   "connect",
+		Args:  cobra.NoArgs,
+		Short: i18n.T("Connect to kubernetes cluster network"),
+		Long: templates.LongDesc(i18n.T(`
+		Connect to kubernetes cluster network
+
+		Upon establishing a connection to the Kubernetes cluster network, you can directly access Pod IPs and Service IPs from your local machine. 
+        This includes capabilities such as ping Pod IPs or curl Service IPs. 
+		Full Kubernetes DNS resolution is supported, enabling access via standard naming conventions,
+		This allows you to run applications locally while seamlessly connecting to all resources within the Kubernetes cluster, as if operating inside the cluster itself.
+		`)),
+		Example: templates.Examples(i18n.T(`
+		# Connect to k8s cluster network
+		kubevpn connect
+
+		# Connect and start a managed local SOCKS5 proxy for nested VPN cases
+		kubevpn connect --socks
+		curl --proxy socks5h://127.0.0.1:1080 http://productpage.default.svc.cluster.local:9080
+
+		# Connect and start a host-egress SOCKS5 proxy (reach the internet and the cluster through the host)
+		kubevpn connect --socks --egress
+		curl --proxy socks5h://127.0.0.1:1080 https://www.google.com
+
+		# Connect to api-server behind of bastion host or ssh jump host
+		kubevpn connect --ssh-addr 192.168.1.100:22 --ssh-username root --ssh-keyfile ~/.ssh/ssh.pem
+
+		# It also supports ProxyJump, like
+		┌──────┐     ┌──────┐     ┌──────┐     ┌──────┐                 ┌────────────┐
+		│  pc  ├────►│ ssh1 ├────►│ ssh2 ├────►│ ssh3 ├─────►... ─────► │ api-server │
+		└──────┘     └──────┘     └──────┘     └──────┘                 └────────────┘
+		kubevpn connect --ssh-alias <alias>
+
+		# Support ssh auth GSSAPI
+        kubevpn connect --ssh-addr <HOST:PORT> --ssh-username <USERNAME> --gssapi-keytab /path/to/keytab
+        kubevpn connect --ssh-addr <HOST:PORT> --ssh-username <USERNAME> --gssapi-cache /path/to/cache
+        kubevpn connect --ssh-addr <HOST:PORT> --ssh-username <USERNAME> --gssapi-password <PASSWORD>
+
+		# Support ssh jump inline
+		kubevpn connect --ssh-jump "--ssh-addr jump.naison.org --ssh-username naison --gssapi-password xxx" --ssh-username root --ssh-addr 127.0.0.1:22 --ssh-keyfile ~/.ssh/dst.pem
+		`)),
+		PreRunE: func(cmd *cobra.Command, args []string) error {
+			cmd.SetContext(plog.WithLogger(cmd.Context(), plog.NewClientLogger()))
+			// startup daemon process and sudo process
+			err := daemon.StartupDaemon(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if transferImage {
+				err = regctl.TransferImageWithRegctl(cmd.Context(), config.OriginImage, config.Image)
+			}
+			return err
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if enableEgress && !enableSocks {
+				return fmt.Errorf("--egress must be used together with --socks")
+			}
+			bytes, ns, err := util.ConvertToKubeConfigBytes(f)
+			if err != nil {
+				return err
+			}
+			if !sshConf.IsEmpty() && !sshConf.IsLoopback() {
+				if ip := util.GetAPIServerFromKubeConfigBytes(bytes); ip != nil {
+					extraRoute.ExtraCIDR = append(extraRoute.ExtraCIDR, ip.String())
+				}
+			}
+			req := &rpc.ConnectRequest{
+				KubeconfigBytes:      string(bytes),
+				Namespace:            ns,
+				ExtraRoute:           extraRoute.ToRPC(),
+				OriginKubeconfigPath: util.GetKubeConfigPath(f),
+
+				SshJump:             handler.SshConfigToRPC(sshConf),
+				TransferImage:       transferImage,
+				Image:               config.Image,
+				ImagePullSecretName: imagePullSecretName,
+				Level:               int32(util.If(config.Debug, log.DebugLevel, log.InfoLevel)),
+				ManagerNamespace:    managerNamespace,
+				EnableSocks:         enableSocks,
+				SocksListen:         socksListen,
+				SocksEgress:         enableEgress,
+			}
+			// if is foreground, send to sudo daemon server
+			cli, err := daemon.GetClient(false)
+			if err != nil {
+				return err
+			}
+			_, err = runRPCStream[rpc.ConnectRequest, rpc.ConnectResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Connect(ctx)
+			}, req, os.Stdout)
+			if err != nil {
+				return err
+			}
+			if !foreground {
+				printSlogan(os.Stdout)
+			} else {
+				<-cmd.Context().Done()
+				cleanupCtx, cleanupCancel := detachedCleanupContext(cmd.Context())
+				defer cleanupCancel()
+				err = disconnect(cleanupCtx, cli, bytes, ns, sshConf)
+				if err != nil {
+					return err
+				}
+				printSuccess(os.Stdout, "Disconnect completed")
+			}
+			return nil
+		},
+	}
+	handler.AddCommonFlags(cmd.Flags(), &transferImage, &imagePullSecretName)
+	cmd.Flags().BoolVar(&foreground, "foreground", false, "Run in the foreground and clean up the connection on exit")
+	cmd.Flags().BoolVar(&enableSocks, "socks", false, "Start a user-daemon-managed local SOCKS5 proxy after connect for nested VPN or route-conflict cases")
+	cmd.Flags().BoolVar(&enableEgress, "egress", false, "With --socks: the managed proxy dials directly from the host (host DNS + network, socks5h egress), reaching the internet and — under this VPN — the cluster too")
+	cmd.Flags().StringVar(&socksListen, "socks-listen", "127.0.0.1:1080", "Listen address for the managed local SOCKS5 proxy")
+	cmd.Flags().StringVar(&managerNamespace, "manager-namespace", "", "The namespace where the traffic manager is to be found. Only works in cluster mode (install kubevpn server by helm)")
+
+	handler.AddExtraRoute(cmd.Flags(), extraRoute)
+	pkgssh.AddSshFlags(cmd.Flags(), sshConf)
+	return cmd
+}
+
+func disconnect(ctx context.Context, cli rpc.DaemonClient, bytes []byte, ns string, sshConf *pkgssh.SshConfig) error {
+	req := &rpc.DisconnectRequest{
+		KubeconfigBytes: ptr.To(string(bytes)),
+		Namespace:       ptr.To(ns),
+		SshJump:         handler.SshConfigToRPC(sshConf),
+		Level:           plog.GetLogLevel(),
+	}
+	_, err := runRPCStream[rpc.DisconnectRequest, rpc.DisconnectResponse](ctx, func(streamCtx context.Context) (grpc.ClientStream, error) {
+		return cli.Disconnect(streamCtx)
+	}, req, os.Stdout)
+	if err != nil {
+		plog.G(ctx).Errorf("Disconnect error: %v", err)
+		return err
+	}
+	return nil
+}

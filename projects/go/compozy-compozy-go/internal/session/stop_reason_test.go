@@ -1,0 +1,831 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	hookspkg "github.com/compozy/compozy/internal/hooks"
+	"github.com/compozy/compozy/internal/store"
+	"github.com/compozy/compozy/internal/store/globaldb"
+	"github.com/compozy/compozy/internal/testutil"
+)
+
+func TestClassifyStopReason(t *testing.T) {
+	t.Parallel()
+
+	waitErr := errors.New("boom")
+	tests := []struct {
+		name       string
+		cause      StopCause
+		waitErr    error
+		detail     string
+		wantReason store.StopReason
+		wantDetail string
+	}{
+		{
+			name:       "Should classify shutdown without error as shutdown",
+			cause:      CauseShutdown,
+			wantReason: store.StopShutdown,
+			wantDetail: "daemon shutdown",
+		},
+		{
+			name:       "Should prefer shutdown over process error",
+			cause:      CauseShutdown,
+			waitErr:    waitErr,
+			wantReason: store.StopShutdown,
+			wantDetail: "daemon shutdown",
+		},
+		{
+			name:       "Should classify user requested stop as user canceled",
+			cause:      CauseUserRequested,
+			wantReason: store.StopUserCanceled,
+		},
+		{
+			name:       "Should classify max iterations subreason",
+			cause:      CauseUserRequested,
+			detail:     "max_iterations",
+			wantReason: store.StopMaxIterations,
+			wantDetail: "max_iterations",
+		},
+		{
+			name:       "Should classify loop detected subreason",
+			cause:      CauseUserRequested,
+			detail:     "loop_detected",
+			wantReason: store.StopLoopDetected,
+			wantDetail: "loop_detected",
+		},
+		{
+			name:       "Should classify budget exceeded subreason",
+			cause:      CauseUserRequested,
+			detail:     "budget_exceeded",
+			wantReason: store.StopBudgetExceeded,
+			wantDetail: "budget_exceeded",
+		},
+		{
+			name:       "Should classify process exit with wait error as agent crashed",
+			cause:      CauseProcessExited,
+			waitErr:    waitErr,
+			wantReason: store.StopAgentCrashed,
+			wantDetail: "boom",
+		},
+		{
+			name:       "Should classify process exit without wait error as generic error",
+			cause:      CauseProcessExited,
+			wantReason: store.StopError,
+			wantDetail: "process exited unexpectedly",
+		},
+		{
+			name:       "Should classify completion",
+			cause:      CauseCompleted,
+			wantReason: store.StopCompleted,
+		},
+		{
+			name:       "Should preserve the spawn reaper origin for clean completion",
+			cause:      CauseCompleted,
+			detail:     "spawn_reaper:ttl_expired",
+			wantReason: store.StopCompleted,
+			wantDetail: "spawn_reaper:ttl_expired",
+		},
+		{
+			name:       "Should classify clear conversation as completed with detail",
+			cause:      CauseClearConversation,
+			wantReason: store.StopCompleted,
+			wantDetail: "conversation cleared",
+		},
+		{
+			name:       "Should classify failure",
+			cause:      CauseFailed,
+			detail:     "automation prompt failed",
+			wantReason: store.StopError,
+			wantDetail: "automation prompt failed",
+		},
+		{
+			name:       "Should classify hook denial as hook stopped",
+			cause:      CauseHookDenied,
+			detail:     "reason",
+			wantReason: store.StopHookStopped,
+			wantDetail: "reason",
+		},
+		{
+			name:       "Should classify unknown cause with error as generic error",
+			waitErr:    waitErr,
+			wantReason: store.StopError,
+			wantDetail: "boom",
+		},
+		{
+			name:       "Should classify unknown cause without error as completed",
+			wantReason: store.StopCompleted,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			gotReason, gotDetail := classifyStopReason(tc.cause, tc.waitErr, tc.detail)
+			if gotReason != tc.wantReason {
+				t.Fatalf("classifyStopReason() reason = %q, want %q", gotReason, tc.wantReason)
+			}
+			if gotDetail != tc.wantDetail {
+				t.Fatalf("classifyStopReason() detail = %q, want %q", gotDetail, tc.wantDetail)
+			}
+		})
+	}
+}
+
+func TestSpawnTTLStopCauseUsesPromptStateAtLifecycleTransition(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		prompting bool
+		wantCause StopCause
+	}{
+		{
+			name:      "Should classify a settled child as completed",
+			wantCause: CauseCompleted,
+		},
+		{
+			name:      "Should classify an active prompt as timeout",
+			prompting: true,
+			wantCause: CauseTimeout,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			promptSetupDone := closedSignalChan()
+			s := &Session{
+				ID:              "child",
+				State:           StateActive,
+				promptSetupDone: promptSetupDone,
+			}
+			if tc.prompting {
+				s.promptSetupDone = make(chan struct{})
+				s.promptSetupCount = 1
+				s.currentTurnID = "turn-1"
+			}
+
+			stopAt := time.Unix(0, 0).UTC()
+			if _, _, err := s.prepareStop(
+				stopAt,
+				CauseSpawnTTLExpired,
+				"spawn_reaper:ttl_expired",
+			); err != nil {
+				t.Fatalf("prepareStop() error = %v", err)
+			}
+			cause, detail := s.stopCauseDetail()
+			if cause != tc.wantCause {
+				t.Fatalf("stop cause = %v, want %v", cause, tc.wantCause)
+			}
+			if detail != "spawn_reaper:ttl_expired" {
+				t.Fatalf("stop detail = %q, want spawn_reaper:ttl_expired", detail)
+			}
+		})
+	}
+}
+
+func TestStopMethodsRejectNilManager(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should reject request stop on nil manager", func(t *testing.T) {
+		t.Parallel()
+
+		var nilManager *Manager
+		err := nilManager.RequestStopWithCause(testutil.Context(t), "sess-1", CauseUserRequested, "")
+		if err == nil || !strings.Contains(err.Error(), "manager is required") {
+			t.Fatalf("RequestStopWithCause(nil manager) error = %v, want manager is required", err)
+		}
+	})
+
+	t.Run("Should reject forced stop on nil manager", func(t *testing.T) {
+		t.Parallel()
+
+		var nilManager *Manager
+		err := nilManager.StopWithCause(testutil.Context(t), "sess-1", CauseUserRequested, "")
+		if err == nil || !strings.Contains(err.Error(), "manager is required") {
+			t.Fatalf("StopWithCause(nil manager) error = %v, want manager is required", err)
+		}
+	})
+}
+
+func TestStopWithCauseFinalizesAlreadyExitedProcess(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should retire a completed idle process without canceling or escalating", func(t *testing.T) {
+		t.Parallel()
+		h := newHarness(t)
+		sess := createSession(t, h)
+		if err := h.manager.StopWithCause(testutil.Context(t), sess.ID, CauseCompleted, "judge completed"); err != nil {
+			t.Fatal(err)
+		}
+		outcome, err := h.manager.AwaitStopped(testutil.Context(t), sess.ID)
+		if err != nil || !outcome.Verified || outcome.Escalated || outcome.Cause != CauseCompleted {
+			t.Fatalf("stop = %#v, %v", outcome, err)
+		}
+		meta := readMeta(t, sess.MetaPath())
+		if meta.StopEscalated || meta.StopReason == nil || *meta.StopReason != store.StopCompleted {
+			t.Fatalf("stop metadata = %#v", meta)
+		}
+	})
+
+	t.Run("Should finalize already exited process with crash classification", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		session := createSession(t, h)
+		proc := h.driver.lastProcess()
+		if proc == nil {
+			t.Fatal("lastProcess() = nil")
+		}
+
+		crashErr := errors.New("agent crashed before daemon shutdown")
+		proc.crash(crashErr, "stderr: invalid frame")
+
+		err := h.manager.StopWithCause(
+			testutil.Context(t),
+			session.ID,
+			CauseShutdown,
+			"daemon shutdown",
+		)
+		if err != nil {
+			t.Fatalf("StopWithCause() error = %v, want nil after finalizing exited process", err)
+		}
+
+		meta := readMeta(t, session.MetaPath())
+		if got, want := meta.State, string(StateStopped); got != want {
+			t.Fatalf("meta state = %q, want %q", got, want)
+		}
+		if meta.StopReason == nil {
+			t.Fatal("meta stop_reason = nil, want agent_crashed")
+		}
+		if got, want := *meta.StopReason, store.StopAgentCrashed; got != want {
+			t.Fatalf("meta stop_reason = %q, want %q", got, want)
+		}
+		if got, want := meta.StopDetail, crashErr.Error(); got != want {
+			t.Fatalf("meta stop_detail = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestRequestStopWithCauseFinalizesAlreadyExitedProcess(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should finalize already exited process with crash classification", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		session := createSession(t, h)
+		proc := h.driver.lastProcess()
+		if proc == nil {
+			t.Fatal("lastProcess() = nil")
+		}
+
+		crashErr := errors.New("agent crashed before cancel")
+		proc.crash(crashErr, "stderr: disconnect")
+
+		if err := h.manager.RequestStopWithCause(testutil.Context(t), session.ID, CauseUserRequested, ""); err != nil {
+			t.Fatalf("RequestStopWithCause() error = %v, want nil after accepting the stop", err)
+		}
+
+		outcome, err := h.manager.AwaitStopped(testutil.Context(t), session.ID)
+		if err != nil || !outcome.Verified || outcome.FinalState != StateStopped {
+			t.Fatalf("AwaitStopped() = %#v, %v", outcome, err)
+		}
+
+		meta := readMeta(t, session.MetaPath())
+		if got, want := meta.State, string(StateStopped); got != want {
+			t.Fatalf("meta state = %q, want %q", got, want)
+		}
+		if meta.StopReason == nil {
+			t.Fatal("meta stop_reason = nil, want agent_crashed")
+		}
+		if got, want := *meta.StopReason, store.StopAgentCrashed; got != want {
+			t.Fatalf("meta stop_reason = %q, want %q", got, want)
+		}
+		if got, want := meta.StopDetail, crashErr.Error(); got != want {
+			t.Fatalf("meta stop_detail = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestPrepareStopWithCauseWrapsStageFailures(t *testing.T) {
+	t.Parallel()
+
+	hookErr := errors.New("hook boom")
+
+	tests := []struct {
+		name          string
+		setup         func(t *testing.T) (*Manager, *Session, context.Context)
+		wantStage     string
+		wantErr       error
+		wantPathError bool
+	}{
+		{
+			name: "Should wrap pre-stop hook failures",
+			setup: func(t *testing.T) (*Manager, *Session, context.Context) {
+				t.Helper()
+
+				dispatcher := &spyHookDispatcher{
+					dispatchSessionPreStopFn: func(
+						_ context.Context,
+						payload hookspkg.SessionPreStopPayload,
+					) (hookspkg.SessionPreStopPayload, error) {
+						return payload, hookErr
+					},
+				}
+				h := newHarness(t, WithHookSet(fullHookSet(dispatcher)))
+				return h.manager, createSession(t, h), testutil.Context(t)
+			},
+			wantStage: "prepare stop pre-stop hooks",
+			wantErr:   hookErr,
+		},
+		{
+			name: "Should wrap state synchronization failures",
+			setup: func(t *testing.T) (*Manager, *Session, context.Context) {
+				t.Helper()
+
+				h := newHarness(t)
+				session := createSession(t, h)
+				session.mu.Lock()
+				session.State = State("invalid")
+				session.mu.Unlock()
+				return h.manager, session, testutil.Context(t)
+			},
+			wantStage: "prepare stop state sync",
+			wantErr:   ErrInvalidStateTransition,
+		},
+		{
+			name: "Should wrap metadata write failures",
+			setup: func(t *testing.T) (*Manager, *Session, context.Context) {
+				t.Helper()
+
+				h := newHarness(t)
+				session := createSession(t, h)
+				blockingPath := filepath.Join(t.TempDir(), "meta-parent")
+				if err := os.WriteFile(blockingPath, []byte("block"), 0o644); err != nil {
+					t.Fatalf("WriteFile(blockingPath) error = %v", err)
+				}
+				session.mu.Lock()
+				session.metaPath = filepath.Join(blockingPath, "session.json")
+				session.mu.Unlock()
+				return h.manager, session, testutil.Context(t)
+			},
+			wantStage:     "prepare stop lifecycle write",
+			wantPathError: true,
+		},
+		{
+			name: "Should wrap prompt setup wait failures",
+			setup: func(t *testing.T) (*Manager, *Session, context.Context) {
+				t.Helper()
+
+				h := newHarness(t)
+				session := createSession(t, h)
+				if err := session.beginPromptSetup(); err != nil {
+					t.Fatalf("beginPromptSetup() error = %v", err)
+				}
+				ctx, cancel := context.WithCancel(testutil.Context(t))
+				cancel()
+				return h.manager, session, ctx
+			},
+			wantStage: "prepare stop prompt setup wait",
+			wantErr:   context.Canceled,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			manager, session, ctx := tc.setup(t)
+			_, _, _, _, _, err := manager.prepareStopWithCause(ctx, session.ID, CauseUserRequested, "")
+			if err == nil {
+				t.Fatal("prepareStopWithCause() error = nil, want wrapped stage failure")
+			}
+			if !strings.Contains(err.Error(), tc.wantStage) {
+				t.Fatalf("prepareStopWithCause() error = %v, want stage context %q", err, tc.wantStage)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("prepareStopWithCause() error = %v, want wrapped %v", err, tc.wantErr)
+			}
+			if tc.wantPathError {
+				if _, ok := errors.AsType[*os.PathError](err); !ok {
+					t.Fatalf("prepareStopWithCause() error = %v, want wrapped *os.PathError", err)
+				}
+			}
+		})
+	}
+}
+
+type subagentChildSettledSpy struct {
+	SubagentService
+	mu      sync.Mutex
+	settled []string
+	fail    atomic.Bool
+	failErr error
+}
+
+func (s *subagentChildSettledSpy) OnChildSettled(_ context.Context, childSessionID string) error {
+	s.mu.Lock()
+	s.settled = append(s.settled, childSessionID)
+	s.mu.Unlock()
+	if s.fail.Load() {
+		return s.failErr
+	}
+	return nil
+}
+
+func (*subagentChildSettledSpy) OnParentTurnSettled(context.Context, string, string) error {
+	return nil
+}
+
+func (*subagentChildSettledSpy) OnParentStopped(context.Context, string) error {
+	return nil
+}
+
+func (s *subagentChildSettledSpy) calls() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.settled...)
+}
+
+func TestStopSubagentSettlementFence(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should skip stopping subagent lifecycle edges until finalization completes", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		spy := &subagentChildSettledSpy{}
+		h.manager.SetSubagentService(spy)
+
+		lineage := &store.SessionLineage{
+			ParentSessionID: "parent-1",
+			SpawnRole:       store.SubagentSpawnRole,
+		}
+		before := &Info{
+			ID:        "child-1",
+			State:     StateActive,
+			Prompting: true,
+			Liveness: &store.SessionLivenessMeta{
+				Activity: &store.SessionActivityMeta{TurnID: "turn-1"},
+			},
+			Lineage: lineage,
+		}
+		stopping := &Info{
+			ID:      "child-1",
+			State:   StateStopping,
+			Lineage: lineage,
+		}
+		h.manager.publishSubagentLifecycleEdge(testutil.Context(t), before, stopping)
+		if got := spy.calls(); len(got) != 0 {
+			t.Fatalf("OnChildSettled calls during StateStopping = %v, want none", got)
+		}
+
+		activeIdle := &Info{
+			ID:      "child-1",
+			State:   StateActive,
+			Lineage: lineage,
+		}
+		h.manager.publishSubagentLifecycleEdge(testutil.Context(t), before, activeIdle)
+		if got := spy.calls(); len(got) != 1 || got[0] != "child-1" {
+			t.Fatalf("OnChildSettled calls for settled active child = %v, want [child-1]", got)
+		}
+	})
+
+	t.Run("Should skip OnChildSettled when joining an already finalized stop run", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		sess := createSession(t, h)
+		h.manager.SetSubagentService(nil)
+		if err := h.manager.Stop(testutil.Context(t), sess.ID); err != nil {
+			t.Fatalf("Stop() error = %v", err)
+		}
+
+		spy := &subagentChildSettledSpy{}
+		h.manager.SetSubagentService(spy)
+		if err := h.manager.StopWithCause(testutil.Context(t), sess.ID, CauseProcessExited, "late exit"); err != nil {
+			t.Fatalf("StopWithCause(finalized) error = %v", err)
+		}
+		if got := spy.calls(); len(got) != 0 {
+			t.Fatalf("OnChildSettled calls on finalized stop run = %v, want none", got)
+		}
+	})
+
+	t.Run("Should drain in-flight supervision settlement before Stop returns", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		sess := createSession(t, h)
+		h.manager.SetSubagentService(nil)
+
+		sess.supervisionInspectMu.Lock()
+		unlockSupervision := sync.OnceFunc(sess.supervisionInspectMu.Unlock)
+		t.Cleanup(unlockSupervision)
+
+		stopDone := make(chan error, 1)
+		go func() {
+			stopDone <- h.manager.Stop(testutil.Context(t), sess.ID)
+		}()
+
+		testutil.Eventually(
+			t,
+			"stop releases finalization and waits for supervision drain",
+			5*time.Second,
+			func() bool {
+				h.manager.mu.RLock()
+				_, active := h.manager.sessions[sess.ID]
+				_, finalizing := h.manager.finalizing[sess.ID]
+				h.manager.mu.RUnlock()
+				return sess.Info().State == StateStopped && !active && !finalizing
+			},
+		)
+
+		select {
+		case err := <-stopDone:
+			t.Fatalf("Stop() returned before supervision settlement drained: %v", err)
+		default:
+		}
+
+		before := &Info{
+			ID:        sess.ID,
+			State:     StateActive,
+			Prompting: true,
+			Lineage:   &store.SessionLineage{ParentSessionID: "parent-1", SpawnRole: store.SubagentSpawnRole},
+		}
+		after := &Info{
+			ID:      sess.ID,
+			State:   StateActive,
+			Lineage: before.Lineage,
+		}
+		h.manager.publishSubagentLifecycleEdge(testutil.Context(t), before, after)
+		unlockSupervision()
+
+		waitCtx := testutil.Context(t)
+		select {
+		case err := <-stopDone:
+			if err != nil {
+				t.Fatalf("Stop() error = %v", err)
+			}
+		case <-waitCtx.Done():
+			t.Fatalf("Stop() did not finish after supervision settlement drained: %v", waitCtx.Err())
+		}
+
+		spy := &subagentChildSettledSpy{}
+		h.manager.SetSubagentService(spy)
+		if got := spy.calls(); len(got) != 0 {
+			t.Fatalf("OnChildSettled calls after reattaching subagent service = %v, want none", got)
+		}
+	})
+
+	t.Run("Should retry OnChildSettled on repeat stop after a transient settlement error", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		sess := createSession(t, h)
+		sentinel := errors.New("transient settlement store failure")
+		spy := &subagentChildSettledSpy{failErr: sentinel}
+		spy.fail.Store(true)
+		h.manager.SetSubagentService(spy)
+
+		if err := h.manager.Stop(testutil.Context(t), sess.ID); !errors.Is(err, sentinel) {
+			t.Fatalf("first Stop() error = %v, want %v", err, sentinel)
+		}
+
+		spy.fail.Store(false)
+		callsBeforeRetry := len(spy.calls())
+		if err := h.manager.Stop(testutil.Context(t), sess.ID); err != nil {
+			t.Fatalf("retry Stop() error = %v", err)
+		}
+		if got := len(spy.calls()); got != callsBeforeRetry+1 {
+			t.Fatalf("OnChildSettled calls after recovery retry = %d, want %d", got, callsBeforeRetry+1)
+		}
+		if err := h.manager.Stop(testutil.Context(t), sess.ID); err != nil {
+			t.Fatalf("third Stop() error = %v", err)
+		}
+		if got := len(spy.calls()); got != callsBeforeRetry+1 {
+			t.Fatalf("OnChildSettled calls after settled stop = %d, want unchanged %d", got, callsBeforeRetry+1)
+		}
+	})
+
+	t.Run(
+		"Should cancel Stop wait while supervision drain is blocked on an already stopped session",
+		func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			sess := createSession(t, h)
+			h.manager.SetSubagentService(nil)
+
+			sess.supervisionInspectMu.Lock()
+			unlockSupervision := sync.OnceFunc(sess.supervisionInspectMu.Unlock)
+			t.Cleanup(unlockSupervision)
+
+			cancelCtx, cancel := context.WithCancel(testutil.Context(t))
+			t.Cleanup(cancel)
+			stopDone := make(chan error, 1)
+			go func() {
+				stopDone <- h.manager.Stop(cancelCtx, sess.ID)
+			}()
+
+			testutil.Eventually(
+				t,
+				"stop finishes finalization and enters supervision drain",
+				5*time.Second,
+				func() bool {
+					h.manager.mu.RLock()
+					_, active := h.manager.sessions[sess.ID]
+					_, finalizing := h.manager.finalizing[sess.ID]
+					h.manager.mu.RUnlock()
+					return sess.Info().State == StateStopped && !active && !finalizing
+				},
+			)
+
+			cancel()
+			waitCtx := testutil.Context(t)
+			select {
+			case err := <-stopDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("Stop(canceled while draining) error = %v, want context.Canceled", err)
+				}
+			case <-waitCtx.Done():
+				t.Fatalf("Stop() did not honor caller context cancellation while draining: %v", waitCtx.Err())
+			}
+			unlockSupervision()
+		})
+
+	t.Run("Should keep suppressed subagent settlement retryable on repeat stop", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := testutil.Context(t)
+		const subagentID = "sub-stop-suppressed"
+		h, svc, child := createLinkedSubagentChildForStop(t, subagentID)
+		release := svc.suppressChildSettlement(child.ID)
+		t.Cleanup(release)
+
+		if err := h.manager.Stop(ctx, child.ID); err != nil {
+			t.Fatalf("suppressed Stop() error = %v", err)
+		}
+		if err := h.manager.WaitForPromptDrains(ctx); err != nil {
+			t.Fatalf("WaitForPromptDrains(suppressed stop) error = %v", err)
+		}
+		got, err := h.db.GetSubagent(ctx, h.workspaceID, subagentID)
+		if err != nil {
+			t.Fatalf("GetSubagent(suppressed) error = %v", err)
+		}
+		if got.Status != store.SubagentStatusRunning {
+			t.Fatalf("subagent status after suppressed Stop = %q, want %q", got.Status, store.SubagentStatusRunning)
+		}
+		if stopRunChildSettled(h.manager, child.ID) {
+			t.Fatal("stop run marked childSettled during suppressed settlement")
+		}
+
+		release()
+		if err := h.manager.Stop(ctx, child.ID); err != nil {
+			t.Fatalf("retry Stop() error = %v", err)
+		}
+		if err := h.manager.WaitForPromptDrains(ctx); err != nil {
+			t.Fatalf("WaitForPromptDrains(retry stop) error = %v", err)
+		}
+		got, err = h.db.GetSubagent(ctx, h.workspaceID, subagentID)
+		if err != nil {
+			t.Fatalf("GetSubagent(retry) error = %v", err)
+		}
+		if got.Status != store.SubagentStatusCanceled {
+			t.Fatalf("subagent status after retry Stop = %q, want %q", got.Status, store.SubagentStatusCanceled)
+		}
+		if !stopRunChildSettled(h.manager, child.ID) {
+			t.Fatal("stop run did not mark childSettled after completed retry")
+		}
+	})
+
+	t.Run("Should keep delivery-fenced subagent settlement retryable on repeat stop", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := testutil.Context(t)
+		const subagentID = "sub-stop-delivery-fence"
+		h, _, child := createLinkedSubagentChildForStop(t, subagentID)
+		info := child.Info()
+		fenceKey := info.WorkspaceID + "\x00" + info.WorktreeID
+		h.manager.lifecycleMu.Lock()
+		if h.manager.worktreeDeliveryFences == nil {
+			h.manager.worktreeDeliveryFences = make(map[string]bool)
+		}
+		h.manager.worktreeDeliveryFences[fenceKey] = true
+		h.manager.lifecycleMu.Unlock()
+		clearFence := sync.OnceFunc(func() {
+			h.manager.lifecycleMu.Lock()
+			delete(h.manager.worktreeDeliveryFences, fenceKey)
+			h.manager.lifecycleMu.Unlock()
+		})
+		t.Cleanup(clearFence)
+
+		if err := h.manager.Stop(ctx, child.ID); err != nil {
+			t.Fatalf("delivery-fenced Stop() error = %v", err)
+		}
+		if err := h.manager.WaitForPromptDrains(ctx); err != nil {
+			t.Fatalf("WaitForPromptDrains(fenced stop) error = %v", err)
+		}
+		got, err := h.db.GetSubagent(ctx, h.workspaceID, subagentID)
+		if err != nil {
+			t.Fatalf("GetSubagent(fenced) error = %v", err)
+		}
+		if got.Status != store.SubagentStatusRunning {
+			t.Fatalf("subagent status after fenced Stop = %q, want %q", got.Status, store.SubagentStatusRunning)
+		}
+		if stopRunChildSettled(h.manager, child.ID) {
+			t.Fatal("stop run marked childSettled while delivery fence deferred settlement")
+		}
+
+		clearFence()
+		if err := h.manager.Stop(ctx, child.ID); err != nil {
+			t.Fatalf("retry Stop() after fence release error = %v", err)
+		}
+		if err := h.manager.WaitForPromptDrains(ctx); err != nil {
+			t.Fatalf("WaitForPromptDrains(post-fence retry stop) error = %v", err)
+		}
+		got, err = h.db.GetSubagent(ctx, h.workspaceID, subagentID)
+		if err != nil {
+			t.Fatalf("GetSubagent(retry) error = %v", err)
+		}
+		if got.Status != store.SubagentStatusCanceled {
+			t.Fatalf("subagent status after retry Stop = %q, want %q", got.Status, store.SubagentStatusCanceled)
+		}
+		if !stopRunChildSettled(h.manager, child.ID) {
+			t.Fatal("stop run did not mark childSettled after post-fence retry")
+		}
+	})
+}
+
+func createLinkedSubagentChildForStop(
+	t *testing.T,
+	subagentID string,
+) (*deriveHarness, *subagentService, *Session) {
+	t.Helper()
+
+	ctx := testutil.Context(t)
+	h := newDeriveHarness(t, func(db *globaldb.GlobalDB) Option {
+		return WithSessionInputQueueStore(db)
+	})
+	parent := createSession(t, h.harness)
+	child, err := h.manager.Create(ctx, &CreateOpts{
+		AgentName: "coder",
+		Workspace: h.workspaceID,
+		Name:      "Child",
+		Type:      SessionTypeSpawned,
+		Lineage: &store.SessionLineage{
+			Kind:            store.LineageKindSpawn,
+			SpawnRole:       store.SubagentSpawnRole,
+			ParentSessionID: parent.ID,
+			RootSessionID:   parent.ID,
+			SpawnDepth:      1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create(child) error = %v", err)
+	}
+	row := store.SessionSubagent{
+		ID:                 subagentID,
+		WorkspaceID:        h.workspaceID,
+		ParentSessionID:    parent.ID,
+		ParentTurnID:       "turn-stop-settlement",
+		Origin:             store.SubagentOriginDelegated,
+		IdempotencyKey:     subagentID,
+		RequestFingerprint: subagentID,
+		Title:              "Child",
+		Depth:              1,
+		WakePolicy:         store.SubagentWakePolicyAlways,
+	}
+	if _, _, err := h.db.ReserveSubagent(ctx, &row); err != nil {
+		t.Fatalf("ReserveSubagent() error = %v", err)
+	}
+	if _, err := h.db.LinkChild(ctx, row.ID, child.ID, child.Info().CreatedAt); err != nil {
+		t.Fatalf("LinkChild() error = %v", err)
+	}
+	svc, err := NewSubagentService(h.db, h.manager)
+	if err != nil {
+		t.Fatalf("NewSubagentService() error = %v", err)
+	}
+	realSvc, ok := svc.(*subagentService)
+	if !ok {
+		t.Fatalf("NewSubagentService() returned %T, want *subagentService", svc)
+	}
+	h.manager.SetSubagentService(svc)
+	return h, realSvc, child
+}
+
+func stopRunChildSettled(m *Manager, id string) bool {
+	m.mu.RLock()
+	run := m.stopRuns[id]
+	m.mu.RUnlock()
+	return run != nil && run.childSettled.Load()
+}

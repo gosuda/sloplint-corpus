@@ -1,0 +1,124 @@
+package tuie2e
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Gaurav-Gosain/tuitest"
+)
+
+func victimShortID(t *testing.T, full string) string {
+	t.Helper()
+	id := strings.TrimSpace(full)
+	if len(id) < 8 {
+		t.Fatalf("new-window --print-id printed %q, no short id in it", full)
+	}
+	return id[:8]
+}
+
+func waitVictimGone(t *testing.T, term *tuitest.Terminal) {
+	t.Helper()
+	deadline := time.Now().Add(uiTimeout)
+	for time.Now().Before(deadline) {
+		if !strings.Contains(term.Snapshot(), "victim-pane") {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("the pane survived the confirmed close:\n%s", term.Snapshot())
+}
+
+func findRowLast(t *testing.T, term *tuitest.Terminal, want string) (int, int) {
+	t.Helper()
+	s := term.Screen()
+	_, rows := s.Size()
+	for r := rows - 1; r >= 0; r-- {
+		if c := strings.Index(s.Line(r), want); c >= 0 {
+			return c, r
+		}
+	}
+	t.Fatalf("%q is not on screen\n%s", want, term.Snapshot())
+	return 0, 0
+}
+
+// TestCtrlClickCloseLinkConfirms drives the close half end to end: a link
+// whose text says nothing about closing raises a dialog naming the pane,
+// cancel leaves the pane alive, and confirming closes it.
+//
+// Negative control: with the confirmation dropped from openWindowLink (the
+// pane closed on the click), the first WaitForText fails with no dialog, and
+// the pane is already gone from the daemon's list.
+func TestCtrlClickCloseLinkConfirms(t *testing.T) {
+	base := t.TempDir()
+	killDaemon(t, base)
+	if out, err := tuiosCLI(t, base, "new", "linkclose", "--detach"); err != nil {
+		t.Fatalf("create the session: %v\n%s", err, out)
+	}
+	out, err := tuiosCLI(t, base, "new-window", "-s", "linkclose", "victim-pane", "--print-id")
+	if err != nil {
+		t.Fatalf("create the victim pane: %v\n%s", err, out)
+	}
+	victim := victimShortID(t, out)
+
+	term := attachIn(t, base, "linkclose", startOpts{env: []string{"TUIOS_DBG_MOUSE=1"}})
+	enterTerminalMode(t, term)
+	runInShell(t, term, fmt.Sprintf("printf 'see the \\033]8;;tuios://window/%s/close\\033\\\\docs\\033]8;;\\033\\\\\\n'; echo LIN\"\"KSET", victim), "LINKSET", uiTimeout)
+	leaveTerminalMode(t, term)
+
+	col, row := mustFind(t, term, "see the docs")
+	mouseClick(t, term, col+10, row, tuitest.MouseLeft, tuitest.ModCtrl)
+	if err := term.WaitForText("Close pane", uiTimeout); err != nil {
+		t.Fatalf("the close link raised no confirmation:\n%s", term.Snapshot())
+	}
+
+	mouseClick(t, term, 5, 3, tuitest.MouseLeft, 0)
+	if !strings.Contains(term.Snapshot(), "victim-pane") {
+		t.Error("cancel closed the pane")
+	}
+
+	mouseClick(t, term, col+10, row, tuitest.MouseLeft, tuitest.ModCtrl)
+	if err := term.WaitForText("Close pane", uiTimeout); err != nil {
+		t.Fatalf("the second close link raised no confirmation:\n%s", term.Snapshot())
+	}
+	dialogCol, dialogRow := findRowLast(t, term, "   Close pane")
+	mouseClick(t, term, dialogCol, dialogRow, tuitest.MouseLeft, 0)
+	if err := term.WaitStable(uiTimeout); err != nil {
+		t.Fatalf("the screen never settled after the confirmed close: %v\n%s", err, term.Snapshot())
+	}
+	waitVictimGone(t, term)
+}
+
+// TestShortCloseLinkRefused checks the guard against short ids: an address
+// below the 8-character short form is not an address tuios answers, so the
+// click says so instead of resolving to whichever pane the prefix fits.
+func TestShortCloseLinkRefused(t *testing.T) {
+	base := t.TempDir()
+	killDaemon(t, base)
+	if out, err := tuiosCLI(t, base, "new", "linkshort", "--detach"); err != nil {
+		t.Fatalf("create the session: %v\n%s", err, out)
+	}
+	out, err := tuiosCLI(t, base, "new-window", "-s", "linkshort", "victim-pane", "--print-id")
+	if err != nil {
+		t.Fatalf("create the victim pane: %v\n%s", err, out)
+	}
+	victim := victimShortID(t, out)
+
+	term := attachIn(t, base, "linkshort", startOpts{})
+	enterTerminalMode(t, term)
+	runInShell(t, term, fmt.Sprintf("printf 'close it \\033]8;;tuios://window/%.7s/close\\033\\\\here\\033]8;;\\033\\\\\\n'; echo LIN\"\"KSET", victim), "LINKSET", uiTimeout)
+	leaveTerminalMode(t, term)
+
+	col, row := mustFind(t, term, "close it")
+	mouseClick(t, term, col+10, row, tuitest.MouseLeft, tuitest.ModCtrl)
+	if err := term.WaitStable(uiTimeout); err != nil {
+		t.Fatalf("the screen never settled: %v\n%s", err, term.Snapshot())
+	}
+	if strings.Contains(term.Snapshot(), "Close pane") {
+		t.Error("a short-id close link raised the confirmation")
+	}
+	if !strings.Contains(term.Snapshot(), "victim-pane") {
+		t.Error("the victim pane is gone and nothing confirmed it")
+	}
+}

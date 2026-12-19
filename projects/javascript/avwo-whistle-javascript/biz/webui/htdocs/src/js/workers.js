@@ -1,0 +1,117 @@
+var util = require('./util');
+
+var workers = {};
+var modal;
+var getStr = util.getString;
+var toKeys = util.toKeys;
+
+function isEnd(item) {
+  return item.endTime || item.lost;
+}
+
+function assign(o1, o2) {
+  if (util.isFunc(Object.assign)) {
+    Object.assign(o1, o2);
+  } else {
+    toKeys(o2).forEach(function(key) {
+      o1[key] = o2[key];
+    });
+  }
+}
+
+function setCustomData(item, newData, name) {
+  var data = item.customData || {};
+  item.customData = data;
+  assign(data, newData);
+  var style = data.style;
+  if (style) {
+    var color = getStr(style.color || style.fontColor);
+    var fontStyle = getStr(style.fontStyle);
+    var backgroundColor = getStr(style.backgroundColor || style.bgColor);
+    if (color || fontStyle || backgroundColor) {
+      style = item.style || {};
+      item.style = style;
+      style.color = color;
+      style.fontStyle = fontStyle;
+      style.backgroundColor = backgroundColor;
+    }
+  }
+  if (util.notEStr(data.appName)) {
+    item.appName = util.getPluginCgiUrl(name, data.appName);
+  }
+}
+
+function setWorker(id) {
+  if (workers[id] || !window.Worker) {
+    return;
+  }
+  var worker = new Worker('web-worker.js?id=' + id);
+  var _destroy = function() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+      destroy(worker);
+    }
+  };
+  var timer = setTimeout(_destroy, 16000);
+  worker.onerror = _destroy;
+  worker.onmessage = function(e) {
+    var data = e.data;
+    if (data === true) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+        modal.list.forEach(function(item) {
+          if (isEnd(item)) {
+            worker.postMessage(item);
+          }
+        });
+        workers[id] = worker;
+      }
+      return;
+    }
+    if (data && data.id && data.data) {
+      var item = modal.getItem(data.id);
+      if (item) {
+        setCustomData(item, data.data, data.plugin);
+        util.trigger('updateUIThrottle');
+      }
+    }
+  };
+}
+
+function destroy(worker) {
+  worker.terminate();
+  worker.onmessage = null;
+  worker.onerror = null;
+  worker.onmessageerror = null;
+}
+
+function removeWorker(id) {
+  var worker = workers[id];
+  if (worker) {
+    delete workers[id];
+    destroy(worker);
+  }
+}
+
+exports.updateWorkers = function(list) {
+  toKeys(workers).forEach(function(id) {
+    if (list.indexOf(id) === -1) {
+      removeWorker(id);
+    }
+  });
+  list.forEach(setWorker);
+};
+
+exports.postMessage = function(item) {
+  if (isEnd(item)) {
+    toKeys(workers).forEach(function(key) {
+      workers[key].postMessage(item);
+    });
+  }
+};
+
+exports.setup = function(m) {
+  modal = m;
+};

@@ -1,0 +1,52 @@
+require('../css/iframe-dialog.css');
+var React = require('react');
+var Dialog = require('./dialog');
+var getBridge = require('./bridge');
+var dataCenter = require('./data-center');
+var Icon = require('./icon');
+var ModalHeader = require('./modal-header');
+var util = require('./util');
+
+function onWhistlePluginOptionModalReady(init, win) {
+  if (util.isFunc(init)) {
+    init(getBridge(win));
+  }
+}
+
+var IframeDialog = React.createClass({
+  getInitialState: function() {
+    return {};
+  },
+  show: function(plugin) {
+    var self = this;
+    self.refs.dialog.show();
+    self.setState(plugin);
+  },
+  hide: function() {
+    this.refs.dialog.hide();
+  },
+  shouldComponentUpdate: util.scuDlg,
+  render: function() {
+    var state = this.state;
+    var disabled = state.disabled;
+    var name = state.name;
+
+    window.onWhistlePluginOptionModalReady = onWhistlePluginOptionModalReady;
+
+    return (
+      <Dialog ref="dialog" wstyle="w-iframe-dialog" width={state.width || 'max(calc(100% - 240px), 720px)'}>
+        <ModalHeader>
+          <span className={'w-plugins-tab w-inline-middle' + (disabled ? ' w-plugin-tab-disabled' : '')}>
+            {disabled ? <Icon data-name={name} name="ban-circle" /> : (state.favicon ? <img src={state.favicon} /> : null)}
+            {name || 'Untitled'}
+          </span>
+        </ModalHeader>
+        <div className="modal-body w-fix-drag" style={{height: state.height || 'max(calc(100vh - 120px), 600px)'}}>
+        <iframe src={state.url} onLoad={dataCenter.handleIframeLoad} />
+        </div>
+      </Dialog>
+    );
+  }
+});
+
+module.exports = IframeDialog;

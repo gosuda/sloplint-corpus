@@ -1,0 +1,59 @@
+package executionstore
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/omnara-ai/omnara/internal/resourcename"
+	"github.com/omnara-ai/omnara/internal/storage/management"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCreateDaemonMachineRejectsWhitespaceDisplayName(t *testing.T) {
+	store := &Store{}
+	_, err := store.CreateDaemonMachine(context.Background(), CreateDaemonMachineInput{
+		OrgID:       uuid.New(),
+		DisplayName: " \t\n ",
+	})
+	require.Error(t, err, "CreateDaemonMachine whitespace display name error")
+	require.Contains(t, err.Error(), "display name", "CreateDaemonMachine whitespace display name error")
+}
+
+func TestPoolMachineDisplayNameStaysWithinResourceNameLimit(t *testing.T) {
+	displayName := poolMachineDisplayName(strings.Repeat("😀", resourcename.MaxCodePoints))
+	require.Equal(t, resourcename.MaxCodePoints, len([]rune(displayName)), "pool machine display name length")
+	_, err := resourcename.CanonicalizeRequired("machine display name", displayName)
+	require.NoError(t, err, "pool machine display name is invalid")
+}
+
+func TestPoolMachineDisplayNameDoesNotCreateTrailingSpaceWhenTruncated(t *testing.T) {
+	poolName := strings.Repeat("a", 51) + " " + strings.Repeat("b", 12)
+	displayName := poolMachineDisplayName(poolName)
+	require.False(t, strings.HasSuffix(displayName, " "), "pool machine display name %q has a trailing space", displayName)
+	_, err := resourcename.CanonicalizeRequired("machine display name", displayName)
+	require.NoError(t, err, "pool machine display name is invalid")
+}
+
+func TestCreateMachinePoolRejectsClusterManagedKind(t *testing.T) {
+	store := &Store{}
+	cpu := 1
+	memoryMB := 1024
+	_, err := store.CreateMachinePool(context.Background(), CreateMachinePoolInput{
+		OrgID:                  uuid.New(),
+		Name:                   "cluster-pool",
+		ManagementKind:         management.Cluster,
+		Provider:               "test",
+		DefaultMachineCPU:      &cpu,
+		DefaultMachineMemoryMB: &memoryMB,
+		MaxTotalMachines:       1,
+		MaxTotalCPU:            &cpu,
+		MaxTotalMemoryMB:       &memoryMB,
+		MaxMachineCPU:          &cpu,
+		MaxMachineMemoryMB:     &memoryMB,
+	})
+	if err == nil || !strings.Contains(err.Error(), "cluster-managed machine pools are reserved") {
+		t.Fatalf("CreateMachinePool cluster management kind error = %v, want reserved management rejection", err)
+	}
+}

@@ -1,0 +1,165 @@
+package app
+
+import (
+	"encoding/base64"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func transmitThenPlace(imageID uint32, pixelW, pixelH, cols, rows int) []byte {
+	raw := make([]byte, pixelW*pixelH*4)
+	for i := range raw {
+		raw[i] = byte(i * 7)
+	}
+	encoded := base64.StdEncoding.EncodeToString(raw)
+
+	var b strings.Builder
+	b.WriteString("\x1b[H")
+	first := true
+	for len(encoded) > 0 {
+		chunk := encoded
+		if len(chunk) > 4096 {
+			chunk = chunk[:4096]
+		}
+		encoded = encoded[len(chunk):]
+		more := 0
+		if len(encoded) > 0 {
+			more = 1
+		}
+		if first {
+			fmt.Fprintf(&b, "\x1b_Ga=t,i=%d,f=32,s=%d,v=%d,t=d,q=2,m=%d;",
+				imageID, pixelW, pixelH, more)
+			first = false
+		} else {
+			fmt.Fprintf(&b, "\x1b_Gm=%d;", more)
+		}
+		b.WriteString(chunk)
+		b.WriteString("\x1b\\")
+	}
+	fmt.Fprintf(&b, "\x1b_Ga=p,i=%d,p=1,c=%d,r=%d,C=1,q=2\x1b\\", imageID, cols, rows)
+	return []byte(b.String())
+}
+
+func placementRegion(cmd string) (srcW, srcH, cols, rows int) {
+	for part := range strings.SplitSeq(cmd, ",") {
+		var k string
+		var v int
+		if n, _ := fmt.Sscanf(part, "%1s=%d", &k, &v); n != 2 {
+			continue
+		}
+		switch k {
+		case "w":
+			srcW = v
+		case "h":
+			srcH = v
+		case "c":
+			cols = v
+		case "r":
+			rows = v
+		}
+	}
+	return
+}
+
+// TestPlacedImageIsNotMagnified pins the invariant on the placement the refresh
+// pass emits: the region of the image it asks for must be the region that
+// belongs in the cell box it asks for.
+//
+// The pane is 119x31 cells at 10x20 px. The guest occupies 119x40 cells, so the
+// pane shows all of its width and 31 of its 40 rows. Whatever the guest's own
+// pixel scale, that is the region: the full width, and 31/40 of the height.
+func TestPlacedImageIsNotMagnified(t *testing.T) {
+	const (
+		screenW, screenH = 121, 33
+		cellW, cellH     = 10, 20
+		guestCols        = 119
+		guestRows        = 40
+		paneRows         = 31
+	)
+
+	cases := []struct {
+		name           string
+		pixelW, pixelH int
+	}{
+		{"same scale as the host", guestCols * cellW, guestRows * cellH},
+		{"twice the host's scale", guestCols * cellW * 2, guestRows * cellH * 2},
+		{"three halves the host's scale", guestCols * cellW * 3 / 2, guestRows * cellH * 3 / 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newPaneRig(t, screenW, screenH, 1)
+			_, _ = r.em.Write([]byte("\x1b[?1049l"))
+
+			var refreshed string
+			for _, cmd := range r.frame(transmitThenPlace(1, tc.pixelW, tc.pixelH, guestCols, guestRows)) {
+				if strings.HasPrefix(cmd, "a=p,") && strings.Contains(cmd, ",w=") {
+					refreshed = cmd
+				}
+			}
+			if refreshed == "" {
+				t.Fatalf("the refresh pass never re-placed the image, so the command " +
+					"this is about was never emitted")
+			}
+
+			srcW, srcH, cols, rows := placementRegion(refreshed)
+			perCol := tc.pixelW / guestCols
+			perRow := tc.pixelH / guestRows
+			wantW := cols * perCol
+			wantH := rows * perRow
+			if cols != guestCols || rows != paneRows {
+				t.Fatalf("the cell box is not the pane: got c=%d,r=%d, want c=%d,r=%d in %q",
+					cols, rows, guestCols, paneRows, refreshed)
+			}
+			if srcW != wantW || srcH != wantH {
+				t.Errorf("the region asked for is not the region that belongs in the box:\n"+
+					"  image     %dx%d px in %dx%d cells (%dx%d px per cell)\n"+
+					"  cell box  %d x %d cells = %d x %d px\n"+
+					"  asked for %d x %d px  (want %d x %d px)\n"+
+					"  magnifies by %.2fx across and %.2fx down\n"+
+					"  command   %q",
+					tc.pixelW, tc.pixelH, guestCols, guestRows, perCol, perRow,
+					cols, rows, cols*cellW, rows*cellH,
+					srcW, srcH, wantW, wantH,
+					float64(wantW)/float64(max(srcW, 1)), float64(wantH)/float64(max(srcH, 1)),
+					refreshed)
+			}
+		})
+	}
+}
+
+// A placement at the image's own pixels has no box to map a source rectangle
+// onto, so a crop is counted in the host's cells, from the offset.
+func TestNativePlacementCrop(t *testing.T) {
+	kp := newTestKittyPassthrough(t)
+	kp.caps = &HostCapabilities{CellWidth: 10, CellHeight: 20}
+
+	place := func(p PassthroughPlacement) string {
+		p.HostImageID, p.PlacementID, p.Native = 5, 9, true
+		p.ImagePixelWidth, p.ImagePixelHeight = 107, 63
+		p.ImageCols, p.Cols, p.Rows = 11, 11, 4
+		kp.pendingOutput = nil
+		kp.placeOne(&p)
+		return string(kp.pendingOutput)
+	}
+	for _, tc := range []struct {
+		name string
+		p    PassthroughPlacement
+		want string
+	}{
+		{"whole", PassthroughPlacement{XOffset: 3, YOffset: 5, MaxShowable: 4, MaxShowableCols: 11}, ",X=3,Y=5,"},
+		{"off the right and the bottom", PassthroughPlacement{XOffset: 3, YOffset: 5, MaxShowable: 2, MaxShowableCols: 5, ClipBottom: 2}, ",x=0,y=0,w=47,h=35,X=3,Y=5,"},
+		{"off the left and the top", PassthroughPlacement{XOffset: 3, YOffset: 5, MaxShowable: 2, MaxShowableCols: 5, ClipLeft: 2, ClipTop: 1}, ",x=17,y=15,w=50,h=40,"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := place(tc.p)
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("got %q, want it to hold %q", got, tc.want)
+			}
+			if strings.Contains(got, ",c=") || strings.Contains(got, ",r=") {
+				t.Fatalf("a cell box scales the image: %q", got)
+			}
+		})
+	}
+}

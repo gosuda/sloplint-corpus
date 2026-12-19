@@ -1,0 +1,125 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/Gaurav-Gosain/tuios/internal/serverscope"
+	"github.com/Gaurav-Gosain/tuios/internal/theme"
+	"github.com/Gaurav-Gosain/tuios/skills"
+	tint "github.com/lrstanley/bubbletint/v2"
+	"github.com/spf13/cobra"
+)
+
+func newRootCommandBase() *cobra.Command {
+	rootCmd := &cobra.Command{
+		Use:   "tuios",
+		Short: "Terminal UI Operating System",
+		Long: `tuios: Terminal UI Operating System
+
+tuios is a window manager for the terminal. It runs your shells and programs in
+panes, on workspaces, with tiling. You use it with the keyboard and the mouse.`,
+		Example: `  # Run tuios
+  tuios
+
+  # Run with debug logging
+  tuios --debug
+
+  # Run with ASCII-only mode (no Nerd Font icons)
+  tuios --ascii-only
+
+  # Run with CPU profiling
+  tuios --cpuprofile cpu.prof
+
+  # Run with a specific theme
+  tuios --theme dracula
+
+  # List all available themes
+  tuios --list-themes
+
+  # Preview a theme's colors
+  tuios --preview-theme dracula
+
+  # Interactively select theme with fzf and preview
+  tuios --theme $(tuios --list-themes | fzf --preview 'tuios --preview-theme {}')
+
+  # Run as SSH server
+  tuios ssh --port 2222
+
+  # Edit configuration
+  tuios config edit
+
+  # List all keybindings
+  tuios keybinds list
+
+  # Print the agent skill for driving tuios from a pane
+  tuios --skill
+
+  # Print one topic of it, or all of it
+  tuios --skill fleet
+  tuios --skill all`,
+		Version: version,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("skill") {
+				text, err := skills.Lookup(skillTopic)
+				if err != nil {
+					return err
+				}
+				fmt.Print(text)
+				return nil
+			}
+
+			if previewTheme != "" {
+				return previewThemeColors(previewTheme)
+			}
+
+			if listThemes {
+				theme.EnsureRegistry()
+				themes := tint.TintIDs()
+				for _, t := range themes {
+					fmt.Println(t)
+				}
+				return nil
+			}
+			return runLocal()
+		},
+		SilenceUsage: true,
+	}
+	rootCmd.PersistentFlags().BoolVar(&debugMode, "debug", false, "Enable debug logging")
+	rootCmd.PersistentFlags().StringVar(&serverName, "server", "", "Use the daemon named NAME. It has its own socket and saved sessions")
+	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
+		ranCommand = cmd
+		if !cmd.Flags().Changed("server") {
+			return nil
+		}
+		return serverscope.Apply(serverName)
+	}
+	rootCmd.PersistentFlags().StringVar(&cpuProfile, "cpuprofile", "", "Write CPU profile to file")
+	rootCmd.PersistentFlags().StringVar(&pprofAddr, "pprof", "", "Serve /debug/pprof profiles on this address, for example :6060. With no host, it listens on 127.0.0.1 only. The profiles have no password")
+
+	rootCmd.Flags().StringVar(&skillTopic, "skill", "", "Print the agent skill for driving tuios from a pane and exit. --skill TOPIC prints one topic, --skill all prints every topic")
+	rootCmd.Flags().Lookup("skill").NoOptDefVal = "core"
+	rootCmd.Flags().BoolVar(&standaloneMode, "standalone", false, "Run a standalone session without the daemon, overriding startup.daemon (TUIOS_NO_DAEMON=1 does the same for a whole shell)")
+	rootCmd.Flags().BoolVar(&listThemes, "list-themes", false, "List all available themes and exit")
+	rootCmd.Flags().StringVar(&previewTheme, "preview-theme", "", "Preview a theme's 16 ANSI colors")
+
+	return rootCmd
+}
+
+func applyLeadingServerFlag(args []string) ([]string, error) {
+	for len(args) > 0 {
+		var name string
+		switch {
+		case args[0] == "--server" && len(args) > 1:
+			name, args = args[1], args[2:]
+		case strings.HasPrefix(args[0], "--server="):
+			name, args = strings.TrimPrefix(args[0], "--server="), args[1:]
+		default:
+			return args, nil
+		}
+		if err := serverscope.Apply(name); err != nil {
+			return nil, err
+		}
+	}
+	return args, nil
+}

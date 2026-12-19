@@ -1,0 +1,944 @@
+package translate
+
+import (
+	"bufio"
+	"bytes"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"weave-os/router/internal/observability"
+	"weave-os/router/internal/providers"
+	"weave-os/router/internal/sse"
+	"weave-os/router/internal/translate/toolcheck"
+	"weave-os/router/internal/usage"
+
+	"github.com/tidwall/gjson"
+)
+
+var _ providers.OutputProgressArmer = (*ResponsesToAnthropicWriter)(nil)
+
+type ResponsesToAnthropicWriter struct {
+	providerUsageState
+	inner        http.ResponseWriter
+	flusher      http.Flusher
+	bw           *bufio.Writer
+	requestModel string
+	usageSink    UsageSink
+	messageID    string
+
+	estimatedInputTokens int
+	requestHadTools      bool
+	reasoningScope       string
+
+	buf            bytes.Buffer
+	scanner        sse.Scanner
+	statusCode     int
+	streaming      bool
+	headersEmitted bool
+	started        bool
+	closed         bool
+
+	onOutputProgress    func()
+	onReasoningProgress func()
+
+	blockIdx                  int
+	itemBlocks                map[int]int
+	itemKind                  map[int]string
+	reasoningSignatures       map[int]string
+	pendingReasoningSignature string
+	emittedTools              map[int]struct{}
+	outputLimitReached        bool
+	toolValidator             *toolcheck.Validator
+	toolCallIssues            []toolcheck.Issue
+
+	finalStopReason string
+	hasUsage        bool
+
+	toolUseCount      int
+	emittedStopReason string
+	lifecycle         *StreamLifecycle
+	toolLedger        *ToolCallLedger
+}
+
+func NewResponsesToAnthropicWriter(w http.ResponseWriter, requestModel string, sink UsageSink) *ResponsesToAnthropicWriter {
+	flusher, _ := w.(http.Flusher)
+	return &ResponsesToAnthropicWriter{
+		inner:               w,
+		flusher:             flusher,
+		bw:                  bufio.NewWriterSize(w, 8192),
+		requestModel:        requestModel,
+		usageSink:           sink,
+		messageID:           "msg_responses_" + randomHex(8),
+		statusCode:          http.StatusOK,
+		itemBlocks:          make(map[int]int),
+		itemKind:            make(map[int]string),
+		reasoningSignatures: make(map[int]string),
+		emittedTools:        make(map[int]struct{}),
+		lifecycle:           NewStreamLifecycle(),
+		toolLedger:          NewToolCallLedger(),
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) WithToolValidator(v *toolcheck.Validator) *ResponsesToAnthropicWriter {
+	t.toolValidator = v
+	return t
+}
+
+func (t *ResponsesToAnthropicWriter) WithReasoningScope(scope string) *ResponsesToAnthropicWriter {
+	t.reasoningScope = scope
+	return t
+}
+
+func (t *ResponsesToAnthropicWriter) WithEstimatedInputTokens(n int) *ResponsesToAnthropicWriter {
+	if n > 0 {
+		t.estimatedInputTokens = n
+	}
+	return t
+}
+
+func (t *ResponsesToAnthropicWriter) WithRequestHadTools(hadTools bool) *ResponsesToAnthropicWriter {
+	t.requestHadTools = hadTools
+	return t
+}
+
+func (t *ResponsesToAnthropicWriter) ArmOutputProgress(mark func()) (armed bool) {
+	if !t.streaming {
+		return false
+	}
+	t.onOutputProgress = mark
+	return true
+}
+
+func (t *ResponsesToAnthropicWriter) ArmReasoningProgress(mark func()) (armed bool) {
+	if !t.streaming {
+		return false
+	}
+	t.onReasoningProgress = mark
+	return true
+}
+
+func (t *ResponsesToAnthropicWriter) markReasoningProgress() {
+	if t.onReasoningProgress != nil {
+		t.onReasoningProgress()
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) markOutputProgress() {
+	if t.onOutputProgress != nil {
+		t.onOutputProgress()
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) Header() http.Header { return t.inner.Header() }
+
+func (t *ResponsesToAnthropicWriter) WriteHeader(code int) {
+	if t.headersEmitted {
+		return
+	}
+	t.statusCode = code
+}
+
+func (t *ResponsesToAnthropicWriter) Write(data []byte) (int, error) {
+	n := len(data)
+	t.buf.Write(data)
+	if !t.streaming {
+		return n, nil
+	}
+	return n, t.processResponsesSSEBuffer()
+}
+
+func (t *ResponsesToAnthropicWriter) Flush() {
+	if t.streaming && t.flusher != nil {
+		t.flusher.Flush()
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) Prelude(streaming bool) error {
+	if !streaming || t.started {
+		return nil
+	}
+	t.inner.Header().Set("Content-Type", "text/event-stream")
+	t.inner.Header().Del("Content-Length")
+	t.inner.Header().Del("Content-Encoding")
+	t.streaming = true
+	t.statusCode = http.StatusOK
+	t.inner.WriteHeader(http.StatusOK)
+	t.headersEmitted = true
+	t.started = true
+	if err := t.lifecycle.Start(); err != nil {
+		return err
+	}
+	if err := t.emitMessageStart(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (t *ResponsesToAnthropicWriter) Finalize() error {
+	if t.streaming {
+		if t.closed {
+			return nil
+		}
+		if err := t.processFinalResponsesSSETail(); err != nil {
+			return err
+		}
+		if err := t.lifecycle.EOF(); err != nil {
+			if t.lifecycle.State() == StreamStarted {
+				if emitErr := t.emitStreamErrorEvent("api_error", "upstream stream ended before a terminal event"); emitErr != nil {
+					return emitErr
+				}
+			}
+			return err
+		}
+		return t.finishStream()
+	}
+	return t.finalizeBuffered()
+}
+
+func (t *ResponsesToAnthropicWriter) Summary() ResponseSummary {
+	return ResponseSummary{
+		StopReason:            t.emittedStopReason,
+		ToolUseBlocks:         t.toolUseCount,
+		InvalidToolArgsBlocks: countUnrepairableToolArgs(t.toolCallIssues),
+		ToolCallIssues:        t.toolCallIssues,
+		OutputTokens:          t.UsageFacts().BilledOutputTokens(),
+		InputTokens:           t.UsageFacts().Input.Value,
+		CacheReadTokens:       t.UsageFacts().CacheRead.Value,
+		CacheCreationTokens:   t.UsageFacts().CacheWrite.Value,
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) processResponsesSSEBuffer() error {
+	for {
+		event, n := t.scanner.Next(t.buf.Bytes())
+		if n == 0 {
+			return nil
+		}
+		err := t.translateResponsesEvent(event)
+		t.buf.Next(n)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) processFinalResponsesSSETail() error {
+	if t.buf.Len() == 0 {
+		return nil
+	}
+	event := append([]byte(nil), t.buf.Bytes()...)
+	t.buf.Reset()
+	t.scanner.Reset()
+	return t.translateResponsesEvent(event)
+}
+
+func (t *ResponsesToAnthropicWriter) log() *slog.Logger {
+	return observability.Get()
+}
+
+func (t *ResponsesToAnthropicWriter) translateResponsesEvent(raw []byte) error {
+	if t.closed {
+		return nil
+	}
+	_, data := sse.ParseJSONEvent(raw)
+	if len(data) == 0 {
+		return nil
+	}
+	if malformedResponsesFrame(data) {
+		t.log().Error("ResponsesToAnthropic upstream sent an unparseable event",
+			"request_model", t.requestModel,
+			"frame_bytes", len(data))
+		return t.emitStreamErrorEvent("api_error", malformedResponsesFrameMessage)
+	}
+	switch responsesEventType(gjson.GetBytes(data, "type").String()) {
+	case responsesOutputItemAdded:
+		if responsesItemType(gjson.GetBytes(data, "item.type").String()) != responsesReasoningItem {
+			t.markOutputProgress()
+		}
+		return t.handleOutputItemAdded(data)
+	case "response.output_text.delta":
+		t.markOutputProgress()
+		return t.handleTextDelta(data)
+	case responsesReasoningSummaryDelta, responsesReasoningTextDelta:
+		if delta := gjson.GetBytes(data, "delta"); delta.Type == gjson.String && delta.Str != "" {
+			t.markReasoningProgress()
+		}
+		return t.handleReasoningDelta(data)
+	case "response.function_call_arguments.delta":
+		t.markOutputProgress()
+		t.bufferToolArgs(data, "delta", true)
+		return nil
+	case "response.function_call_arguments.done":
+		t.markOutputProgress()
+		t.bufferToolArgs(data, "arguments", false)
+		return nil
+	case responsesOutputItemDone:
+		if responsesItemType(gjson.GetBytes(data, "item.type").String()) != responsesReasoningItem {
+			t.markOutputProgress()
+		} else if completedReasoningHasProgress(gjson.GetBytes(data, "item")) {
+			t.markReasoningProgress()
+		}
+		return t.handleOutputItemDone(data)
+	case "error":
+		return t.emitStreamErrorEvent(responsesErrorEventFailure(data))
+	case "response.failed":
+		resp := gjson.GetBytes(data, "response")
+		errType, msg := responsesFailureFromResponse(resp)
+		return t.emitStreamErrorEvent(errType, msg)
+	case "response.completed", "response.incomplete":
+		resp := gjson.GetBytes(data, "response")
+		if responsesTerminalIsFailure(resp) {
+			errType, msg := responsesFailureFromResponse(resp)
+			return t.emitStreamErrorEvent(errType, msg)
+		}
+		if !t.lifecycle.OutputStarted() && !t.hasPendingOutput() && responsesResponseHasUsableOutput(resp) {
+			if err := t.emitTerminalOutput(resp); err != nil {
+				return err
+			}
+		}
+		if err := t.settleTools(resp); err != nil {
+			return err
+		}
+		if !t.lifecycle.OutputStarted() && !t.hasPendingOutput() {
+			t.captureFinalResponse(data)
+			return t.emitEmptyCompletion()
+		}
+		t.markOutputProgress()
+		if err := t.lifecycle.Terminal(); err != nil {
+			return err
+		}
+		t.captureFinalResponse(data)
+		return nil
+	default:
+	}
+	return nil
+}
+
+func (t *ResponsesToAnthropicWriter) handleOutputItemAdded(data []byte) error {
+	oi := int(gjson.GetBytes(data, "output_index").Int())
+	item := gjson.GetBytes(data, "item")
+	switch responsesItemType(item.Get("type").String()) {
+	case responsesFunctionCallItem:
+		entry := t.toolLedger.Upsert(oi, item.Get("call_id").String(), item.Get("name").String())
+		if entry.Name == "" {
+			return nil
+		}
+		if _, exists := t.itemBlocks[oi]; exists {
+			return nil
+		}
+		if _, emitted := t.emittedTools[oi]; emitted {
+			return nil
+		}
+		index := t.blockIdx
+		t.blockIdx++
+		t.toolUseCount++
+		t.itemBlocks[oi], t.itemKind[oi] = index, "tool_use"
+		if err := t.lifecycle.Output(index); err != nil {
+			return err
+		}
+		return t.emitContentBlockStartTool(index, t.toolLedger.ProjectID(oi, sanitizeToolUseID), entry.Name)
+	case responsesReasoningItem:
+		t.captureReasoningSignature(oi, item)
+	case responsesMessageItem, responsesCustomToolCallItem, responsesComputerCallItem:
+	}
+	return nil
+}
+
+func (t *ResponsesToAnthropicWriter) handleTextDelta(data []byte) error {
+	idx, err := t.openBlock(int(gjson.GetBytes(data, "output_index").Int()), "text")
+	if err != nil {
+		return err
+	}
+	if err := t.lifecycle.Output(idx); err != nil {
+		return err
+	}
+	return t.emitContentBlockDeltaText(idx, gjson.GetBytes(data, "delta").String())
+}
+
+func (t *ResponsesToAnthropicWriter) handleReasoningDelta(data []byte) error {
+	idx, err := t.openBlock(int(gjson.GetBytes(data, "output_index").Int()), "thinking")
+	if err != nil {
+		return err
+	}
+	if err := t.lifecycle.Output(idx); err != nil {
+		return err
+	}
+	return t.emitContentBlockDeltaThinking(idx, gjson.GetBytes(data, "delta").String())
+}
+
+func (t *ResponsesToAnthropicWriter) bufferToolArgs(data []byte, field string, appendMode bool) {
+	oi := int(gjson.GetBytes(data, "output_index").Int())
+	arguments := gjson.GetBytes(data, field).String()
+	if appendMode {
+		t.toolLedger.AppendArguments(oi, "", "", arguments)
+	} else {
+		t.toolLedger.SetArguments(oi, arguments)
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) handleOutputItemDone(data []byte) error {
+	oi := int(gjson.GetBytes(data, "output_index").Int())
+	item := gjson.GetBytes(data, "item")
+	if responsesItemType(item.Get("type").String()) == responsesFunctionCallItem {
+		t.toolLedger.Close(oi, item.Get("call_id").String(), item.Get("name").String(), item.Get("arguments").String())
+		return t.emitAcceptedTool(oi)
+	}
+	if item.Get("type").String() == "reasoning" {
+		t.captureReasoningSignature(oi, item)
+	}
+	idx, ok := t.itemBlocks[oi]
+	if !ok {
+		return t.emitDoneOnlyItem(oi, item)
+	}
+	switch t.itemKind[oi] {
+	case "thinking":
+		if err := t.emitReasoningSignatureDelta(oi, idx); err != nil {
+			return err
+		}
+	}
+	delete(t.itemBlocks, oi)
+	delete(t.itemKind, oi)
+	return t.emitContentBlockStop(idx)
+}
+
+func (t *ResponsesToAnthropicWriter) emitDoneOnlyItem(oi int, item gjson.Result) error {
+	switch item.Get("type").String() {
+	case "function_call":
+		t.toolLedger.Close(oi, item.Get("call_id").String(), item.Get("name").String(), item.Get("arguments").String())
+		return t.emitAcceptedTool(oi)
+	case "message":
+		var text strings.Builder
+		item.Get("content").ForEach(func(_, part gjson.Result) bool {
+			if part.Get("type").String() == "output_text" {
+				text.WriteString(part.Get("text").String())
+			}
+			return true
+		})
+		if text.Len() == 0 {
+			return nil
+		}
+		idx := t.blockIdx
+		t.blockIdx++
+		if err := t.lifecycle.Output(idx); err != nil {
+			return err
+		}
+		if err := t.emitContentBlockStartText(idx); err != nil {
+			return err
+		}
+		if err := t.emitContentBlockDeltaText(idx, text.String()); err != nil {
+			return err
+		}
+		return t.emitContentBlockStop(idx)
+	case "reasoning":
+		t.captureReasoningSignature(oi, item)
+		text := joinReasoningSummary(item.Get("summary"))
+		if text == "" && t.reasoningSignatures[oi] == "" {
+			return nil
+		}
+		idx := t.blockIdx
+		t.blockIdx++
+		if err := t.lifecycle.Output(idx); err != nil {
+			return err
+		}
+		if err := t.emitContentBlockStartThinking(idx); err != nil {
+			return err
+		}
+		if err := t.emitContentBlockDeltaThinking(idx, text); err != nil {
+			return err
+		}
+		if err := t.emitReasoningSignatureDelta(oi, idx); err != nil {
+			return err
+		}
+		return t.emitContentBlockStop(idx)
+	}
+	return nil
+}
+
+func (t *ResponsesToAnthropicWriter) captureReasoningSignature(oi int, item gjson.Result) {
+	if sig := encodeOpenAIReasoningSignature(item.Get("id").String(), item.Get("encrypted_content").String(), t.reasoningScope); sig != "" {
+		t.reasoningSignatures[oi] = sig
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) openBlock(oi int, kind string) (int, error) {
+	if idx, ok := t.itemBlocks[oi]; ok {
+		return idx, nil
+	}
+	idx := t.blockIdx
+	t.itemBlocks[oi] = idx
+	t.itemKind[oi] = kind
+	t.blockIdx++
+	if kind == "thinking" {
+		return idx, t.emitContentBlockStartThinking(idx)
+	}
+	return idx, t.emitContentBlockStartText(idx)
+}
+
+func (t *ResponsesToAnthropicWriter) captureFinalResponse(data []byte) {
+	resp := gjson.GetBytes(data, "response")
+	if !resp.Exists() {
+		return
+	}
+	recordOutputLimit(t.usageSink, responsesOutputLimitReached(resp))
+	t.outputLimitReached = responsesOutputLimitReached(resp)
+	hasToolCall := false
+	outputIndex := 0
+	resp.Get("output").ForEach(func(_, item gjson.Result) bool {
+		if item.Get("type").String() == "reasoning" {
+			t.captureReasoningSignature(outputIndex, item)
+		}
+		if item.Get("type").String() == "function_call" {
+			hasToolCall = true
+			return false
+		}
+		outputIndex++
+		return true
+	})
+	switch {
+	case hasToolCall:
+		t.finalStopReason = "tool_use"
+	case resp.Get("incomplete_details.reason").String() == "max_output_tokens":
+		t.finalStopReason = "max_tokens"
+	default:
+		t.finalStopReason = "end_turn"
+	}
+	t.recordOpenAIUsage(resp.Get("usage"))
+}
+
+func (t *ResponsesToAnthropicWriter) finishStream() error {
+	for oi, idx := range t.itemBlocks {
+		switch t.itemKind[oi] {
+		case "thinking":
+			if err := t.emitReasoningSignatureDelta(oi, idx); err != nil {
+				return err
+			}
+		}
+		delete(t.itemBlocks, oi)
+		delete(t.itemKind, oi)
+		if err := t.emitContentBlockStop(idx); err != nil {
+			return err
+		}
+	}
+	t.emittedStopReason = t.reconciledStopReason()
+	if err := t.emitMessageDelta(t.emittedStopReason); err != nil {
+		return err
+	}
+	if err := t.emitMessageStop(); err != nil {
+		return err
+	}
+	t.closed = true
+	return nil
+}
+
+func (t *ResponsesToAnthropicWriter) hasPendingOutput() bool {
+	if t.toolUseCount > 0 || len(t.itemBlocks) > 0 {
+		return true
+	}
+	for _, entry := range t.toolLedger.Entries() {
+		if entry.Name != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ResponsesToAnthropicWriter) emitTerminalOutput(resp gjson.Result) error {
+	var emitErr error
+	index := 0
+	resp.Get("output").ForEach(func(_ gjson.Result, item gjson.Result) bool {
+		if emitErr != nil {
+			return false
+		}
+		current := index
+		index++
+		emitErr = t.emitDoneOnlyItem(current, item)
+		return emitErr == nil
+	})
+	return emitErr
+}
+
+func (t *ResponsesToAnthropicWriter) reconciledStopReason() string {
+	switch {
+	case t.toolUseCount > 0:
+		return "tool_use"
+	case t.outputLimitReached:
+		return "max_tokens"
+	case t.finalStopReason == "" || t.finalStopReason == "tool_use":
+		return "end_turn"
+	default:
+		return t.finalStopReason
+	}
+}
+
+func (t *ResponsesToAnthropicWriter) finalizeBuffered() error {
+	if t.statusCode >= 400 {
+		return t.finalizeError()
+	}
+	finalResp := extractFinalResponseObject(t.buf.Bytes())
+	if finalResp == nil {
+		t.log().Error("ResponsesToAnthropic: no terminal response event in stream")
+		return t.finalizeError()
+	}
+	resp := gjson.ParseBytes(finalResp)
+	if responsesTerminalIsFailure(resp) {
+		errType, errMsg := responsesFailureFromResponse(resp)
+		t.log().Error("ResponsesToAnthropic: upstream response failed",
+			"request_model", t.requestModel,
+			"upstream_status", resp.Get("status").String(),
+			"upstream_error_type", errType,
+			"upstream_error_message", errMsg,
+		)
+		return t.finalizeError()
+	}
+	t.recordOpenAIUsage(resp.Get("usage"))
+	anthropic, issues, err := responsesToAnthropicResponse(finalResp, t.requestModel, t.reasoningScope, t.toolValidator, t.UsageFacts(), t.clientInputTokenScale())
+	t.toolCallIssues = append(t.toolCallIssues, issues...)
+	if err != nil {
+		t.log().Error("ResponsesToAnthropic: translate failed", "err", err)
+		return t.finalizeError()
+	}
+	if !anthropicResponseHasUsableOutput(anthropic) {
+		t.log().Error("ResponsesToAnthropic: upstream returned an empty completion",
+			"request_model", t.requestModel)
+		recordOutputLimit(t.usageSink, responsesOutputLimitReached(resp))
+		return t.finalizeEmptyCompletion()
+	}
+	root := gjson.ParseBytes(anthropic)
+	recordOutputLimit(t.usageSink, responsesOutputLimitReached(resp))
+	t.emittedStopReason = root.Get("stop_reason").String()
+	root.Get("content").ForEach(func(_, block gjson.Result) bool {
+		if block.Get("type").String() == "tool_use" {
+			t.toolUseCount++
+		}
+		return true
+	})
+
+	t.inner.Header().Set("Content-Type", "application/json")
+	t.inner.Header().Del("Content-Length")
+	t.inner.WriteHeader(http.StatusOK)
+	_, err = t.inner.Write(anthropic)
+	return err
+}
+
+func (t *ResponsesToAnthropicWriter) recordOpenAIUsage(object gjson.Result) {
+	if !object.IsObject() {
+		return
+	}
+	facts := t.observeUsage(object, usage.ParseOpenAI, t.usageSink)
+	t.hasUsage = facts.Present
+}
+
+func (t *ResponsesToAnthropicWriter) finalizeError() error {
+	if err := bufferedContextOverflow(t.buf.Bytes(), responsesErrorBody); err != nil {
+		return err
+	}
+	errBody := t.anthropicErrorFromBuffer()
+	if !t.headersEmitted {
+		t.inner.Header().Set("Content-Type", "application/json")
+		t.inner.Header().Del("Content-Length")
+		code := t.statusCode
+		if code < 400 {
+			code = http.StatusBadGateway
+		}
+		t.inner.WriteHeader(code)
+	}
+	_, err := t.inner.Write(errBody)
+	return err
+}
+
+func (t *ResponsesToAnthropicWriter) finalizeEmptyCompletion() error {
+	return emptyCompletionAnthropicError()
+}
+
+func (t *ResponsesToAnthropicWriter) anthropicErrorFromBuffer() []byte {
+	b := t.buf.Bytes()
+	if gjson.ValidBytes(b) && gjson.GetBytes(b, "error").Exists() {
+		return ResponsesToAnthropicError(b)
+	}
+	if errType, msg, found := responsesSSEFailure(b); found {
+		return responsesError(errType, msg)
+	}
+	return responsesError("api_error", "upstream Responses stream ended without a terminal response event")
+}
+
+func responsesFailureFromResponse(resp gjson.Result) (errType, msg string) {
+	if !resp.Exists() {
+		return "", ""
+	}
+	if e := resp.Get("error"); e.Exists() && e.Type != gjson.Null {
+		errType = e.Get("code").String()
+		if errType == "" {
+			errType = e.Get("type").String()
+		}
+		if msg = e.Get("message").String(); msg != "" {
+			return errType, msg
+		}
+	}
+	if reason := resp.Get("incomplete_details.reason").String(); reason != "" {
+		return errType, "upstream Responses request incomplete: " + reason
+	}
+	if resp.Get("status").String() == "failed" {
+		return errType, "upstream Responses request failed (status: failed)"
+	}
+	return errType, ""
+}
+
+const malformedResponsesFrameMessage = "upstream sent a malformed Responses event"
+
+func malformedResponsesFrame(data []byte) bool {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("[DONE]")) {
+		return false
+	}
+	return !gjson.ValidBytes(data)
+}
+
+func responsesError(errType, msg string) []byte {
+	return ResponsesToAnthropicError(responsesErrorBody(errType, msg))
+}
+
+func responsesErrorBody(errType, msg string) []byte {
+	if errType == "" {
+		errType = "api_error"
+	}
+	if msg == "" {
+		msg = "upstream Responses request failed"
+	}
+	jw := newJSONWriter()
+	jw.Obj()
+	jw.Key("error")
+	jw.Obj()
+	jw.Key("type")
+	jw.Str(errType)
+	jw.Key("message")
+	jw.Str(msg)
+	jw.EndObj()
+	jw.EndObj()
+	return jw.Bytes()
+}
+
+func extractFinalResponseObject(sseBytes []byte) []byte {
+	var out []byte
+	rest := sseBytes
+	for {
+		event, n := splitBufferedResponsesEvent(rest)
+		if n == 0 {
+			break
+		}
+		rest = rest[n:]
+		_, data := sse.ParseJSONEvent(event)
+		if len(data) == 0 || !gjson.ValidBytes(data) {
+			continue
+		}
+		switch gjson.GetBytes(data, "type").String() {
+		case "response.completed", "response.incomplete", "response.failed":
+			if resp := gjson.GetBytes(data, "response"); resp.Exists() {
+				out = []byte(resp.Raw)
+			}
+		}
+	}
+	return out
+}
+
+func (t *ResponsesToAnthropicWriter) emitMessageStart() error {
+	model := t.requestModel
+	t.bw.WriteString("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":")
+	sse.WriteJSONString(t.bw, t.messageID)
+	t.bw.WriteString(",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":")
+	sse.WriteJSONString(t.bw, model)
+	t.bw.WriteString(",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":")
+	sse.WriteJSONInt(t.bw, int64(t.estimatedInputTokens))
+	t.bw.WriteString(",\"output_tokens\":0}}}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) emitContentBlockStartText(index int) error {
+	t.bw.WriteString("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+	sse.WriteJSONInt(t.bw, int64(index))
+	t.bw.WriteString(",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) emitContentBlockStartThinking(index int) error {
+	t.bw.WriteString("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+	sse.WriteJSONInt(t.bw, int64(index))
+	t.bw.WriteString(",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) toolIDWithReasoningSignature(id string) string {
+	if t.pendingReasoningSignature == "" {
+		return id
+	}
+	sig := t.pendingReasoningSignature
+	t.pendingReasoningSignature = ""
+	return embedOpenAIReasoningSignatureInID(id, sig)
+}
+
+func (t *ResponsesToAnthropicWriter) emitContentBlockStartTool(index int, id, name string) error {
+	id = t.toolIDWithReasoningSignature(id)
+	t.bw.WriteString("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":")
+	sse.WriteJSONInt(t.bw, int64(index))
+	t.bw.WriteString(",\"content_block\":{\"type\":\"tool_use\",\"id\":")
+	sse.WriteJSONString(t.bw, id)
+	t.bw.WriteString(",\"name\":")
+	sse.WriteJSONString(t.bw, name)
+	t.bw.WriteString(",\"input\":{}}}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) emitContentBlockDeltaText(index int, text string) error {
+	if text == "" {
+		return nil
+	}
+	t.bw.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+	sse.WriteJSONInt(t.bw, int64(index))
+	t.bw.WriteString(",\"delta\":{\"type\":\"text_delta\",\"text\":")
+	sse.WriteJSONString(t.bw, text)
+	t.bw.WriteString("}}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) emitContentBlockDeltaThinking(index int, text string) error {
+	if text == "" {
+		return nil
+	}
+	t.bw.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+	sse.WriteJSONInt(t.bw, int64(index))
+	t.bw.WriteString(",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":")
+	sse.WriteJSONString(t.bw, text)
+	t.bw.WriteString("}}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) emitReasoningSignatureDelta(oi, index int) error {
+	sig := t.reasoningSignatures[oi]
+	delete(t.reasoningSignatures, oi)
+	if sig == "" {
+		return nil
+	}
+	t.pendingReasoningSignature = sig
+	t.bw.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+	sse.WriteJSONInt(t.bw, int64(index))
+	t.bw.WriteString(",\"delta\":{\"type\":\"signature_delta\",\"signature\":")
+	sse.WriteJSONString(t.bw, sig)
+	t.bw.WriteString("}}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) settleTools(resp gjson.Result) error {
+	for index, item := range resp.Get("output").Array() {
+		if responsesItemType(item.Get("type").String()) == responsesFunctionCallItem {
+			t.toolLedger.Close(index, item.Get("call_id").String(), item.Get("name").String(), item.Get("arguments").String())
+		}
+	}
+	for _, entry := range t.toolLedger.Entries() {
+		if err := t.emitAcceptedTool(entry.SourceIndex); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *ResponsesToAnthropicWriter) emitAcceptedTool(oi int) error {
+	if _, emitted := t.emittedTools[oi]; emitted {
+		return nil
+	}
+	entry, _ := t.toolLedger.Entry(oi)
+	call := entry.Accept(t.toolValidator)
+	t.emittedTools[oi] = struct{}{}
+	if call.Issue != nil {
+		t.toolCallIssues = append(t.toolCallIssues, *call.Issue)
+	}
+	if call.Suppression != ToolCallNotSuppressed {
+		return nil
+	}
+	index, opened := t.itemBlocks[oi]
+	if !opened {
+		index = t.blockIdx
+		t.blockIdx++
+		t.toolUseCount++
+		if err := t.lifecycle.Output(index); err != nil {
+			return err
+		}
+		if err := t.emitContentBlockStartTool(index, t.toolLedger.ProjectID(oi, sanitizeToolUseID), call.Name); err != nil {
+			return err
+		}
+	}
+	delete(t.itemBlocks, oi)
+	delete(t.itemKind, oi)
+	t.bw.WriteString("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":")
+	sse.WriteJSONInt(t.bw, int64(index))
+	t.bw.WriteString(",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":")
+	sse.WriteJSONString(t.bw, call.Arguments)
+	t.bw.WriteString("}}\n\n")
+	if err := t.flushEvent(); err != nil {
+		return err
+	}
+	return t.emitContentBlockStop(index)
+}
+
+func (t *ResponsesToAnthropicWriter) emitContentBlockStop(index int) error {
+	t.bw.WriteString("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":")
+	sse.WriteJSONInt(t.bw, int64(index))
+	t.bw.WriteString("}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) emitMessageDelta(stopReason string) error {
+	t.bw.WriteString("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":")
+	sse.WriteJSONString(t.bw, stopReason)
+	t.bw.WriteString(",\"stop_sequence\":null},\"usage\":")
+	if t.hasUsage {
+		jw := newJSONWriter()
+		writeAnthropicUsageScaled(jw, t.UsageFacts(), t.clientInputTokenScale())
+		t.bw.Write(jw.Bytes())
+	} else {
+		t.bw.WriteString("{\"output_tokens\":0}")
+	}
+	t.bw.WriteString("}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) emitMessageStop() error {
+	t.bw.WriteString("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	return t.flushEvent()
+}
+
+func (t *ResponsesToAnthropicWriter) emitStreamErrorEvent(errType, msg string) error {
+	if t.lifecycle.State() == StreamStarted {
+		if err := t.lifecycle.Fail(); err != nil {
+			return err
+		}
+	}
+	if !t.lifecycle.OutputStarted() {
+		t.closed = true
+		return &providers.UpstreamErrorResponse{
+			Status: responsesFailureStatus(errType),
+			Body:   responsesErrorBody(errType, msg),
+		}
+	}
+	t.bw.WriteString("event: error\ndata: ")
+	t.bw.Write(responsesError(errType, msg))
+	t.bw.WriteString("\n\n")
+	if err := t.flushEvent(); err != nil {
+		return err
+	}
+	t.closed = true
+	return nil
+}
+
+func (t *ResponsesToAnthropicWriter) emitEmptyCompletion() error {
+	if t.lifecycle.OutputStarted() {
+		return t.emitStreamErrorEvent(upstreamEmptyCompletionType, upstreamEmptyCompletionMessage)
+	}
+	t.closed = true
+	return emptyCompletionAnthropicError()
+}
+
+func (t *ResponsesToAnthropicWriter) flushEvent() error {
+	return sse.FlushWriter(t.bw, t.flusher)
+}
+
+var _ http.ResponseWriter = (*ResponsesToAnthropicWriter)(nil)
+var _ http.Flusher = (*ResponsesToAnthropicWriter)(nil)

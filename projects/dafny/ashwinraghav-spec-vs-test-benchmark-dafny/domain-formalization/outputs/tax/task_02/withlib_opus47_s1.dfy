@@ -1,0 +1,7 @@
+method CheckEligibility(t: Taxpayer, b: Benefit) returns (eligible: bool)
+  requires WellFormedTaxpayer(t)
+  requires WellFormedBenefit(b)
+  ensures eligible <==> Eligible(t, b)
+  ensures eligible <==> (t.income <= b.incomeCutoff && (b.requiresDependent ==> t.dependents >= 1))
+  ensures eligible ==> (forall i :: 0 <= i <= t.income ==> Eligible(Taxpayer(i, t.dependents, t.status, t.age), b))
+  ensures eligible ==> (forall d :: d >= t.dependents ==> Eligible(Taxpayer(t.income, d, t.status, t.age), b))

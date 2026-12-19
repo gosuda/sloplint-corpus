@@ -1,0 +1,276 @@
+//go:build darwin || linux
+
+package omnarad
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/omnara-ai/omnara/internal/machinedaemon/localstore"
+	"github.com/omnara-ai/omnara/internal/machinedaemon/statedb"
+	"github.com/stretchr/testify/require"
+)
+
+func TestRunUninstallRemovesOwnedInstallation(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "daemon-home")
+	userHome := filepath.Join(root, "user-home")
+	require.NoError(t, os.MkdirAll(filepath.Join(userHome, ".local", "bin"), 0o700))
+	writeTestInstallReceipt(t, home)
+	canonical := canonicalDaemonPath(home)
+	require.NoError(t, os.MkdirAll(filepath.Dir(canonical), 0o700))
+	writeTestExecutable(t, canonical, "#!/bin/sh\nexit 0\n")
+	link := filepath.Join(userHome, ".local", "bin", "omnarad")
+	require.NoError(t, os.Symlink(canonical, link))
+	profile := filepath.Join(userHome, ".zshrc")
+	profileBody := "# managed by omnarad\npath=(\"" + filepath.Dir(canonical) + "\" $path)\n"
+	require.NoError(t, os.WriteFile(profile, []byte(profileBody), 0o600))
+	externalBinary := filepath.Join(root, "external-omnarad")
+	writeTestExecutable(t, externalBinary, "#!/bin/sh\nexit 0\n")
+	t.Setenv("HOME", userHome)
+	t.Setenv("OMNARA_HOME", home)
+	t.Setenv("PATH", t.TempDir())
+
+	var stdout strings.Builder
+	var stderr strings.Builder
+	require.Equal(t, 0, Run(context.Background(), []string{"uninstall", "--yes"}, nil, &stdout, &stderr,
+		discardLogger()), "uninstall exit code stderr = %q", stderr.String())
+	require.Equal(t, "omnarad uninstalled from "+home+"\n", stdout.String(), "uninstall stdout stderr=%q", stderr.String())
+	require.Equal(t, 0, stderr.Len(), "uninstall stdout stderr=%q", stderr.String())
+	_, err := os.Lstat(home)
+	require.ErrorIs(t, err, os.ErrNotExist, "daemon home still exists: %v", err)
+	_, err = os.Lstat(link)
+	require.ErrorIs(t, err, os.ErrNotExist, "PATH symlink still exists: %v", err)
+	require.Equal(t, profileBody, readTestFile(t, profile), "shell profile changed")
+	_, err = os.Stat(externalBinary)
+	require.NoError(t, err, "external binary was removed")
+	matches, err := filepath.Glob(filepath.Join(root, ".daemon-home.uninstall-*"))
+	require.NoError(t, err, "uninstall tombstones")
+	require.Len(t, matches, 0, "uninstall tombstones")
+}
+
+func TestRunUninstallAcceptsConfigOnlyInstallation(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "daemon-home")
+	userHome := filepath.Join(t.TempDir(), "user-home")
+	require.NoError(t, os.MkdirAll(userHome, 0o700))
+	reports := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reports++
+		if got := r.URL.Query().Get("stage"); got != "daemon_uninstalled" {
+			t.Errorf("uninstall stage = %q", got)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	config := testUninstallConfig()
+	config.APIURL = server.URL
+	writeTestDaemonConfig(t, home, config)
+	t.Setenv("HOME", userHome)
+	t.Setenv("OMNARA_HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	var stderr strings.Builder
+	require.Equal(t, 0, Run(context.Background(), []string{"uninstall", "--yes"}, nil, &strings.Builder{}, &stderr,
+		discardLogger()), "uninstall exit code stderr = %q", stderr.String())
+	_, err := os.Lstat(home)
+	require.ErrorIs(t, err, os.ErrNotExist, "daemon home still exists: %v", err)
+	require.Equal(t, 1, reports, "successful uninstall reports")
+	reportCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	reportUninstall(reportCtx, &config, nil, discardLogger())
+	require.Equal(t, 2, reports, "canceled-context uninstall reports")
+}
+
+func TestRunUninstallRequiresConfirmation(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "daemon-home")
+	userHome := filepath.Join(t.TempDir(), "user-home")
+	require.NoError(t, os.MkdirAll(userHome, 0o700))
+	writeTestInstallReceipt(t, home)
+	t.Setenv("HOME", userHome)
+	t.Setenv("OMNARA_HOME", home)
+	var stderr strings.Builder
+	require.Equal(t, 1, Run(context.Background(), []string{"uninstall"}, nil, &strings.Builder{}, &stderr,
+		discardLogger()), "uninstall exit code")
+	require.Contains(t, stderr.String(), "rerun with --yes", "uninstall stderr")
+	_, err := os.Stat(home)
+	require.NoError(t, err, "daemon home was removed")
+}
+
+func TestInspectUninstallHomeRejectsUnsafeTargets(t *testing.T) {
+	t.Run("operating-system user home", func(t *testing.T) {
+		account, err := user.Current()
+		require.NoError(t, err)
+		userHome := t.TempDir()
+		t.Setenv("HOME", userHome)
+		_, err = inspectUninstallHome(account.HomeDir)
+		require.Error(t, err, "inspect error")
+		require.Contains(t, err.Error(), "user home directory", "inspect error")
+	})
+
+	t.Run("current user home", func(t *testing.T) {
+		home := t.TempDir()
+		writeTestInstallReceipt(t, home)
+		t.Setenv("HOME", home)
+		_, err := inspectUninstallHome(home)
+		require.Error(t, err, "inspect error")
+		require.Contains(t, err.Error(), "user home directory", "inspect error")
+	})
+
+	t.Run("ancestor of current user home", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "daemon-home")
+		userHome := filepath.Join(home, "user-home")
+		require.NoError(t, os.MkdirAll(userHome, 0o700))
+		writeTestInstallReceipt(t, home)
+		t.Setenv("HOME", userHome)
+		_, err := inspectUninstallHome(home)
+		require.Error(t, err, "inspect error")
+		require.Contains(t, err.Error(), "user home directory", "inspect error")
+	})
+
+	t.Run("symlink", func(t *testing.T) {
+		root := t.TempDir()
+		target := filepath.Join(root, "target")
+		writeTestInstallReceipt(t, target)
+		home := filepath.Join(root, "home")
+		require.NoError(t, os.Symlink(target, home))
+		userHome := filepath.Join(root, "user-home")
+		require.NoError(t, os.Mkdir(userHome, 0o700))
+		t.Setenv("HOME", userHome)
+		_, err := inspectUninstallHome(home)
+		require.Error(t, err, "inspect error")
+		require.Contains(t, err.Error(), "not a symlink", "inspect error")
+	})
+
+	t.Run("binary only", func(t *testing.T) {
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		require.NoError(t, os.MkdirAll(filepath.Dir(canonicalDaemonPath(home)), 0o700))
+		writeTestExecutable(t, canonicalDaemonPath(home), "#!/bin/sh\nexit 0\n")
+		userHome := filepath.Join(root, "user-home")
+		require.NoError(t, os.Mkdir(userHome, 0o700))
+		t.Setenv("HOME", userHome)
+		_, err := inspectUninstallHome(home)
+		require.Error(t, err, "inspect error")
+		require.Contains(t, err.Error(), "valid daemon config or install receipt", "inspect error")
+	})
+}
+
+func TestInspectUninstallHomeRejectsUnexpectedBindings(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		path func(string) string
+		want string
+	}{
+		{
+			name: "installation",
+			path: func(home string) string {
+				return filepath.Join(home, localstore.InstallationsDirName, "inst-other")
+			},
+			want: "configured installation",
+		},
+		{
+			name: "machine",
+			path: func(home string) string {
+				return filepath.Join(home, localstore.InstallationsDirName, "inst-a", localstore.MachinesDirName,
+					"mch-other")
+			},
+			want: "configured machine",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			userHome := filepath.Join(root, "user-home")
+			require.NoError(t, os.MkdirAll(testCase.path(home), 0o700))
+			require.NoError(t, os.MkdirAll(userHome, 0o700))
+			writeTestDaemonConfig(t, home, testUninstallConfig())
+			t.Setenv("HOME", userHome)
+			_, err := inspectUninstallHome(home)
+			require.Error(t, err, "inspect error")
+			require.Contains(t, err.Error(), testCase.want, "inspect error")
+		})
+	}
+}
+
+func TestRunUninstallContinuesAfterUnprovenProcessShutdown(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "daemon-home")
+	userHome := filepath.Join(t.TempDir(), "user-home")
+	require.NoError(t, os.MkdirAll(userHome, 0o700))
+	var reportedStage, reportedDetail string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reportedStage = r.URL.Query().Get("stage")
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		reportedDetail = string(body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	config := testUninstallConfig()
+	config.APIURL = server.URL
+	writeTestDaemonConfig(t, home, config)
+	machine, err := localstore.Machine(home, config.InstallationID, config.MachineID)
+	require.NoError(t, err)
+	store, err := statedb.Open(context.Background(), machine.StateDBPath(), config.InstallationID, config.MachineID)
+	require.NoError(t, err)
+	process := statedb.Process{
+		ProcessID:            "prc-a",
+		SupervisorInstanceID: "supervisor-a",
+		SupervisorToken:      "token-a",
+	}
+	require.NoError(t, store.ReserveProcess(context.Background(), process))
+	require.NoError(t, store.MarkPrepared(context.Background(), process.ProcessID, process.SupervisorInstanceID))
+	require.NoError(t, store.MarkAccepted(context.Background(), process.ProcessID, process.SupervisorInstanceID))
+	supervisor, err := statedb.OpenSupervisor(context.Background(), machine.StateDBPath(), config.InstallationID,
+		config.MachineID, process.ProcessID, process.SupervisorInstanceID, process.SupervisorToken)
+	require.NoError(t, err)
+	if execute, err := supervisor.AuthorizeSpawnOnce(context.Background()); err != nil || !execute {
+		t.Fatalf("authorize spawn: execute=%t error=%v", execute, err)
+	}
+	require.NoError(t, supervisor.RecordSpawned(context.Background(), "process_group", "123"))
+	require.NoError(t, supervisor.Close())
+	require.NoError(t, store.Close())
+	t.Setenv("HOME", userHome)
+	t.Setenv("OMNARA_HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	var stdout strings.Builder
+	var stderr strings.Builder
+	require.Equal(t, 0, Run(context.Background(), []string{"uninstall", "--yes"}, nil, &stdout, &stderr,
+		slog.New(slog.NewTextHandler(io.Discard, nil))), "uninstall exit code")
+	require.Equal(t, "omnarad uninstalled from "+home+"\n", stdout.String(), "uninstall stdout stderr=%q", stderr.String())
+	require.Contains(t, stderr.String(), "agent process shutdown could not be verified", "uninstall stderr")
+	require.Contains(t, stderr.String(), "could not confirm agent process prc-a stopped", "uninstall stderr")
+	require.Contains(t, stderr.String(), "may need to be stopped manually", "uninstall stderr")
+	_, err = os.Lstat(home)
+	require.ErrorIs(t, err, os.ErrNotExist, "daemon home still exists")
+	require.Equal(t, "daemon_uninstalled", reportedStage, "uninstall report stage")
+	require.Empty(t, reportedDetail, "uninstall report stage")
+}
+
+func testUninstallConfig() daemonConfig {
+	return daemonConfig{
+		SchemaVersion:  daemonConfigVersion,
+		APIURL:         "https://app.omnara.com",
+		InstallationID: "inst-a",
+		MachineID:      "mch-a",
+		MachineToken:   "token-a",
+		RunnerPath:     "/bin",
+	}
+}
+
+func writeTestInstallReceipt(t *testing.T, home string) {
+	t.Helper()
+	require.NoError(t, localstore.WriteJSONAtomic(filepath.Join(home, installReceiptFileName), installReceipt{
+		SchemaVersion:      installReceiptVersion,
+		InstallMethod:      installReceiptMethod,
+		ReleaseManifestURL: "https://releases.omnara.test/omnarad/latest/linux-amd64.txt",
+	}, 0o600))
+}

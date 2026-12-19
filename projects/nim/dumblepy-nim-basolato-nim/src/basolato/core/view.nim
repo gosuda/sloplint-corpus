@@ -1,0 +1,119 @@
+import std/asyncdispatch; export asyncdispatch
+import std/cgi; export cgi
+import std/strutils; export strutils
+import std/tables; export tables
+import regex; export regex
+import ./settings
+import ./security/context; export context
+import ./security/csrf_token; export csrf_token, escapeHtmlAttr
+import ./security/random_string
+import ./params; export params
+import ./templates; export templates
+
+# proc old*(params:JsonNode, key:string, default=""):string =
+#   if params.hasKey(key):
+#     case params[key].kind
+#     of JString:
+#       return params[key].getStr
+#     of JInt:
+#       return $params[key].getInt
+#     of JFloat:
+#       return $params[key].getFloat
+#     of JBool:
+#       return $params[key].getBool
+#     else:
+#       return $params[key]
+#   else:
+#     return default
+
+
+# func old*(params:TableRef, key:string, default=""):string =
+#   if params.hasKey(key):
+#     return $params[key]
+#   else:
+#     return default
+
+
+proc old*(params:Params, key:string, default=""):string =
+  if params.hasKey(key):
+    return params.getStr(key)
+  else:
+    return default
+
+
+# ========== style ==========
+type Style* = object
+  body:string
+  saffix:string
+
+func new*(typ:type Style, body, saffix:string):Style =
+  return Style(body:body, saffix:saffix)
+
+proc toString*(self:Style):string =
+  return self.body
+
+proc `$`*(self:Style):string =
+  return self.toString()
+
+func element*(self:Style, name:string):string =
+  return name & self.saffix
+
+func get*(self:Style, name:string):string =
+  return self.element(name)
+
+
+type StyleType* = enum
+  Css, Scss
+
+when USE_LIBSASS:
+  import sass
+  proc styleTmpl*(typ:StyleType, body:string):Style =
+    var css =
+      if typ == Scss:
+        var bodyTmp = body
+        bodyTmp = bodyTmp.replace(re2"\s+<style>", "")
+        bodyTmp = bodyTmp.replace(re2"<\/style>\s+", "")
+        bodyTmp = compile(bodyTmp)
+        "<style>\n" & bodyTmp & "</style>"
+      else:
+        body
+
+    const options = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let saffix = "_" & randStr(10, options)
+
+    var arr = newSeq[string](css.countLines())
+    let cssLines = css.splitLines()
+    for i, row in cssLines.pairs:
+      if row.contains(".") and not row.contains(";"):
+        var rowStr = row
+        for match in row.findAll(re2"\.[\d\w\-]+"):
+          rowStr = rowStr.replace(row[match.boundaries], row[match.boundaries] & saffix)
+        arr[i] = rowStr
+      else:
+        arr[i] = row
+    return Style.new(arr.join("\n"), saffix)
+else:
+  proc styleTmpl*(typ:StyleType, body:string):Style =
+    if typ != Css:
+      raise newException(Exception, "You can use only css for the style type.\nTo use scss, please install libsass.\nhttps://github.com/sass/libsass")
+    var css = body
+    const options = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let saffix = "_" & randStr(10, options)
+
+    var arr = newSeq[string](css.countLines())
+    let cssLines = css.splitLines()
+    for i, row in cssLines.pairs:
+      if row.contains(".") and not row.contains(";"):
+        var rowStr = row
+        for match in row.findAll(re2"\.[\d\w\-]+"):
+          rowStr = rowStr.replace(row[match.boundaries], row[match.boundaries] & saffix)
+        arr[i] = rowStr
+      else:
+        arr[i] = row
+    return Style.new(arr.join("\n"), saffix)
+
+
+# Signal implementation has been deprecated and removed.
+# Use Presenter/ViewModel pattern instead for request-local, immutable view data.
+# See: examples/example/app/http/views/presenters/ for the recommended pattern.
+# See: examples/example/app/http/views/signals/DEPRECATION.md for migration guide.

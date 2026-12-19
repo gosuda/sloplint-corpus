@@ -1,0 +1,81 @@
+package session
+
+import (
+	"net"
+	"sync/atomic"
+	"time"
+
+	"github.com/Gaurav-Gosain/tuios/internal/daemonclient"
+	"github.com/Gaurav-Gosain/tuios/internal/errfmt"
+)
+
+// RemoteDaemon takes the place of the local socket for the connections this
+// process makes to its own daemon. tuios connect sets it to reach the daemon
+// of another machine over TRP, so the attach and every verb client of the
+// process go there.
+type RemoteDaemon struct {
+	// Name names the daemon in messages, such as tuios://buildbox.
+	Name string
+	// Attach opens a connection for the attach protocol.
+	Attach func() (net.Conn, error)
+	// Verb opens a connection for the JSON verb protocol.
+	Verb func() (net.Conn, error)
+	// Daemon opens a plain connection to the daemon, like one to its
+	// socket. It carries the verbs that hold the connection after their
+	// reply, such as open-host-connection.
+	Daemon func() (net.Conn, error)
+}
+
+var remoteDaemon atomic.Pointer[RemoteDaemon]
+
+// SetRemoteDaemon makes r the daemon of this process. Nil goes back to the
+// local socket.
+func SetRemoteDaemon(r *RemoteDaemon) { remoteDaemon.Store(r) }
+
+func (c *TUIClient) connectRemote(r *RemoteDaemon, version string, width, height int, caps *ClientCapabilities) error {
+	conn, err := r.Attach()
+	if err != nil {
+		return err
+	}
+	c.conn = conn
+	c.br = nil
+	c.viaHost = r.Name
+	c.handshaking = true
+	err = c.handshake(version, width, height, caps)
+	c.handshaking = false
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+	return nil
+}
+
+func dialHub() (net.Conn, error) {
+	if r := remoteDaemon.Load(); r != nil {
+		if r.Daemon == nil {
+			return nil, errfmt.Errorf("%s cannot open a host connection", r.Name)
+		}
+		conn, err := r.Daemon()
+		if err != nil {
+			return nil, errfmt.Errorf("failed to connect to %s: %w", r.Name, err)
+		}
+		return conn, nil
+	}
+	socketPath, err := GetSocketPath()
+	if err != nil {
+		return nil, errfmt.Errorf("failed to get socket path: %w", err)
+	}
+	conn, err := net.DialTimeout("unix", socketPath, 5*time.Second)
+	if err != nil {
+		return nil, errfmt.Errorf("failed to connect to daemon: %w", err)
+	}
+	return conn, nil
+}
+
+func dialRemoteVerbClient(r *RemoteDaemon, clientVersion string) (*VerbClient, error) {
+	conn, err := r.Verb()
+	if err != nil {
+		return nil, err
+	}
+	return daemonclient.NewConn(conn, clientVersion)
+}

@@ -1,0 +1,36 @@
+package session
+
+import (
+	"bufio"
+	"net"
+
+	"github.com/Gaurav-Gosain/tuios/internal/daemonclient"
+)
+
+// HostConnectionInfo is what the local daemon said about the host as it
+// opened the connection. See daemonclient.HostConnectionInfo.
+type HostConnectionInfo = daemonclient.HostConnectionInfo
+
+// HostConnectError reports a connection to a host that the local daemon
+// could not open. See daemonclient.HostConnectError.
+type HostConnectError = daemonclient.HostConnectError
+
+func openHostConnectionOn(conn net.Conn, br *bufio.Reader, host string) (HostConnectionInfo, error) {
+	return openHostConnectionAgent(conn, br, host, "")
+}
+
+func openHostConnectionAgent(conn net.Conn, br *bufio.Reader, host, agent string) (HostConnectionInfo, error) {
+	params := map[string]any{"host": host}
+	if agent != "" {
+		params["ssh_auth_sock"] = agent
+	}
+	return openHostConnectionParams(conn, br, host, params)
+}
+
+func openHostConnectionParams(conn net.Conn, br *bufio.Reader, host string, params map[string]any) (HostConnectionInfo, error) {
+	return daemonclient.OpenHostConnection(conn, br, host, params)
+}
+
+func readLimitedLine(br *bufio.Reader, limit int) ([]byte, error) {
+	return daemonclient.ReadLimitedLine(br, limit)
+}

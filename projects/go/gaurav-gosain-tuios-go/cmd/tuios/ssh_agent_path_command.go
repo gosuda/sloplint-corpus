@@ -1,0 +1,68 @@
+package main
+
+import (
+	"fmt"
+
+	"github.com/Gaurav-Gosain/tuios/internal/errfmt"
+	"github.com/spf13/cobra"
+)
+
+func newSSHAgentPathCmd() *cobra.Command {
+	var (
+		sessionName string
+		jsonOut     bool
+	)
+	cmd := &cobra.Command{
+		Use:   "ssh-agent-path",
+		Short: "Print the ssh agent link of a session",
+		Long: `Print the ssh agent link of a session.
+
+With ssh_agent = "follow" in [daemon], each session has a link to the ssh
+agent socket of the client that attached or used the session last. New panes
+get SSH_AUTH_SOCK set to the link. A shell that started before you set the
+option keeps its old value. Put this in your shell rc to use the link:
+
+  p=$(tuios ssh-agent-path 2>/dev/null) && export SSH_AUTH_SOCK="$p"
+
+In a pane, the session is the session of the pane. Outside a pane, give it
+with -s. The command fails when ssh_agent is not "follow".`,
+		Example: `  tuios ssh-agent-path
+  tuios ssh-agent-path -s work
+  tuios ssh-agent-path -s work --json`,
+		Args: cobra.NoArgs,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			name := paneSessionOr(sessionName)
+			if name == "" {
+				return errfmt.Errorf("name the session with -s. Outside a pane there is no session to use")
+			}
+			return runSSHAgentPath(name, jsonOut)
+		},
+	}
+	addSessionFlag(cmd, &sessionName, "Session whose link to print (default: the pane's session)")
+	addJSONFlag(cmd, &jsonOut, "Output as JSON, with the socket the link points at")
+	return cmd
+}
+
+func runSSHAgentPath(name string, jsonOut bool) error {
+	var res struct {
+		Session string `json:"session"`
+		Path    string `json:"path"`
+		Follow  bool   `json:"follow"`
+		Target  string `json:"target,omitempty"`
+	}
+	if err := localVerbInto("ssh-agent-path", map[string]any{"session": name}, 0, false, &res); err != nil {
+		return err
+	}
+	if jsonOut {
+		return printJSON(res)
+	}
+	if !res.Follow {
+		return &diagnosticError{
+			What:  "The daemon does not keep an ssh agent link.",
+			Cause: `ssh_agent is not "follow" in [daemon].`,
+			Fix:   `set ssh_agent = "follow" in [daemon] of config.toml.`,
+		}
+	}
+	fmt.Println(res.Path)
+	return nil
+}

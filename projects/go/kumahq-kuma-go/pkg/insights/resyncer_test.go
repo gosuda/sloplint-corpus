@@ -1,0 +1,678 @@
+package insights_test
+
+import (
+	"context"
+	"strconv"
+	"sync/atomic"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	mesh_proto "github.com/kumahq/kuma/v3/api/mesh/v1alpha1"
+	core_mesh "github.com/kumahq/kuma/v3/pkg/core/resources/apis/mesh"
+	meshexternalservice_api "github.com/kumahq/kuma/v3/pkg/core/resources/apis/meshexternalservice/api/v1alpha1"
+	meshservice_api "github.com/kumahq/kuma/v3/pkg/core/resources/apis/meshservice/api/v1alpha1"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/apis/system"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/manager"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/model"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/registry"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/store"
+	"github.com/kumahq/kuma/v3/pkg/events"
+	"github.com/kumahq/kuma/v3/pkg/insights"
+	test_insights "github.com/kumahq/kuma/v3/pkg/insights/test"
+	"github.com/kumahq/kuma/v3/pkg/metrics"
+	"github.com/kumahq/kuma/v3/pkg/multitenant"
+	"github.com/kumahq/kuma/v3/pkg/plugins/resources/memory"
+	"github.com/kumahq/kuma/v3/pkg/test/kds/samples"
+	test_metrics "github.com/kumahq/kuma/v3/pkg/test/metrics"
+	samples2 "github.com/kumahq/kuma/v3/pkg/test/resources/samples"
+)
+
+func legacyMesh() *core_mesh.MeshResource {
+	return core_mesh.NewMeshResource()
+}
+
+var _ = Describe("Insight Persistence", func() {
+	var rm manager.ResourceManager
+	// rawStore backs the resource manager and bypasses manager-level validation
+	// when a test needs to seed data directly.
+	var rawStore store.ResourceStore
+	var metric metrics.Metrics
+	minInterval := time.Second
+	stepsToResync := 4
+
+	var stopCh chan struct{}
+	var doneCh chan struct{}
+	var eventCh chan events.Event
+
+	var step func(count int)
+	BeforeEach(func() {
+		tickCh := make(chan time.Time)
+		t := time.Now().UnixMilli()
+		now := &t
+		step = func(count int) {
+			for range count {
+				atomic.AddInt64(now, minInterval.Milliseconds())
+				tickCh <- time.UnixMilli(atomic.LoadInt64(now))
+			}
+		}
+		rawStore = memory.NewStore()
+		rm = manager.NewResourceManager(rawStore)
+
+		stopCh = make(chan struct{})
+		eventCh = make(chan events.Event)
+		doneCh = make(chan struct{})
+
+		var err error
+		metric, err = metrics.NewMetrics("")
+		Expect(err).ToNot(HaveOccurred())
+		resyncer := insights.NewResyncer(&insights.Config{
+			MinResyncInterval:  minInterval,
+			FullResyncInterval: minInterval * time.Duration(stepsToResync),
+			ResourceManager:    rm,
+			EventReaderFactory: &test_insights.TestEventReaderFactory{Reader: &test_insights.TestEventReader{Ch: eventCh}},
+			Tick: func(d time.Duration) <-chan time.Time {
+				return tickCh
+			},
+			Now: func() time.Time {
+				return time.UnixMilli(atomic.LoadInt64(now))
+			},
+			Registry:            registry.Global(),
+			TenantFn:            multitenant.SingleTenant,
+			EventBufferCapacity: 10,
+			EventProcessors:     10,
+			Metrics:             metric,
+			Extensions:          context.Background(),
+		})
+		go func() {
+			err := resyncer.Start(stopCh)
+			Expect(err).ToNot(HaveOccurred())
+			close(doneCh)
+		}()
+	})
+	AfterEach(func() {
+		close(stopCh)
+		<-doneCh
+	})
+
+	It("should sync more often than FullResyncInterval", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		err = rm.Create(context.Background(), samples2.MeshExternalServiceExampleBuilder().WithMesh("mesh-1").WithName("es-1").Build(), store.CreateByKey("es-1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		step(stepsToResync + 1)
+
+		Eventually(func(g Gomega) {
+			insight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), insight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(insight.Spec.Resources[string(meshexternalservice_api.MeshExternalServiceType)].Total).To(Equal(uint32(1)))
+		}).Should(Succeed())
+	})
+
+	It("should count dataplanes by version", func() {
+		// setup
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		err = rm.Create(context.Background(), &core_mesh.DataplaneResource{Spec: samples.Dataplane}, store.CreateByKey("dp1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp1 := core_mesh.NewDataplaneInsightResource()
+		dp1.Spec.Subscriptions = append(dp1.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			Id: strconv.Itoa(1),
+			Version: &mesh_proto.Version{
+				KumaDp: &mesh_proto.KumaDpVersion{
+					Version: "1.0.3",
+				},
+				Envoy: &mesh_proto.EnvoyVersion{
+					Version: "1.15.0",
+				},
+			},
+		})
+		err = rm.Create(context.Background(), dp1, store.CreateByKey("dp1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		err = rm.Create(context.Background(), &core_mesh.DataplaneResource{Spec: samples.Dataplane}, store.CreateByKey("dp2", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp2 := core_mesh.NewDataplaneInsightResource()
+		dp2.Spec.Subscriptions = append(dp2.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			Id: strconv.Itoa(2),
+			Version: &mesh_proto.Version{
+				KumaDp: &mesh_proto.KumaDpVersion{
+					Version: "1.0.4",
+				},
+				Envoy: &mesh_proto.EnvoyVersion{
+					Version: "1.15.0",
+				},
+			},
+		})
+		err = rm.Create(context.Background(), dp2, store.CreateByKey("dp2", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		err = rm.Create(context.Background(), &core_mesh.DataplaneResource{Spec: samples.Dataplane}, store.CreateByKey("dp3", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp3 := core_mesh.NewDataplaneInsightResource()
+		dp3.Spec.Subscriptions = append(dp3.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			Id: strconv.Itoa(3),
+		})
+		err = rm.Create(context.Background(), dp3, store.CreateByKey("dp3", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		step(stepsToResync)
+
+		// when
+		Eventually(func(g Gomega) {
+			meshInsight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), meshInsight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+
+			// then
+			kumaDp := meshInsight.Spec.DpVersions.KumaDp
+			g.Expect(kumaDp["unknown"].Total).To(Equal(uint32(1)))
+			g.Expect(kumaDp["unknown"].Offline).To(Equal(uint32(1)))
+			g.Expect(kumaDp["1.0.3"].Total).To(Equal(uint32(1)))
+			g.Expect(kumaDp["1.0.3"].Offline).To(Equal(uint32(1)))
+			g.Expect(kumaDp["1.0.4"].Total).To(Equal(uint32(1)))
+			g.Expect(kumaDp["1.0.4"].Offline).To(Equal(uint32(1)))
+
+			envoy := meshInsight.Spec.DpVersions.Envoy
+			g.Expect(envoy["unknown"].Total).To(Equal(uint32(1)))
+			g.Expect(envoy["unknown"].Offline).To(Equal(uint32(1)))
+			g.Expect(envoy["1.15.0"].Total).To(Equal(uint32(2)))
+			g.Expect(envoy["1.15.0"].Offline).To(Equal(uint32(2)))
+		}).Should(Succeed())
+	})
+
+	It("should count dataplanes by mTLS backends", func() {
+		// given mesh
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		// and dp1 with ca-1 backend
+		err = rm.Create(context.Background(), &core_mesh.DataplaneResource{Spec: samples.Dataplane}, store.CreateByKey("dp1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp1 := core_mesh.NewDataplaneInsightResource()
+		dp1.Spec.MTLS = &mesh_proto.DataplaneInsight_MTLS{
+			IssuedBackend:     "ca-1",
+			SupportedBackends: []string{"ca-1"},
+		}
+		err = rm.Create(context.Background(), dp1, store.CreateByKey("dp1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		// and dp2 with ca-2 backend
+		err = rm.Create(context.Background(), &core_mesh.DataplaneResource{Spec: samples.Dataplane}, store.CreateByKey("dp2", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp2 := core_mesh.NewDataplaneInsightResource()
+		dp2.Spec.MTLS = &mesh_proto.DataplaneInsight_MTLS{
+			IssuedBackend:     "ca-2",
+			SupportedBackends: []string{"ca-1", "ca-2"},
+		}
+		dp2.Spec.Subscriptions = append(dp2.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			ConnectTime: &timestamppb.Timestamp{
+				Seconds: 100,
+			},
+		})
+		err = rm.Create(context.Background(), dp2, store.CreateByKey("dp2", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		// when resyncer generates insight
+		step(stepsToResync)
+
+		Eventually(func(g Gomega) {
+			meshInsight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), meshInsight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+
+			// then
+			g.Expect(meshInsight.Spec.MTLS.IssuedBackends).To(HaveLen(2))
+			g.Expect(meshInsight.Spec.MTLS.IssuedBackends["ca-1"].Total).To(Equal(uint32(1)))
+			g.Expect(meshInsight.Spec.MTLS.IssuedBackends["ca-1"].Offline).To(Equal(uint32(1)))
+			g.Expect(meshInsight.Spec.MTLS.IssuedBackends["ca-2"].Total).To(Equal(uint32(1)))
+			g.Expect(meshInsight.Spec.MTLS.IssuedBackends["ca-2"].Online).To(Equal(uint32(1)))
+
+			g.Expect(meshInsight.Spec.MTLS.SupportedBackends).To(HaveLen(2))
+			g.Expect(meshInsight.Spec.MTLS.SupportedBackends["ca-1"].Total).To(Equal(uint32(2)))
+			g.Expect(meshInsight.Spec.MTLS.SupportedBackends["ca-1"].Offline).To(Equal(uint32(1)))
+			g.Expect(meshInsight.Spec.MTLS.SupportedBackends["ca-1"].Online).To(Equal(uint32(1)))
+			g.Expect(meshInsight.Spec.MTLS.SupportedBackends["ca-2"].Total).To(Equal(uint32(1)))
+			g.Expect(meshInsight.Spec.MTLS.SupportedBackends["ca-2"].Online).To(Equal(uint32(1)))
+		}).Should(Succeed())
+	})
+
+	It("should count dataplane secrets and mesh service as a resource", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		err = rm.Create(context.Background(), &core_mesh.DataplaneResource{Spec: samples.Dataplane}, store.CreateByKey("dp-1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+		err = rm.Create(context.Background(), &system.SecretResource{Spec: samples.Secret}, store.CreateByKey("secret-1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(samples2.MeshServiceBackendBuilder().WithMesh("mesh-1").Create(rm)).To(Succeed())
+
+		step(stepsToResync)
+
+		insight := core_mesh.NewMeshInsightResource()
+		Eventually(func() error {
+			return rm.Get(context.Background(), insight, store.GetByKey("mesh-1", model.NoMesh))
+		}, "10s", "100ms").Should(Succeed())
+
+		Expect(insight.Spec.Resources[string(core_mesh.DataplaneType)].Total).To(Equal(uint32(1)))
+		Expect(insight.Spec.Resources[string(system.SecretType)].Total).To(Equal(uint32(1)))
+		Expect(insight.Spec.Resources[string(meshservice_api.MeshServiceType)].Total).To(Equal(uint32(1)))
+
+		Expect(insight.Spec.Dataplanes.Total).To(Equal(uint32(1)))
+	})
+
+	It("should not compute a services stat for gateway or regular dataplanes", func() {
+		// given a mesh
+		mesh := core_mesh.NewMeshResource()
+		err := rm.Create(context.Background(), mesh, store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		// an inbound-based service, represented by MeshService in Exclusive mode
+		dp1 := core_mesh.NewDataplaneResource()
+		dp1.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "10.0.0.1",
+				Inbound: []*mesh_proto.Dataplane_Networking_Inbound{
+					{
+						Port: 5000,
+					},
+				},
+			},
+		}
+		err = rm.Create(context.Background(), dp1, store.CreateByKey("dp1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		// a delegated gateway, which is never turned into a MeshService
+		delegatedGw := core_mesh.NewDataplaneResource()
+		delegatedGw.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "10.0.0.2",
+			},
+		}
+		err = rm.Create(context.Background(), delegatedGw, store.CreateByKey("dp2", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		externalService := samples2.MeshExternalServiceExampleBuilder().WithMesh("mesh-1").WithName("es1").Build()
+		err = rm.Create(context.Background(), externalService, store.CreateByKey("es1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		step(stepsToResync)
+
+		// then the MeshInsight is computed
+		Eventually(func(g Gomega) {
+			meshInsight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), meshInsight, store.GetBy(insights.MeshInsightKey("mesh-1")))
+			g.Expect(err).ToNot(HaveOccurred())
+		}).Should(Succeed())
+	})
+
+	It("should return correct dataplanes statuses in mesh insights", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp1 := core_mesh.NewDataplaneResource()
+		dp1.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "192.0.0.1",
+				Inbound: []*mesh_proto.Dataplane_Networking_Inbound{
+					{
+						Port: 7777,
+						Health: &mesh_proto.Dataplane_Networking_Inbound_Health{
+							Ready: true,
+						},
+					},
+				},
+			},
+		}
+
+		err = rm.Create(context.Background(), dp1, store.CreateByKey("dp1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpi1 := core_mesh.NewDataplaneInsightResource()
+		dpi1.Spec.Subscriptions = append(dpi1.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			ConnectTime: &timestamppb.Timestamp{
+				Seconds: 100,
+				Nanos:   200,
+			},
+		})
+
+		err = rm.Create(context.Background(), dpi1, store.CreateByKey("dp1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp2 := core_mesh.NewDataplaneResource()
+		dp2.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "192.0.0.2",
+				Inbound: []*mesh_proto.Dataplane_Networking_Inbound{
+					{
+						Port: 7777,
+						Health: &mesh_proto.Dataplane_Networking_Inbound_Health{
+							Ready: true,
+						},
+					},
+					{
+						Port: 8888,
+						Health: &mesh_proto.Dataplane_Networking_Inbound_Health{
+							Ready: true,
+						},
+					},
+				},
+			},
+		}
+
+		err = rm.Create(context.Background(), dp2, store.CreateByKey("dp2", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpi2 := core_mesh.NewDataplaneInsightResource()
+		dpi2.Spec.Subscriptions = append(dpi2.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			ConnectTime: &timestamppb.Timestamp{
+				Seconds: 100,
+				Nanos:   200,
+			},
+		})
+
+		err = rm.Create(context.Background(), dpi2, store.CreateByKey("dp2", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp3 := core_mesh.NewDataplaneResource()
+		dp3.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "192.0.0.3",
+				Inbound: []*mesh_proto.Dataplane_Networking_Inbound{
+					{
+						Port: 7777,
+						Health: &mesh_proto.Dataplane_Networking_Inbound_Health{
+							Ready: true,
+						},
+					},
+					{
+						Port: 8888,
+						Health: &mesh_proto.Dataplane_Networking_Inbound_Health{
+							Ready: false,
+						},
+					},
+				},
+			},
+		}
+
+		err = rm.Create(context.Background(), dp3, store.CreateByKey("dp3", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpi3 := core_mesh.NewDataplaneInsightResource()
+		dpi3.Spec.Subscriptions = append(dpi3.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			ConnectTime: &timestamppb.Timestamp{
+				Seconds: 100,
+				Nanos:   200,
+			},
+		})
+
+		err = rm.Create(context.Background(), dpi3, store.CreateByKey("dp3", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp4 := core_mesh.NewDataplaneResource()
+		dp4.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "192.0.0.3",
+				Inbound: []*mesh_proto.Dataplane_Networking_Inbound{
+					{
+						Port: 7777,
+						Health: &mesh_proto.Dataplane_Networking_Inbound_Health{
+							Ready: true,
+						},
+					},
+				},
+			},
+		}
+
+		err = rm.Create(context.Background(), dp4, store.CreateByKey("dp4", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpi4 := core_mesh.NewDataplaneInsightResource()
+		dpi4.Spec.Subscriptions = append(dpi4.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			ConnectTime: &timestamppb.Timestamp{
+				Seconds: 100,
+				Nanos:   200,
+			},
+			DisconnectTime: &timestamppb.Timestamp{
+				Seconds: 101,
+				Nanos:   202,
+			},
+		})
+
+		err = rm.Create(context.Background(), dpi4, store.CreateByKey("dp4", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		step(stepsToResync)
+
+		// when
+		Eventually(func(g Gomega) {
+			meshInsight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), meshInsight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(meshInsight.Spec.Dataplanes.Total).To(Equal(uint32(4)))
+			g.Expect(meshInsight.Spec.Dataplanes.Online).To(Equal(uint32(2)))
+			g.Expect(meshInsight.Spec.Dataplanes.PartiallyDegraded).To(Equal(uint32(1)))
+			g.Expect(meshInsight.Spec.Dataplanes.Offline).To(Equal(uint32(1)))
+		}).Should(Succeed())
+
+		// then
+	})
+
+	It("should not compute a Services stat in mesh insights regardless of meshServices.mode", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		dp1 := core_mesh.NewDataplaneResource()
+		dp1.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "192.0.0.1",
+				Inbound: []*mesh_proto.Dataplane_Networking_Inbound{
+					{
+						Port: 7777,
+						Health: &mesh_proto.Dataplane_Networking_Inbound_Health{
+							Ready: true,
+						},
+					},
+				},
+			},
+		}
+		err = rm.Create(context.Background(), dp1, store.CreateByKey("dp1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		es1 := samples2.MeshExternalServiceExampleBuilder().WithMesh("mesh-1").WithName("es1").Build()
+		err = rm.Create(context.Background(), es1, store.CreateByKey("es1", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		step(stepsToResync)
+
+		// when
+		Eventually(func(g Gomega) {
+			meshInsight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), meshInsight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(meshInsight.Spec.Dataplanes.Total).To(Equal(uint32(1)))
+			// but MeshExternalService is still counted as a generic resource
+			g.Expect(meshInsight.Spec.Resources[string(meshexternalservice_api.MeshExternalServiceType)].Total).To(Equal(uint32(1)))
+		}).Should(Succeed())
+	})
+
+	It("should count dataplanes without inbounds", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpOnline := core_mesh.NewDataplaneResource()
+		dpOnline.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "192.0.0.1",
+			},
+		}
+		err = rm.Create(context.Background(), dpOnline, store.CreateByKey("dpOnline", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpOnlineI := core_mesh.NewDataplaneInsightResource()
+		dpOnlineI.Spec.Subscriptions = append(dpOnlineI.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			ConnectTime: &timestamppb.Timestamp{
+				Seconds: 100,
+				Nanos:   200,
+			},
+		})
+		err = rm.Create(context.Background(), dpOnlineI, store.CreateByKey("dpOnline", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpOffline := core_mesh.NewDataplaneResource()
+		dpOffline.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "192.0.0.1",
+			},
+		}
+		err = rm.Create(context.Background(), dpOffline, store.CreateByKey("dpOffline", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpOfflineI := core_mesh.NewDataplaneInsightResource()
+		dpOfflineI.Spec.Subscriptions = append(dpOfflineI.Spec.Subscriptions, &mesh_proto.DiscoverySubscription{
+			ConnectTime: &timestamppb.Timestamp{
+				Seconds: 100,
+				Nanos:   200,
+			},
+			DisconnectTime: &timestamppb.Timestamp{
+				Seconds: 101,
+			},
+		})
+		err = rm.Create(context.Background(), dpOfflineI, store.CreateByKey("dpOffline", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		dpNoInsights := core_mesh.NewDataplaneResource()
+		dpNoInsights.Spec = &mesh_proto.Dataplane{
+			Networking: &mesh_proto.Dataplane_Networking{
+				Address: "192.0.0.1",
+			},
+		}
+		err = rm.Create(context.Background(), dpNoInsights, store.CreateByKey("dpNoInsights", "mesh-1"))
+		Expect(err).ToNot(HaveOccurred())
+
+		step(stepsToResync)
+
+		// when
+		Eventually(func(g Gomega) {
+			meshInsight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), meshInsight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(meshInsight.Spec.Dataplanes.Total).To(Equal(uint32(3)))
+			g.Expect(meshInsight.Spec.Dataplanes.Online).To(Equal(uint32(1)))
+			g.Expect(meshInsight.Spec.Dataplanes.PartiallyDegraded).To(Equal(uint32(0)))
+			g.Expect(meshInsight.Spec.Dataplanes.Offline).To(Equal(uint32(2)))
+		}).Should(Succeed())
+	})
+
+	It("should sync on events", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		eventCh <- events.ResourceChangedEvent{
+			Operation: events.Create,
+			Type:      core_mesh.MeshType,
+			Key: model.ResourceKey{
+				Name: "mesh-1",
+			},
+		}
+		step(1)
+
+		Eventually(func(g Gomega) {
+			insight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), insight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+		}).Should(Succeed())
+	})
+
+	It("should sync on full resync", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		eventCh <- events.TriggerInsightsComputationEvent{}
+		step(1)
+
+		Eventually(func(g Gomega) {
+			insight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), insight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+		}).Should(Succeed())
+	})
+
+	It("should not update things twice", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		eventCh <- events.ResourceChangedEvent{
+			Operation: events.Create,
+			Type:      core_mesh.MeshType,
+			Key: model.ResourceKey{
+				Name: "mesh-1",
+			},
+		}
+		eventCh <- events.ResourceChangedEvent{
+			Operation: events.Create,
+			Type:      core_mesh.MeshType,
+			Key: model.ResourceKey{
+				Name: "mesh-1",
+			},
+		}
+		step(1)
+
+		Eventually(func(g Gomega) {
+			insight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), insight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(insight.Meta.GetVersion()).To(Equal("1"))
+		}).Should(Succeed())
+	})
+
+	It("should update things twice but not update on the store", func() {
+		err := rm.Create(context.Background(), legacyMesh(), store.CreateByKey("mesh-1", model.NoMesh))
+		Expect(err).ToNot(HaveOccurred())
+
+		eventCh <- events.ResourceChangedEvent{
+			Operation: events.Create,
+			Type:      core_mesh.MeshType,
+			Key: model.ResourceKey{
+				Name: "mesh-1",
+			},
+		}
+		step(1)
+
+		Eventually(func(g Gomega) {
+			insight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), insight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(insight.Meta.GetVersion()).To(Equal("1"))
+			g.Expect(test_metrics.FindMetric(metric, "insights_resyncer_event_time_processing", "result", "changed").GetHistogram().GetSampleCount()).To(Equal(uint64(1)))
+		}).Should(Succeed())
+
+		eventCh <- events.ResourceChangedEvent{
+			Operation: events.Create,
+			Type:      core_mesh.MeshType,
+			Key: model.ResourceKey{
+				Name: "mesh-1",
+			},
+		}
+		step(1)
+
+		Eventually(func(g Gomega) {
+			insight := core_mesh.NewMeshInsightResource()
+			err := rm.Get(context.Background(), insight, store.GetByKey("mesh-1", model.NoMesh))
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(insight.Meta.GetVersion()).To(Equal("1"))
+			g.Expect(test_metrics.FindMetric(metric, "insights_resyncer_event_time_processing", "result", "no_changes").GetHistogram().GetSampleCount()).To(Equal(uint64(1)))
+		}).Should(Succeed())
+	})
+})

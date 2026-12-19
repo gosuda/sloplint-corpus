@@ -1,0 +1,196 @@
+package app
+
+import (
+	"strings"
+	"testing"
+
+	"tuios.dev/cellstr"
+)
+
+func skipAllocCountsUnderRace(t *testing.T) {
+	t.Helper()
+	if raceEnabled {
+		t.Skip("allocation counts are not meaningful under -race")
+	}
+}
+
+func allocsAtMost(t *testing.T, name string, limit float64, fn func()) {
+	t.Helper()
+	skipAllocCountsUnderRace(t)
+	fn()
+	got := testing.AllocsPerRun(50, fn)
+	if got > limit {
+		t.Errorf("%s: %.0f allocs/op, want <= %.0f", name, got, limit)
+	}
+	t.Logf("%s: %.0f allocs/op (limit %.0f)", name, got, limit)
+}
+
+// TestRenderCachedPathIsAllocationFree pins the most important invariant in the
+// render loop. On a typical frame most windows are clean, so they take the
+// cached branch of renderTerminal, and that branch returning a stored string
+// must not allocate at all. If it ever does, the cost is paid once per clean
+// window per frame, which at 60fps with a handful of windows is the difference
+// between an idle multiplexer and one that keeps the garbage collector busy.
+func TestRenderCachedPathIsAllocationFree(t *testing.T) {
+	win := benchWindow(t, "guard-cached", realCols, realRows)
+	m := newTestOS(win)
+
+	win.MarkContentDirty()
+	if got := m.renderTerminal(win, false, false); got == "" {
+		t.Fatal("priming render returned empty content")
+	}
+	if win.ContentDirty {
+		t.Fatal("content still dirty after priming render, cached path will not be taken")
+	}
+
+	allocsAtMost(t, "renderTerminal/cached", 0, func() {
+		_ = m.renderTerminal(win, false, false)
+	})
+}
+
+// TestIsBlankRenderIsAllocationFree pins the blank-frame guard, which
+// cacheRender runs on every freshly rendered frame. It walks bytes and must
+// never build a string to do it.
+func TestIsBlankRenderIsAllocationFree(t *testing.T) {
+	frame := renderedFrame(t, realCols, realRows)
+	blank := strings.Repeat(strings.Repeat(" ", realCols)+"\n", realRows)
+
+	allocsAtMost(t, "isBlankRender/typical", 0, func() {
+		_ = isBlankRender(frame)
+	})
+	allocsAtMost(t, "isBlankRender/blank", 0, func() {
+		_ = isBlankRender(blank)
+	})
+}
+
+// TestLineWidthIsAllocationFree pins that the width measurement does not
+// allocate, since it runs once per line per redrawn window per frame.
+func TestLineWidthIsAllocationFree(t *testing.T) {
+	line := "\x1b[38;5;12m" + strings.Repeat("content ", 25) + "\x1b[m"
+
+	allocsAtMost(t, "cellstr.Width/ascii", 0, func() {
+		_ = cellstr.Width(line)
+	})
+
+	lines := strings.Split(renderedFrame(t, realCols, realRows), "\n")
+	allocsAtMost(t, "framesWidth/frame", 0, func() {
+		_ = framesWidth(lines)
+	})
+}
+
+// TestClipWindowContentAllocations pins the compositor's per-window clip. The
+// fully visible case is the common one and joins the lines back into a single
+// string, so it has a small fixed cost that must not start scaling with the
+// number of lines.
+func TestClipWindowContentAllocations(t *testing.T) {
+	frame := renderedFrame(t, realCols, realRows)
+
+	allocsAtMost(t, "clipWindowContent/fully-visible", 3, func() {
+		_, _, _ = clipWindowContent(frame, 0, 0, realCols, realRows)
+	})
+
+	allocsAtMost(t, "clipWindowContent/offscreen-right", 2, func() {
+		_, _, _ = clipWindowContent(frame, realCols+10, 0, realCols, realRows)
+	})
+}
+
+// TestRenderTerminalAllocationsDoNotScaleWithCells is a ceiling rather than an
+// exact pin, because a full re-render legitimately allocates as it builds the
+// frame. What it rules out is the failure mode that matters: an allocation
+// introduced per cell rather than per line. At 207x55 a per-cell allocation
+// would land somewhere near eleven thousand, so a ceiling set a little above
+// the per-line count separates the two cases unambiguously.
+func TestRenderTerminalAllocationsDoNotScaleWithCells(t *testing.T) {
+	const cells = realCols * realRows
+
+	t.Run("unfocused", func(t *testing.T) {
+		win := benchWindow(t, "guard-alloc-u", realCols, realRows)
+		m := newTestOS(win)
+		allocsAtMost(t, "renderTerminal/unfocused", 400, func() {
+			win.MarkContentDirty()
+			_ = m.renderTerminal(win, false, false)
+		})
+	})
+
+	t.Run("focused", func(t *testing.T) {
+		win := benchWindow(t, "guard-alloc-f", realCols, realRows)
+		m := newTestOS(win)
+		allocsAtMost(t, "renderTerminal/focused", 600, func() {
+			win.MarkContentDirty()
+			_ = m.renderTerminal(win, true, true)
+		})
+	})
+
+	if cells < 600 {
+		t.Fatalf("guard ceilings assume a grid far larger than %d cells", cells)
+	}
+}
+
+// TestCompositorSkipsCleanWindows answers the question the review asked: does
+// damage tracking limit work at 207x55, or does every frame redraw everything?
+//
+// It does limit it, at window granularity. Composing nine windows with one
+// dirty costs 137 allocations against 745 with all nine dirty, so the eight
+// idle panes are genuinely not re-rendered. (Those figures are from when the
+// test was written, with the focused window as the dirty one. It now dirties
+// an unfocused window and compares what each case adds over a clean frame:
+// 12 against 199 once vt's palette SGR fast path landed, 60 against 583
+// before it.)
+//
+// What this test catches, and what it does not, was established by injection
+// rather than assumed, and the answer is worth writing down because it is not
+// the obvious one. There are three independent mechanisms that skip work for a
+// clean window: the compositor's clean-layer branch, the !needsRedraw test just
+// below it, and renderTerminal's own CachedContent branch. They are redundant
+// with each other. Disabling any single one of them moves this measurement by
+// nothing at all (137 allocations became 137, or 152 in one case) because
+// another catches the window first. Only disabling all three together takes it
+// to 517 and trips the assertion below.
+//
+// So this is a guard against damage tracking failing as a whole, not against
+// any one layer of it regressing. A change that breaks a single mechanism will
+// not be caught here, and the reason is redundancy in the code under test, not
+// weakness in the assertion: with the other two still standing, the work
+// genuinely is still being skipped.
+//
+// Note also what it does not claim. Damage tracking stops at the window
+// boundary: within a dirty window a single changed cell still re-renders every
+// cell, because the dirty signal is one boolean per window. That is measured by
+// BenchmarkDamageOneCellVsFullScreen, not asserted here.
+func TestCompositorSkipsCleanWindows(t *testing.T) {
+	const windows = 9
+
+	allDirty := benchOS(t, windows)
+	dirtyAll := testing.AllocsPerRun(10, func() {
+		for _, w := range allDirty.Windows {
+			w.MarkContentDirty()
+		}
+		_ = allDirty.GetCanvas(false)
+	})
+
+	oneDirty := benchOS(t, windows)
+	for _, w := range oneDirty.Windows {
+		w.MarkContentDirty()
+	}
+	_ = oneDirty.GetCanvas(false)
+	dirtyOne := testing.AllocsPerRun(10, func() {
+		oneDirty.Windows[windows-1].MarkContentDirty()
+		_ = oneDirty.GetCanvas(false)
+	})
+	dirtyNone := testing.AllocsPerRun(10, func() {
+		_ = oneDirty.GetCanvas(false)
+	})
+
+	t.Logf("compose %d windows: all dirty %.0f allocs, one dirty %.0f allocs, none dirty %.0f allocs",
+		windows, dirtyAll, dirtyOne, dirtyNone)
+
+	if dirtyOne >= dirtyAll {
+		t.Fatalf("composing with one dirty window (%.0f allocs) costs no less than with all %d dirty (%.0f allocs): clean windows are being re-rendered",
+			dirtyOne, windows, dirtyAll)
+	}
+
+	if dirtyOne-dirtyNone > (dirtyAll-dirtyNone)/2 {
+		t.Errorf("one dirty window adds %.0f allocs over a clean frame against %.0f for all %d: damage tracking is not limiting work as expected",
+			dirtyOne-dirtyNone, dirtyAll-dirtyNone, windows)
+	}
+}

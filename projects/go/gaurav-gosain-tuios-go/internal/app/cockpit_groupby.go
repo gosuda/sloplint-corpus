@@ -1,0 +1,116 @@
+package app
+
+import (
+	"path/filepath"
+	"sort"
+)
+
+const (
+	ckGroupState   = ""
+	ckGroupSession = "session"
+	ckGroupMachine = "machine"
+	ckGroupProject = "project"
+)
+
+var ckGroupings = [...]string{ckGroupState, ckGroupSession, ckGroupMachine, ckGroupProject}
+
+var ckGroupingNames = [...]string{"state", "session", "machine", "project"}
+
+type ckBand struct {
+	key, title string
+	local      bool
+	count      int
+	rows       []ckBandRow
+}
+
+type ckBandRow struct {
+	group int
+	row   ckRow
+}
+
+func (m *OS) ckGroupBy() string {
+	ck := &m.Inbox.ck
+	if ck.board {
+		return ckGroupState
+	}
+	return ck.groupBy
+}
+
+func (m *OS) ckBandOf(by string, r ckRow, list []sidebarAgentEntry) (key, title string, local bool) {
+	host, sess, label := "", "", ""
+	var e sidebarAgentEntry
+	if r.agent >= 0 {
+		e = list[r.agent]
+		host, sess, label = e.Host, e.SessionID, e.SessionLabel
+	} else if r.hasItem {
+		host, sess = r.item.Host, r.item.Session
+	}
+	switch by {
+	case ckGroupSession:
+		return host + "\x00" + sess, printableTitle(firstNonEmptyStr(firstNonEmptyStr(label, sess), "No session")), false
+	case ckGroupMachine:
+		return host, m.ckMachine(host), host == ""
+	case ckGroupProject:
+		repo := ""
+		if r.agent >= 0 {
+			repo = m.ckWorktreeOf(e).repo
+		}
+		if repo == "" {
+			return "", "No repository", false
+		}
+		return repo, printableTitle(filepath.Base(repo)), false
+	}
+	return "", "", false
+}
+
+func (m *OS) ckBandAdd(bands []ckBand, by string, g int, items []ckRow, itemsOnly bool, list []sidebarAgentEntry) []ckBand {
+	for _, r := range items {
+		if itemsOnly && !r.hasItem && r.kind != ckRowNote {
+			continue
+		}
+		key, title, local := m.ckBandOf(by, r, list)
+		at := -1
+		for i := range bands {
+			if bands[i].key == key {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			bands = append(bands, ckBand{key: key, title: title, local: local})
+			at = len(bands) - 1
+		}
+		if r.selectable() {
+			bands[at].count++
+		}
+		bands[at].rows = append(bands[at].rows, ckBandRow{group: g, row: r})
+	}
+	sort.SliceStable(bands, func(i, j int) bool {
+		if bands[i].local != bands[j].local {
+			return bands[i].local
+		}
+		return bands[i].title < bands[j].title
+	})
+	return bands
+}
+
+func (m *OS) cockpitSetGrouping(g string) {
+	ck := &m.Inbox.ck
+	ck.groupBy = g
+	m.cockpitTouchRows()
+	m.cockpitRows()
+	m.cockpitClamp()
+	m.cockpitSync()
+	m.saveSidebarState()
+	m.cockpitTouch()
+}
+
+func (m *OS) ckGroupingName() string {
+	by := m.ckGroupBy()
+	for i, g := range ckGroupings {
+		if g == by {
+			return ckGroupingNames[i]
+		}
+	}
+	return ckGroupingNames[0]
+}

@@ -1,0 +1,158 @@
+const std = @import("std");
+const host_io = @import("host_io");
+const gguf = @import("gguf");
+
+fn printValue(key: []const u8, v: anytype) void {
+    std.debug.print("{s}=", .{key});
+    switch (v) {
+        .string => |s| std.debug.print("string:{s}\n", .{s}),
+        .bool_ => |b| std.debug.print("bool:{}\n", .{b}),
+        .uint8 => |u| std.debug.print("u8:{}\n", .{u}),
+        .uint16 => |u| std.debug.print("u16:{}\n", .{u}),
+        .uint32 => |u| std.debug.print("u32:{}\n", .{u}),
+        .uint64 => |u| std.debug.print("u64:{}\n", .{u}),
+        .int8 => |i| std.debug.print("i8:{}\n", .{i}),
+        .int16 => |i| std.debug.print("i16:{}\n", .{i}),
+        .int32 => |i| std.debug.print("i32:{}\n", .{i}),
+        .int64 => |i| std.debug.print("i64:{}\n", .{i}),
+        .float32 => |f| std.debug.print("f32:{d}\n", .{f}),
+        .float64 => |f| std.debug.print("f64:{d}\n", .{f}),
+        .array => |arr| {
+            std.debug.print("array[len={}]", .{arr.len});
+            for (arr, 0..) |item, i| {
+                if (i == 0) std.debug.print(" [", .{}) else std.debug.print(", ", .{});
+                if (item.asU32()) |u| {
+                    std.debug.print("{}", .{u});
+                } else if (item.asF32()) |f| {
+                    std.debug.print("{d}", .{f});
+                } else switch (item) {
+                    .bool_ => |b| std.debug.print("{}", .{b}),
+                    else => {
+                        std.debug.print("?", .{});
+                    },
+                }
+            }
+            if (arr.len > 0) std.debug.print("]", .{});
+            std.debug.print("\n", .{});
+        },
+    }
+}
+
+pub fn main(process_init: std.process.Init) !void {
+    host_io.init(process_init);
+    var gpa = std.heap.DebugAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var args = try host_io.argsWithAllocator(allocator);
+    defer args.deinit();
+    _ = args.skip();
+    const path = args.next() orelse return error.MissingArg;
+
+    const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
+    defer {
+        var f = file;
+        f.close(host_io.io);
+    }
+    const stat = try file.stat(host_io.io);
+    const mmap_data = try std.posix.mmap(
+        null,
+        stat.size,
+        .{ .READ = true },
+        .{ .TYPE = .PRIVATE },
+        file.handle,
+        0,
+    );
+    defer std.posix.munmap(mmap_data);
+
+    var gf = try gguf.parseWithOptions(mmap_data, allocator, .{ .log_summary = false });
+    defer gf.deinit();
+
+    const keys = [_][]const u8{
+        "general.architecture",
+        "tokenizer.ggml.model",
+        "tokenizer.ggml.pre",
+        "tokenizer.ggml.add_bos_token",
+        "tokenizer.ggml.add_eos_token",
+        "tokenizer.ggml.bos_token_id",
+        "tokenizer.ggml.eos_token_id",
+        "qwen35.block_count",
+        "qwen35.full_attention_interval",
+        "qwen35.attention.head_count",
+        "qwen35.attention.head_count_kv",
+        "qwen35.attention.key_length",
+        "qwen35.attention.sliding_window",
+        "qwen35.attention.scale",
+        "qwen35.rope.freq_base",
+        "qwen35.rope.freq_base_swa",
+        "qwen35.rope.dimension_count",
+        "qwen35.rope.scaling.factor",
+        "qwen35.rope.scaling.original_context_length",
+        "qwen35.final_logit_softcapping",
+        "qwen35.ssm.conv_kernel",
+        "qwen35.ssm.inner_size",
+        "qwen35.ssm.state_size",
+        "qwen35.ssm.time_step_rank",
+        "qwen35.ssm.group_count",
+        "qwen3_5.block_count",
+        "qwen3_5.full_attention_interval",
+        "qwen3_5.attention.head_count",
+        "qwen3_5.attention.head_count_kv",
+        "qwen3_5.attention.key_length",
+        "qwen3_5.rope.freq_base",
+        "qwen3_5.rope.dimension_count",
+        "qwen3_5.ssm.conv_kernel",
+        "qwen3_5.ssm.inner_size",
+        "qwen3_5.ssm.state_size",
+        "qwen3.block_count",
+        "qwen3.attention.head_count",
+        "qwen3.attention.head_count_kv",
+        "qwen3.attention.key_length",
+        "qwen3.attention.sliding_window",
+        "qwen3.attention.scale",
+        "qwen3.rope.freq_base",
+        "qwen3.rope.dimension_count",
+        "qwen3.rope.scaling.factor",
+        "qwen3.rope.scaling.original_context_length",
+        "qwen3.final_logit_softcapping",
+    };
+    for (keys) |key| {
+        if (gf.metadata.get(key)) |v| printValue(key, v);
+    }
+
+    const tensors = [_][]const u8{
+        "token_embd.weight",
+        "output.weight",
+        "blk.0.attn_q.weight",
+        "blk.0.attn_k.weight",
+        "blk.0.attn_v.weight",
+        "blk.0.attn_gate.weight",
+        "blk.0.attn_q_norm.weight",
+        "blk.0.attn_k_norm.weight",
+        "blk.0.attn_output.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight",
+        "blk.0.ffn_down.weight",
+        "blk.0.post_attention_norm.weight",
+        "blk.0.ffn_norm.weight",
+        "blk.0.attn_qkv.weight",
+        "blk.0.ssm_conv1d.weight",
+    };
+    for (tensors) |name| {
+        if (gf.findTensor(name)) |t| {
+            std.debug.print(
+                "tensor {s}: type={s} dims=({},{},{},{}) elems={} bytes={}\n",
+                .{
+                    name,
+                    @tagName(t.type_),
+                    t.dims[0],
+                    t.dims[1],
+                    t.dims[2],
+                    t.dims[3],
+                    t.numElements(),
+                    t.sizeBytes(),
+                },
+            );
+        }
+    }
+}

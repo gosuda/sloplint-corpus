@@ -1,0 +1,111 @@
+/*
+Copyright 2025 The Aibrix Team.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package tokenizer
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// TokenizeInputType represents the type of tokenization input
+type TokenizeInputType string
+
+const (
+	// CompletionInput represents simple text completion tokenization
+	CompletionInput TokenizeInputType = "completion"
+	// ChatInput represents chat message tokenization with templates
+	ChatInput TokenizeInputType = "chat"
+)
+
+// TokenizeInput represents a unified input structure for tokenization
+type TokenizeInput struct {
+	Type TokenizeInputType
+	// Text is a prompt the gateway built, sent as a completion prompt with
+	// AddSpecialTokens. It is used only for completion input without Fields.
+	Text             string
+	AddSpecialTokens *bool // Sent as set; nil leaves it to the engine's default
+	// Fields are the client's request body, by top-level key, with each value as
+	// sent. The engine adapter forwards the keys its tokenize API takes for Type
+	// (see forwardFields), so the engine renders the prompt as it does for the
+	// request itself. Chat input always uses Fields.
+	Fields map[string]json.RawMessage
+}
+
+// TokenizeResult represents the result of tokenization
+type TokenizeResult struct {
+	Count        int      `json:"count"`
+	MaxModelLen  int      `json:"max_model_len"`
+	Tokens       []int    `json:"tokens"`
+	TokenStrings []string `json:"token_strs,omitempty"`
+}
+
+// ChatMessage represents a single message in a chat conversation
+// Content can be either a string (simple text) or a structured array (multimodal)
+type ChatMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"` // Can be string or array for multimodal
+}
+
+// RemoteTokenizerConfig represents configuration for a remote tokenizer
+type RemoteTokenizerConfig struct {
+	Engine           string        // "vllm", "sglang", "triton", etc.
+	Endpoint         string        // Base URL of the service
+	Model            string        // Model identifier (optional)
+	Timeout          time.Duration // Request timeout
+	MaxRetries       int           // Max retry attempts
+	AddSpecialTokens bool          // Default: true
+}
+
+// vllmTokenizeCompletionRequest represents a request to tokenize completion text
+type vllmTokenizeCompletionRequest struct {
+	Model            string `json:"model,omitempty"`
+	Prompt           string `json:"prompt"`
+	AddSpecialTokens *bool  `json:"add_special_tokens,omitempty"`
+}
+
+// vllmTokenizeResponse represents the response from tokenization endpoints
+type vllmTokenizeResponse struct {
+	Count       int      `json:"count"`
+	MaxModelLen int      `json:"max_model_len"`
+	Tokens      []int    `json:"tokens"`
+	TokenStrs   []string `json:"token_strs,omitempty"`
+}
+
+// sglangTokenizeCompletionRequest is SGLang's /tokenize request for text
+type sglangTokenizeCompletionRequest struct {
+	Model            string `json:"model,omitempty"`
+	Prompt           string `json:"prompt"`
+	AddSpecialTokens *bool  `json:"add_special_tokens,omitempty"`
+}
+
+// sglangTokenizeResponse is SGLang's /tokenize response
+type sglangTokenizeResponse struct {
+	Count       int   `json:"count"`
+	MaxModelLen int   `json:"max_model_len"`
+	Tokens      []int `json:"tokens"`
+}
+
+// vllmDetokenizeRequest represents a request to detokenize tokens
+type vllmDetokenizeRequest struct {
+	Model  string `json:"model,omitempty"`
+	Tokens []int  `json:"tokens"`
+}
+
+// vllmDetokenizeResponse represents the response from detokenization endpoint
+type vllmDetokenizeResponse struct {
+	Prompt string `json:"prompt"`
+}

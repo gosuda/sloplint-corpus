@@ -1,0 +1,115 @@
+// Copyright 2026 The OpenRiti Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package projectreleasebinding
+
+import (
+	"fmt"
+
+	openritiv1alpha1 "github.com/openriti-platform/openriti/api/v1alpha1"
+	"github.com/openriti-platform/openriti/internal/controller"
+	"github.com/openriti-platform/openriti/internal/controller/renderedrelease"
+)
+
+// evaluateReadiness derives NamespaceReady and ResourcesReady from the owned
+// RenderedRelease's observed status. The aggregate Ready condition is
+// computed separately by setReadyCondition.
+//
+// Apply-level failure on the RenderedRelease (rr.Status.Conditions[ResourcesApplied]
+// = False for the current generation) wins over per-entry health and surfaces
+// on both sub-conditions with Reason=ResourceApplyFailed.
+func (r *Reconciler) evaluateReadiness(
+	binding *openritiv1alpha1.ProjectReleaseBinding,
+	rr *openritiv1alpha1.RenderedRelease,
+) {
+	if cond := renderedrelease.ApplyFailedCondition(rr); cond != nil {
+		controller.MarkFalseCondition(binding, ConditionNamespaceReady, ReasonResourceApplyFailed, cond.Message)
+		controller.MarkFalseCondition(binding, ConditionResourcesReady, ReasonResourceApplyFailed, cond.Message)
+		return
+	}
+
+	evaluateNamespaceReady(binding, rr.Status.Resources)
+	evaluateResourcesReady(binding, rr.Status.Resources)
+}
+
+// evaluateNamespaceReady locates the project's data-plane namespace entry in
+// statuses by Group="" + Kind="Namespace" + Name matching
+// binding.Status.Namespace, then maps its HealthStatus to a NamespaceReady
+// condition. Other Namespace objects the PE chose to render are not
+// considered here — those flow through ResourcesReady.
+func evaluateNamespaceReady(
+	binding *openritiv1alpha1.ProjectReleaseBinding,
+	statuses []openritiv1alpha1.RenderedManifestStatus,
+) {
+	entry := findNamespaceEntry(statuses, binding.Status.Namespace)
+	if entry == nil {
+		controller.MarkFalseCondition(binding, ConditionNamespaceReady, ReasonNamespaceProgressing,
+			fmt.Sprintf("Namespace %q has no observed status yet", binding.Status.Namespace))
+		return
+	}
+	switch entry.HealthStatus {
+	case openritiv1alpha1.HealthStatusHealthy, openritiv1alpha1.HealthStatusSuspended:
+		controller.MarkTrueCondition(binding, ConditionNamespaceReady, ReasonNamespaceReady,
+			fmt.Sprintf("Namespace %q is ready", binding.Status.Namespace))
+	case openritiv1alpha1.HealthStatusDegraded:
+		controller.MarkFalseCondition(binding, ConditionNamespaceReady, ReasonNamespaceDegraded,
+			fmt.Sprintf("Namespace %q is degraded", binding.Status.Namespace))
+	default:
+		controller.MarkFalseCondition(binding, ConditionNamespaceReady, ReasonNamespaceProgressing,
+			fmt.Sprintf("Namespace %q is %s", binding.Status.Namespace, entry.HealthStatus))
+	}
+}
+
+// evaluateResourcesReady aggregates HealthStatus over every entry in
+// statuses except the project namespace. Any Degraded entry
+// flips the condition to False with Reason=ResourcesDegraded; any non-Healthy
+// non-Degraded entry flips it to Progressing.
+func evaluateResourcesReady(
+	binding *openritiv1alpha1.ProjectReleaseBinding,
+	statuses []openritiv1alpha1.RenderedManifestStatus,
+) {
+	ns := binding.Status.Namespace
+	considered := 0
+	for i := range statuses {
+		st := &statuses[i]
+		if isNamespaceEntry(st, ns) {
+			continue
+		}
+		considered++
+		switch st.HealthStatus {
+		case openritiv1alpha1.HealthStatusHealthy, openritiv1alpha1.HealthStatusSuspended:
+			// passes
+		case openritiv1alpha1.HealthStatusDegraded:
+			controller.MarkFalseCondition(binding, ConditionResourcesReady, ReasonResourcesDegraded,
+				fmt.Sprintf("Resource %q (%s) is degraded", st.ID, st.Kind))
+			return
+		default:
+			controller.MarkFalseCondition(binding, ConditionResourcesReady, ReasonResourcesProgressing,
+				fmt.Sprintf("Resource %q (%s) is %s", st.ID, st.Kind, st.HealthStatus))
+			return
+		}
+	}
+	controller.MarkTrueCondition(binding, ConditionResourcesReady, ReasonResourcesReady,
+		fmt.Sprintf("All %d resource(s) ready", considered))
+}
+
+// findNamespaceEntry returns the rendered status entry that corresponds to
+// the project's data-plane namespace, or nil if not yet observed. Matched by
+// Group="" + Kind="Namespace" + Name == ns.
+func findNamespaceEntry(
+	statuses []openritiv1alpha1.RenderedManifestStatus,
+	ns string,
+) *openritiv1alpha1.RenderedManifestStatus {
+	for i := range statuses {
+		if isNamespaceEntry(&statuses[i], ns) {
+			return &statuses[i]
+		}
+	}
+	return nil
+}
+
+// isNamespaceEntry reports whether the given status entry is the project's
+// namespace, ns being binding.Status.Namespace.
+func isNamespaceEntry(st *openritiv1alpha1.RenderedManifestStatus, ns string) bool {
+	return st.Group == "" && st.Kind == "Namespace" && st.Name == ns
+}

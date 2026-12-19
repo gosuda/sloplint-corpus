@@ -1,0 +1,959 @@
+(* -------------------------------------------------------------------- *)
+open EcLib
+open EcUtils
+open EcOptions
+
+module EP = EcParsetree
+module T  = EcTerminal
+
+(* -------------------------------------------------------------------- *)
+(* OCaml runtime version as (major, minor), parsed from [Sys.ocaml_version]. *)
+let ocaml_version : int * int =
+  try Scanf.sscanf Sys.ocaml_version "%d.%d" (fun a b -> (a, b))
+  with _ -> (0, 0)
+
+(* EasyCrypt hash-conses its AST and leans heavily on zarith/GMP custom blocks.
+   On OCaml 5.x the default [custom_major_ratio] paces the major GC far too
+   aggressively over that external memory (OCaml issue #14533, pronounced on
+   5.5), which costs a large amount of CPU for no memory benefit. Relaxing the
+   ratio restores 4.14-class performance. *)
+let tune_gc () =
+  if fst ocaml_version >= 5 then
+    Gc.set { (Gc.get ()) with Gc.custom_major_ratio = 250 }
+
+(* OCaml 5.0-5.3's minor GC over-promotes values reachable from ephemeron /
+   weak-table keys (OCaml issue #13643), causing severe memory blowup with
+   EasyCrypt's weak-table hash-consing. Fixed in OCaml 5.4. *)
+let warn_ocaml_version (terminal : T.terminal) =
+  match ocaml_version with
+  | (5, minor) when minor <= 3 ->
+      T.notice ~immediate:true `Warning
+        (Printf.sprintf
+           "running on OCaml %s: OCaml 5.0-5.3 have a garbage-collector \
+            regression (OCaml issue #13643) that can cause severe memory blowup \
+            in EasyCrypt; please upgrade to OCaml >= 5.4"
+           Sys.ocaml_version)
+        terminal
+  | _ -> ()
+
+(* -------------------------------------------------------------------- *)
+let copyright =
+  let sentences =
+    List.flatten
+      [EcVersion.copyright;
+       String.split_lines EcVersion.License.engine;
+       ["Standard Library (theories/**/*.ec): "];
+       List.map (Printf.sprintf "\t%s")
+         (String.split_lines EcVersion.License.stdlib);
+       [""; Format.sprintf "GIT hash: %s" EcVersion.hash] ]
+  in
+  String.concat "\n"
+    (List.map
+       (fun s -> Printf.sprintf ">> %s" s)
+       sentences)
+
+(* -------------------------------------------------------------------- *)
+let psep = match Sys.os_type with "Win32" -> ";" | _ -> ":"
+
+(* -------------------------------------------------------------------- *)
+let confname    = "easycrypt.conf"
+let projname    = "easycrypt.project"
+let why3dflconf = Filename.concat XDG.home "why3.conf"
+
+(* -------------------------------------------------------------------- *)
+type pconfig = {
+  pc_why3     : string option;
+  pc_ini      : string list;
+  pc_loadpath : (EcLoader.namespace option * string) list;
+}
+
+let print_config config =
+  let (module Sites) = EcRelocate.sites in
+
+  (* Print git-hash *)
+  Format.eprintf "git-hash: %s@\n%!" EcVersion.hash;
+
+  (* Print load path *)
+  begin
+    let string_of_namespace = function
+      | None            -> "<none>"
+      | Some `System    -> "<system>"
+      | Some (`Named x) -> x in
+    Format.eprintf "load-path:@\n%!";
+    List.iter
+      (fun (nm, dir) ->
+         Format.eprintf "  %s@@%s@\n%!" (string_of_namespace nm) dir)
+      (EcCommands.loadpath ());
+  end;
+
+  (* Print why3 configuration file location *)
+  Format.eprintf "why3 configuration file@\n%!";
+  begin match config.pc_why3 with
+  | None   -> Format.eprintf "  <why3 default>@\n%!"
+  | Some f -> Format.eprintf "  %s@\n%!" f end;
+
+  (* Print EC configuration file location *)
+  Format.eprintf "EasyCrypt system configuration directory@\n%!";
+  Format.eprintf "  %s@\n%!" Sites.config;
+
+  Format.eprintf "EasyCrypt configuration file@\n%!";
+  begin match config.pc_ini with
+  | []    -> Format.eprintf "  <none>@\n%!"
+  | names ->
+      List.iter
+        (fun name -> Format.eprintf "  %s@\n%!" name)
+        names
+  end;
+
+  (* Print list of known provers *)
+  begin
+    let string_of_prover (prover : EcProvers.prover) =
+      let fullname =
+        Format.asprintf "%s%t@%s"
+          prover.pr_name
+          (fun fmt ->
+            if not (String.is_empty prover.pr_alt) then
+              Format.fprintf fmt "[%s]" prover.pr_alt)
+          (EcProvers.Version.to_string prover.pr_version)
+      in
+
+      match prover.EcProvers.pr_evicted with
+      | None -> fullname
+      | Some (cause, overridden) ->
+          let cause =
+            match cause with
+            | `Inconsistent -> "inconsistent"
+          in
+            Printf.sprintf
+              "%s [evicted:%s/overridden=%b]"
+              fullname cause overridden
+    in
+
+    let provers = EcProvers.known ~evicted:true in
+
+    Format.eprintf "known provers: %s@\n%!"
+      (String.concat ", " (List.map string_of_prover provers))
+  end;
+
+  (* Command path *)
+  Format.eprintf "Commands PATH: %s@\n%!" Sites.commands;
+
+  (* Print system PATH *)
+  Format.eprintf "System PATH:@\n%!";
+  List.iter
+    (fun x -> Format.eprintf "  %s@\n%!" x)
+    (EcRegexp.split0 (`S (EcRegexp.quote psep))
+      (try Sys.getenv "PATH" with Not_found -> ""))
+
+(* -------------------------------------------------------------------- *)
+let main () =
+  (* On OCaml 5.x, relax the major-GC pacing over zarith/GMP custom blocks
+     (see [tune_gc]). *)
+  tune_gc ();
+
+  (* When started from Emacs28 on Apple M1, the set of blocks signals *
+   * disallows Why3 server to detect external provers completion      *)
+  let _ : int list = Unix.sigprocmask Unix.SIG_SETMASK [] in
+
+  let (module Sites) = EcRelocate.sites in
+
+  (* Parse command line arguments *)
+  let conffiles, options =
+    let sysfile =
+      let xdgini =
+        XDG.Config.file
+          ~exists:true ~mode:`All ~appname:EcVersion.app
+          confname in
+      let localini =
+        Option.bind
+          EcRelocate.sourceroot
+          (fun src ->
+            let conffile = List.fold_left Filename.concat src ["etc"; confname] in
+            if Sys.file_exists conffile then Some conffile else None) in
+      List.Exceptionless.hd (Option.to_list localini @ xdgini) in
+
+    let partfiles =
+      if Sys.file_exists Sites.config then
+        Sys.readdir Sites.config
+        |> Array.to_seq
+        |> Seq.filter (fun name -> String.lowercase_ascii (Filename.extension name) = ".conf")
+        |> Seq.map (Filename.concat Sites.config)
+        |> Seq.filter (fun p -> Sys.file_exists p && not (Sys.is_directory p))
+        |> List.of_seq
+        |> List.sort String.compare
+      else [] in
+
+    let conffiles = List.ocons sysfile partfiles in
+
+    let projfile (path : string option) =
+      let rec find (path : string) : string option =
+        let projfile = Filename.concat path projname in
+        if Sys.file_exists projfile then
+          Some projfile
+        else
+          if Filename.dirname path = path then
+            None
+          else
+            find (Filename.dirname path)
+      in
+
+      let root =
+        match path with
+        | Some path ->
+           Filename.dirname path
+        | None ->
+           Unix.getcwd () in
+
+      let root =
+        if   Filename.is_relative root
+        then Filename.concat (Unix.getcwd ()) root
+        else root in
+
+      find root in
+
+    let read_ini_file ini =
+      try  Some (EcOptions.read_ini_file ini)
+      with
+      | Sys_error _ -> None
+      | EcOptions.InvalidIniFile (lineno, file) ->
+          Format.eprintf "%s:%l: cannot read INI file@." file lineno;
+          exit 1
+    in
+
+    let getini (path : string option) =
+      let inisys =
+        List.filter_map
+          (fun conffile ->
+            Option.map
+              (fun ini -> { inic_ini = ini; inic_root = None; })
+              (read_ini_file conffile))
+          conffiles
+      in
+
+      let iniproj =
+        Option.bind (projfile path) (fun conffile ->
+          Option.map
+            (fun ini -> {
+               inic_ini  = ini;
+               inic_root = Some (Filename.dirname conffile);
+            })
+            (read_ini_file conffile)
+        )
+      in
+
+      List.ocons iniproj inisys in
+
+    (conffiles, EcOptions.parse_cmdline ~ini:getini Sys.argv) in
+
+  (* Execution of eager commands *)
+  begin
+    match options.o_command with
+    | `Runtest input -> begin
+        let root =
+          match EcRelocate.sourceroot with
+          | Some root ->
+              List.fold_left Filename.concat root ["scripts"; "testing"]
+          | None ->
+              Sites.commands in
+        let cmd  = Filename.concat root "runtest" in
+
+        let ecargs =
+          let maxjobs =
+            input.runo_provers.prvo_maxjobs
+            |> omap (fun i -> ["-max-provers"; string_of_int i])
+            |> odfl [] in
+
+          let timeout =
+            input.runo_provers.prvo_timeout
+            |> omap (fun i -> ["-timeout"; string_of_int i])
+            |> odfl [] in
+
+          let cpufactor =
+            input.runo_provers.prvo_cpufactor
+            |> omap (fun i -> ["-cpu-factor"; string_of_int i])
+            |> odfl [] in
+
+          let ppwidth =
+            input.runo_provers.prvo_ppwidth
+            |> omap (fun i -> ["-pp-width"; string_of_int i])
+            |> odfl [] in
+
+          let provers =
+            odfl [] input.runo_provers.prvo_provers
+            |> List.map (fun prover -> ["-p"; prover])
+            |> List.flatten in
+
+          let quorum =
+            input.runo_provers.prvo_quorum
+            |> omap (fun i -> ["-quorum"; string_of_int i])
+            |> odfl [] in
+
+          let pragmas =
+            input.runo_provers.prvo_pragmas
+            |> List.map (fun pragmas -> ["-pragmas"; pragmas])
+            |> List.flatten  in
+
+          let checkall =
+            if input.runo_provers.prvo_checkall then
+              ["-check-all"]
+            else [] in
+
+          let profile =
+            if input.runo_provers.prvo_profile then
+              ["-profile"]
+            else [] in
+
+          let why3srv =
+            input.runo_provers.prvo_why3server
+            |> omap (fun server -> ["-server"; server])
+            |> odfl [] in
+
+          let why3 =
+            options.o_options.o_why3
+            |> omap (fun why3 -> ["-why3"; why3])
+            |> odfl [] in
+
+          let reloc =
+            if options.o_options.o_reloc then
+              ["-reloc"]
+            else [] in
+
+          let noevict =
+            options.o_options.o_ovrevict
+            |> List.map (fun p -> ["-no-evict"; p])
+            |> List.flatten in
+
+          let boot =
+            if options.o_options.o_loader.ldro_boot then
+              ["-boot"]
+            else [] in
+
+          let idirs =
+            options.o_options.o_loader.ldro_idirs
+            |> List.map (fun (pfx, name, rec_) ->
+                 let pfx = odfl "" (omap (fun pfx -> pfx ^ ":") pfx) in
+                 let opt = if rec_ then "-R" else "-I" in
+                 [opt; pfx ^ name])
+            |> List.flatten in
+
+
+          List.flatten [
+            maxjobs; timeout; cpufactor; ppwidth;
+            provers; quorum ; pragmas  ; checkall;
+            profile; why3srv  ; why3    ;
+            reloc  ; noevict; boot     ; idirs   ;
+          ]
+        in
+
+        let args =
+            [
+              "runtest";
+              Format.sprintf "--bin=%s" Sys.executable_name;
+            ]
+          @ Option.to_list (
+              Option.map
+                (Format.sprintf "--report=%s")
+                input.runo_report
+            )
+          @ Option.to_list (
+              Option.map
+                (Format.sprintf "--jobs=%d")
+                input.runo_jobs
+            )
+          @ List.map
+              (Format.sprintf "--bin-args=%s")
+              (ecargs @ input.runo_rawargs)
+          @ [input.runo_input]
+          @ input.runo_scenarios
+        in
+        Format.eprintf "Executing: %s@." (String.concat " " (cmd :: args));
+        Unix.execv cmd (Array.of_list args)
+      end
+
+    | _ -> ()
+  end;
+
+  (* chrdir_$PATH if in reloc mode (FIXME / HACK) *)
+  let relocdir =
+    match options.o_options.o_reloc with
+    | true when Option.is_none EcRelocate.sourceroot ->
+        let pwd = Sys.getcwd () in
+        Sys.chdir (
+          List.fold_left Filename.concat
+            (List.hd Sites.theories)
+            (List.init 3 (fun _ -> ".."))
+        ); Some pwd
+
+    | true ->
+        Format.eprintf "cannot relocate a local installation@.";
+        exit 1
+
+    | false ->
+        None
+  in
+
+  (* Initialize why3 engine *)
+  let cp_why3conf ~exists ~mode : string option =
+    match options.o_options.o_why3 with
+    | None ->
+        let confs =
+          XDG.Config.file
+            ~exists ~mode ~appname:EcVersion.app "why3.conf"
+        in List.nth_opt confs 0
+
+    | Some _ as aout -> aout in
+
+  let why3conf = cp_why3conf ~exists:true ~mode:`All
+  and ovrevict = options.o_options.o_ovrevict in
+
+  if options.o_command <> `Why3Config then begin
+    try
+      EcProvers.initialize ~ovrevict ?why3conf ()
+    with e ->
+      Format.eprintf
+        "cannot initialize Why3 engine: %a@."
+        EcPException.exn_printer e;
+      exit 1
+  end;
+
+  (* Initialize load path *)
+  let ldropts = options.o_options.o_loader in
+
+  begin
+    List.iter (fun theory ->
+      EcCommands.addidir ~namespace:`System (Filename.concat theory "prelude");
+      if not ldropts.ldro_boot then
+        EcCommands.addidir ~namespace:`System ~recursive:true theory
+    ) Sites.theories;
+    List.iter (fun (onm, name, isrec) ->
+        EcCommands.addidir
+          ?namespace:(omap (fun nm -> `Named nm) onm)
+          ~recursive:isrec name)
+      ldropts.ldro_idirs;
+  end;
+
+  (* Initialize printer *)
+  EcCorePrinting.Registry.register (module EcPrinting);
+
+  (* Register user messages printers *)
+  begin let open EcUserMessages in register () end;
+
+  (* Initialize I/O + interaction module *)
+  let module State = struct
+    type t = {
+      (*---*) prvopts     : prv_options;
+      (*---*) input       : string option;
+      (*---*) terminal    : T.terminal lazy_t;
+      (*---*) interactive : bool;
+      (*---*) eco         : bool;
+      (*---*) gccompact   : int option;
+      (*---*) docgen      : bool;
+      (*---*) outdirp     : string option;
+      (*---*) upto        : (int * int option) option;
+      mutable trace       : trace1 list option;
+    }
+
+    and trace1 =
+      { position : int
+      ; goals    : string list option
+      ; messages : (EcGState.loglevel * string) list }
+
+    module Trace = struct
+      let trace0 : trace1 =
+        { position = 0; goals = None; messages = []; }
+
+      let push1_message (trace1 : trace1) (msg, lvl) : trace1 =
+        { trace1 with messages = (msg, lvl) :: trace1.messages }
+
+      let push_message (trace : trace1 list) msg =
+        match trace with
+        | [] ->
+          [push1_message trace0 msg] 
+        | trace1 :: trace ->
+          push1_message trace1 msg :: trace
+    end
+  end in
+
+  let state : State.t =
+    match options.o_command with
+    | `Config ->
+        let config = {
+          pc_why3     = why3conf;
+          pc_ini      = conffiles;
+          pc_loadpath = EcCommands.loadpath ();
+        } in
+
+        print_config config; exit 0
+
+    | `Why3Config -> begin
+        let conf = cp_why3conf ~exists:false ~mode:`User in
+
+        conf |> Option.iter (fun conf ->
+          EcUtils.makedirs (Filename.dirname conf));
+
+        let () =
+          let ulnk = conf |> odfl why3dflconf in
+          try Unix.unlink ulnk with Unix.Unix_error _ -> ()
+        in
+
+        let pid =
+          let args = ["why3"; "config"; "detect"] in
+          let args = args @ (conf |> omap (fun x -> ["-C"; x])|> odfl []) in
+
+          Printf.eprintf "Executing: %s\n%!" (String.concat " " args);
+          Unix.create_process "why3" (Array.of_list args)
+            Unix.stdin Unix.stdout Unix.stderr
+        in
+
+        let code =
+          match snd (Unix.waitpid [] pid) with
+          | WSIGNALED _ -> 127
+          | WEXITED   e -> e
+          | WSTOPPED  _ -> assert false in exit code
+      end
+
+    | `Cli cliopts -> begin
+        let terminal =
+          if   cliopts.clio_emacs
+          then lazy (T.from_emacs ())
+          else lazy (T.from_tty ())
+
+        in
+
+        { prvopts     = cliopts.clio_provers
+        ; input       = None
+        ; terminal    = terminal
+        ; interactive = true
+        ; eco         = false
+        ; gccompact   = None
+        ; docgen      = false
+        ; outdirp     = None
+        ; upto        = None
+        ; trace       = None }
+
+    end
+
+    | `Compile cmpopts -> begin
+        let name = cmpopts.cmpo_input in
+
+        begin try
+          let ext = Filename.extension name in
+          ignore (EcLoader.getkind ext : EcLoader.kind)
+        with EcLoader.BadExtension ext ->
+          Format.eprintf "do not know what to do with %s@." ext;
+          exit 1
+        end;
+
+
+        let gcstats  = cmpopts.cmpo_gcstats in
+        let progress = if cmpopts.cmpo_script then `Script else `Human in
+        let terminal =
+          lazy (T.from_channel ~name ~gcstats ~progress (open_in name))
+        in
+
+        let trace0 =
+          if cmpopts.cmpo_trace then
+            Some [State.{ position = 0; goals = None; messages = [] }]
+          else None in
+
+        { prvopts     = cmpopts.cmpo_provers
+        ; input       = Some name
+        ; terminal    = terminal
+        ; interactive = false
+        ; eco         = cmpopts.cmpo_noeco
+        ; gccompact   = cmpopts.cmpo_compact
+        ; docgen      = false
+        ; outdirp     = None
+        ; upto        = None
+        ; trace       = trace0 }
+
+      end
+
+    | `Llm llmopts -> begin
+        let name = llmopts.llmo_input in
+
+        begin try
+          let ext = Filename.extension name in
+          ignore (EcLoader.getkind ext : EcLoader.kind)
+        with EcLoader.BadExtension ext ->
+          Format.eprintf "do not know what to do with %s@." ext;
+          exit 1
+        end;
+
+        let lastgoals = llmopts.llmo_lastgoals in
+        let terminal =
+          lazy (T.from_channel ~name ~progress:`Silent ~lastgoals (open_in name))
+        in
+
+        { prvopts     = llmopts.llmo_provers
+        ; input       = Some name
+        ; terminal    = terminal
+        ; interactive = false
+        ; eco         = true
+        ; gccompact   = None
+        ; docgen      = false
+        ; outdirp     = None
+        ; upto        = llmopts.llmo_upto
+        ; trace       = None }
+
+      end
+
+    | `Runtest _ ->
+        (* Eagerly executed *)
+        assert false
+
+    | `DocGen docopts -> begin
+        let name = docopts.doco_input in
+
+        begin try
+          let ext = Filename.extension name in
+          ignore (EcLoader.getkind ext : EcLoader.kind)
+        with EcLoader.BadExtension ext ->
+          Format.eprintf "do not know what to do with %s@." ext;
+          exit 1
+        end;
+
+        let prvoff =  {
+          prvo_maxjobs = None;
+          prvo_timeout = None;
+          prvo_cpufactor = None;
+          prvo_provers = None;
+          prvo_quorum = None;
+          prvo_pragmas = [];
+          prvo_ppwidth = None;
+          prvo_checkall = false;
+          prvo_profile = false;
+          prvo_why3server = None; }
+        in
+
+        let terminal =
+          lazy (T.from_channel ~name (open_in name))
+        in
+
+        { prvopts     = prvoff
+        ; input       = Some name
+        ; terminal    = terminal
+        ; interactive = false
+        ; eco         = true
+        ; gccompact   = None
+        ; docgen      = true
+        ; outdirp     = docopts.doco_outdirp
+        ; upto        = None
+        ; trace       = None }
+      end
+
+  in
+
+  (match state.input with
+   | Some input ->
+      EcCommands.addidir (Filename.dirname input);
+      EcCommands.set_current_path (Filename.dirname input)
+   | None ->
+      let current_path =
+        match relocdir with
+        | None     -> Filename.current_dir_name
+        | Some pwd -> pwd
+      in
+        EcCommands.addidir current_path;
+        EcCommands.set_current_path current_path);
+
+  (* Check if the .eco is up-to-date and exit if so *)
+  (if not state.docgen && state.upto = None then
+    oiter
+      (fun input -> if EcCommands.check_eco input then exit 0)
+      state.input);
+
+  let finalize_input input scope =
+    match input with
+    | Some input ->
+        let nameo = EcEco.get_eco_filename input in
+        let kind  =
+          try  EcLoader.getkind (Filename.extension input)
+          with EcLoader.BadExtension _ -> assert false in
+
+        assert (nameo <> input);
+
+        let eco =
+          let mktrace (trace : State.trace1 list) : EcEco.ecotrace =
+            let mktrace1 (trace1 : State.trace1) : int * EcEco.ecotrace1 =
+              let goals = Option.value ~default:[] trace1.goals in
+              let messages =
+                let for1 (lvl, msg) =
+                  Format.sprintf "%s: %s"
+                    (EcGState.string_of_loglevel lvl)
+                    msg in
+                String.concat "\n" (List.rev_map for1 trace1.messages) in
+              (trace1.position, EcEco.{ goals; messages; })
+            in List.rev_map mktrace1 trace in 
+
+          EcEco.{
+            eco_root    = EcEco.{
+              eco_digest  = Digest.file input;
+              eco_kind    = kind;
+            };
+            eco_depends = EcEco.Mdep.of_list (
+              List.map
+                (fun (x : EcScope.required_info) ->
+                   let ecr = EcEco.{
+                     eco_digest = x.rqd_digest;
+                     eco_kind   = x.rqd_kind;
+                   } in ((x.rqd_namespace, x.rqd_name), (ecr, x.rqd_direct)))
+                (EcScope.Theory.required scope));
+            eco_trace = Option.map mktrace state.trace;
+        } in
+
+        let out = open_out nameo in
+
+        EcUtils.try_finally
+          (fun () ->
+             Format.fprintf
+               (Format.formatter_of_out_channel out) "%a@."
+               EcEco.pp eco)
+          (fun () -> close_out out)
+
+    | None -> ()
+  in
+
+  (* [-tstats]: one line per command, with its location and its time,
+   * then its CPU time, the memory it allocated (in MB), the size and
+   * the peak size of the major heap after it (in MB), and the number of
+   * major collections during it. [tstats ()] starts the measure of a
+   * command, the function it returns records it. *)
+  let tstats : unit -> EcLocation.t -> float option -> unit =
+    match options.o_command with
+    | `Compile { cmpo_tstats = Some out } ->
+        let channel = Format.formatter_of_out_channel (open_out out) in
+        let sample () = (Sys.time (), Gc.quick_stat ()) in
+        let mb (words : float) =
+          words *. float_of_int (Sys.word_size / 8) /. (1024. *. 1024.) in
+        let alloc (gc : Gc.stat) =
+          gc.Gc.minor_words +. gc.Gc.major_words -. gc.Gc.promoted_words in
+
+        fun () ->
+          let (cpu0, gc0) = sample () in
+          fun loc tdelta ->
+            let (cpu1, gc1) = sample () in
+            tdelta |> oiter (fun tdelta ->
+              Format.fprintf channel
+                "%s %f cpu=%f alloc=%.3f heap=%.1f top=%.1f gc=%d\n%!"
+                (EcLocation.tostring_raw ~with_fname:false loc) tdelta
+                (cpu1 -. cpu0)
+                (mb (alloc gc1 -. alloc gc0))
+                (mb (float_of_int gc1.Gc.heap_words))
+                (mb (float_of_int gc1.Gc.top_heap_words))
+                (gc1.Gc.major_collections - gc0.Gc.major_collections))
+
+    | _ -> fun () _ _ -> () in
+
+  (* Instantiate terminal *)
+  let lazy terminal = state.terminal in
+
+  (* Initialize PRNG *)
+  Random.self_init ();
+
+  (* Connect to external Why3 server if requested *)
+  state.prvopts.prvo_why3server |> oiter (fun server ->
+    try
+      Why3.Prove_client.connect_external server
+    with Why3.Prove_client.ConnectionError e ->
+      Format.eprintf "cannot connect to Why3 server `%s': %s" server e;
+      exit 1);
+
+  (* Display Copyright *)
+  if T.interactive terminal then
+    T.notice ~immediate:true `Warning copyright terminal;
+
+  (* Warn about GC-regressed OCaml versions (5.0-5.3) *)
+  warn_ocaml_version terminal;
+
+  (* Check if a location is past the -upto point *)
+  let past_upto (loc : EcLocation.t) =
+    match state.upto with
+    | None -> false
+    | Some (line, col) ->
+        let (sl, sc) = loc.loc_start in
+        sl > line || (sl = line && match col with
+          | None -> true
+          | Some c -> sc >= c) in
+
+  try
+    if T.interactive terminal then Sys.catch_break true;
+
+    (* Interaction loop *)
+    let first = ref `Init in
+    let cmdcounter = ref 0 in
+
+    while true do
+      let terminate = ref false in
+
+      try
+        begin match !first with
+        | `Init | `Restart ->
+            let restart = (!first = `Restart) in
+
+            (* Initialize global scope *)
+            let checkmode = {
+              EcCommands.cm_checkall  = state.prvopts.prvo_checkall;
+              EcCommands.cm_timeout   = odfl 3 (state.prvopts.prvo_timeout);
+              EcCommands.cm_cpufactor = odfl 1 (state.prvopts.prvo_cpufactor);
+              EcCommands.cm_nprovers  = odfl 4 (state.prvopts.prvo_maxjobs);
+              EcCommands.cm_provers   = state.prvopts.prvo_provers;
+              EcCommands.cm_quorum    = state.prvopts.prvo_quorum;
+              EcCommands.cm_profile   = state.prvopts.prvo_profile;
+            } in
+
+            let checkproof = not state.docgen in
+
+            EcCommands.initialize ~restart
+              ~undo:state.interactive
+              ~boot:ldropts.ldro_boot
+              ~checkmode
+              ~checkproof;
+            (try
+               List.iter EcCommands.apply_pragma_option state.prvopts.prvo_pragmas
+             with EcCommands.InvalidPragma x ->
+               EcScope.hierror "invalid pragma: `%s'\n%!" x);
+
+            let notifier (lvl : EcGState.loglevel) (lazy msg) =
+              state.trace <- state.trace |> Option.map (fun trace ->
+                State.Trace.push_message trace (lvl, msg)
+              );
+              T.notice ~immediate:true lvl msg terminal;
+            in
+
+            EcCommands.addnotifier notifier;
+            oiter (fun ppwidth ->
+              let gs = EcEnv.gstate (EcScope.env (EcCommands.current ())) in
+              EcGState.setvalue "PP:width" (`Int ppwidth) gs)
+              state.prvopts.prvo_ppwidth;
+            first := `Loop
+
+        | `Loop -> ()
+        end;
+
+        oiter (T.setwidth terminal)
+          (let gs = EcEnv.gstate (EcScope.env (EcCommands.current ())) in
+           match EcGState.getvalue "PP:width" gs with
+           | Some (`Int i) -> Some i | _ -> None);
+
+        begin
+          match snd_map EcLocation.unloc (T.next terminal) with
+          | (src, EP.P_Prog (commands, locterm)) ->
+              let src = String.strip src in
+              terminate := locterm;
+              List.iter
+                (fun p ->
+                   let loc = p.EP.gl_action.EcLocation.pl_loc in
+
+                   (* -upto: if this command starts past the target, print goals and exit *)
+                   if past_upto loc then begin
+                     T.finalize terminal;
+                     EcCommands.pp_current_goal_or_noproof ~all:true Format.std_formatter;
+                     exit 0
+                   end;
+
+                   let timed = p.EP.gl_debug = Some `Timed in
+                   let break = p.EP.gl_debug = Some `Break in
+                   let ignore_fail = ref false in
+                   let tstats = tstats () in
+
+                     state.trace <- state.trace |> Option.map (fun trace ->
+                      { State.Trace.trace0 with position = loc.loc_echar } :: trace
+                     );
+
+                     try
+                       let tdelta = EcCommands.process ~src ~timed ~break p.EP.gl_action in
+
+                       state.trace <- state.trace |> Option.map (fun trace ->
+                        match trace with
+                        | [] -> assert false
+                        | trace1 :: trace ->
+                          assert (Option.is_none trace1.State.goals);
+                          let goals = EcCommands.pp_all_goals () in
+                          let goals = if List.is_empty goals then None else Some goals in
+                          let trace1 = { trace1 with goals } in
+                          trace1 :: trace
+                       );
+
+                       if p.EP.gl_fail then begin
+                         ignore_fail := true;
+                         raise (EcScope.HiScopeError (None, "this command is expected to fail"))
+                       end;
+                       tstats loc tdelta
+                     with
+                     | EcCommands.Restart ->
+                         raise EcCommands.Restart
+                     | e -> begin
+                       if !ignore_fail || not p.EP.gl_fail then begin
+                         if Printexc.backtrace_status () then begin
+                           if not (T.interactive terminal) then
+                             Printf.fprintf stderr "%t\n%!" Printexc.print_backtrace
+                         end;
+                         raise (EcScope.toperror_of_exn ~gloc:loc e)
+                       end;
+                       p.EP.gl_expect |> oiter (fun expected ->
+                         let actual =
+                           Format.asprintf "%a" EcPException.exn_printer e in
+                         if String.trim actual <> String.trim (EcLocation.unloc expected) then
+                           EcScope.hierror ~loc:(EcLocation.loc expected)
+                             "expect fail: error message mismatch@\n\
+                              --- expected ---@\n\
+                              %s@\n\
+                              --- actual ---@\n\
+                              %s"
+                             (EcLocation.unloc expected) actual);
+                       if T.interactive terminal then begin
+                        let error =
+                          Format.asprintf
+                            "The following error has been ignored:@.@.@%a"
+                            EcPException.exn_printer e in
+                         T.notice ~immediate:true `Info error terminal
+                       end
+                   end)
+                commands
+
+          | _, EP.P_DocComment doc ->
+             EcCommands.doc_comment doc
+
+          | _, EP.P_Undo i ->
+              EcCommands.undo i
+          | _, EP.P_Exit ->
+              terminate := true
+        end;
+
+        T.finish `ST_Ok terminal;
+
+        state.gccompact |> Option.iter (fun i ->
+          incr cmdcounter;
+          if i = !cmdcounter then begin
+            cmdcounter := 0;
+            Gc.compact ()
+          end
+        );
+
+        if !terminate then begin
+            T.finalize terminal;
+            if not state.eco then
+              finalize_input state.input (EcCommands.current ());
+            if state.docgen then
+              EcDoc.generate_html ?outdirp:state.outdirp state.input (EcCommands.current ());
+            exit 0
+          end;
+      with
+      | EcCommands.Restart ->
+          first := `Restart
+
+      | e -> begin
+          T.finish
+            (`ST_Failure (EcScope.toperror_of_exn e))
+            terminal;
+          if (!first = `Init) || not (T.interactive terminal) then
+            exit 1
+        end
+    done
+  with e ->
+    (try T.finalize terminal with _ -> ());
+    raise e
+
+(* -------------------------------------------------------------------- *)
+let () = main ()

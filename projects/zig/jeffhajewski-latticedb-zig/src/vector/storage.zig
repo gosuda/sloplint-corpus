@@ -1,0 +1,1571 @@
+//! Vector Storage for HNSW index.
+//!
+//! Stores vectors in dedicated pages separate from the HNSW graph structure.
+//! This separation improves cache efficiency during distance calculations.
+//!
+//! Page layout:
+//!   - Header (24 bytes): dimensions, vector_count, bytes_per_vector, next_page
+//!   - Inline vector data: [vector_id: u64][f32; dimensions] × vector_count
+//!   - Large vector data: [vector_id: u64][first_overflow_page: u32][reserved: u32]
+//!     × vector_count, with f32 payloads stored in linked overflow pages.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const lattice = @import("lattice");
+
+const Allocator = std.mem.Allocator;
+
+const types = lattice.core.types;
+const page = lattice.storage.page;
+const buffer_pool = lattice.storage.buffer_pool;
+const locking = lattice.concurrency.locking;
+
+const PageId = types.PageId;
+const NULL_PAGE = types.NULL_PAGE;
+const PageHeader = page.PageHeader;
+const PageType = page.PageType;
+const BufferPool = buffer_pool.BufferPool;
+const BufferFrame = buffer_pool.BufferFrame;
+const LatchMode = locking.LatchMode;
+/// The part of a page this code lays out, which is not the database's page
+/// size. Databases can use pages of 4096 to 65535 bytes; these pages use
+/// their first 4096 bytes whatever the page size and leave the rest unused.
+/// That is the layout files are written with, so it is a format constant:
+/// sizing the layout from the real page size would misread every page an
+/// existing large-page database already holds.
+const PAGE_SIZE: usize = 4096;
+
+/// Vector storage errors
+pub const VectorStorageError = error{
+    /// Vector not found
+    NotFound,
+    /// Dimension mismatch
+    DimensionMismatch,
+    /// Vector too large for page
+    VectorTooLarge,
+    /// Vector dimension count is outside the supported range
+    InvalidDimensions,
+    /// Storage is full
+    StorageFull,
+    /// I/O error
+    IoError,
+    /// Persisted vector pages are structurally invalid
+    Corruption,
+    /// Out of memory
+    OutOfMemory,
+    /// Buffer pool error
+    BufferPoolError,
+};
+
+/// Location of a vector in storage
+pub const VectorLocation = struct {
+    page_id: PageId,
+    slot_index: u16,
+};
+
+/// Vector page header (after base PageHeader)
+pub const VectorPageHeader = struct {
+    /// Vector dimensions
+    dimensions: u16,
+    /// Number of vectors currently on this page
+    vector_count: u16,
+    /// Bytes per vector page record
+    bytes_per_vector: u32,
+    /// Next page in chain (0 if none)
+    next_page: PageId,
+    /// Reserved for future use
+    _reserved: u32,
+
+    pub const SIZE: usize = 16;
+    pub const OFFSET: usize = @sizeOf(PageHeader);
+
+    pub fn read(buf: []const u8) VectorPageHeader {
+        const data = buf[OFFSET..][0..SIZE];
+        return VectorPageHeader{
+            .dimensions = std.mem.readInt(u16, data[0..2], .little),
+            .vector_count = std.mem.readInt(u16, data[2..4], .little),
+            .bytes_per_vector = std.mem.readInt(u32, data[4..8], .little),
+            .next_page = std.mem.readInt(u32, data[8..12], .little),
+            ._reserved = std.mem.readInt(u32, data[12..16], .little),
+        };
+    }
+
+    pub fn write(self: VectorPageHeader, buf: []u8) void {
+        const data = buf[OFFSET..][0..SIZE];
+        std.mem.writeInt(u16, data[0..2], self.dimensions, .little);
+        std.mem.writeInt(u16, data[2..4], self.vector_count, .little);
+        std.mem.writeInt(u32, data[4..8], self.bytes_per_vector, .little);
+        std.mem.writeInt(u32, data[8..12], self.next_page, .little);
+        std.mem.writeInt(u32, data[12..16], self._reserved, .little);
+    }
+};
+
+/// Offset where vector data starts
+const VECTOR_DATA_OFFSET: usize = @sizeOf(PageHeader) + VectorPageHeader.SIZE;
+const INLINE_VECTOR_ID_SIZE: usize = 8;
+const OVERFLOW_HEAD_RECORD_SIZE: u32 = 16;
+const OVERFLOW_LAYOUT_MAGIC: u32 = 0x564F_4631; // "VOF1"
+const DELETED_VECTOR_ID: u64 = 0;
+
+/// Vector payload overflow page header (after base PageHeader)
+const VectorOverflowPageHeader = struct {
+    /// Next overflow page in this vector's payload chain
+    next_page: PageId,
+    /// Number of data bytes used in this page
+    bytes_used: u32,
+
+    pub const SIZE: usize = 8;
+    pub const OFFSET: usize = @sizeOf(PageHeader);
+
+    pub fn read(buf: []const u8) VectorOverflowPageHeader {
+        const data = buf[OFFSET..][0..SIZE];
+        return .{
+            .next_page = std.mem.readInt(u32, data[0..4], .little),
+            .bytes_used = std.mem.readInt(u32, data[4..8], .little),
+        };
+    }
+
+    pub fn write(self: VectorOverflowPageHeader, buf: []u8) void {
+        const data = buf[OFFSET..][0..SIZE];
+        std.mem.writeInt(u32, data[0..4], self.next_page, .little);
+        std.mem.writeInt(u32, data[4..8], self.bytes_used, .little);
+    }
+};
+
+const OVERFLOW_DATA_OFFSET: usize = @sizeOf(PageHeader) + VectorOverflowPageHeader.SIZE;
+const OVERFLOW_DATA_CAPACITY: usize = PAGE_SIZE - OVERFLOW_DATA_OFFSET;
+const OVERFLOW_FLOATS_PER_PAGE: usize = OVERFLOW_DATA_CAPACITY / @sizeOf(f32);
+
+pub const VectorLayout = enum {
+    inline_data,
+    overflow,
+};
+
+/// Vector storage manager
+pub const VectorStorage = struct {
+    allocator: Allocator,
+    bp: *BufferPool,
+    dimensions: u16,
+    bytes_per_vector: u32,
+    vectors_per_page: u16,
+    first_page: PageId,
+    last_page: PageId,
+    layout: VectorLayout,
+
+    /// Deleted records that a store can reuse, so a store does not have to
+    /// walk the page chain looking for one. Filled by one walk the first time
+    /// a store needs it, then kept up to date by `delete`.
+    free_slots: std.ArrayListUnmanaged(VectorLocation) = .empty,
+    free_slots_known: bool = false,
+
+    /// Buffers that borrowed overflow vectors are copied into, reused from
+    /// one borrow to the next. Allocated on the first overflow borrow.
+    scratch: ?*ScratchPool = null,
+
+    const Self = @This();
+
+    /// The most overflow vectors borrowed at once. The graph code holds at
+    /// most a batch of 64 neighbours, or a node, a candidate and 64 selected
+    /// neighbours; a borrow past this falls back to allocating.
+    const SCRATCH_SLOTS = 160;
+
+    pub const ScratchPool = struct {
+        buffers: [SCRATCH_SLOTS]?[]f32 = @splat(null),
+        in_use: std.StaticBitSet(SCRATCH_SLOTS) = .initEmpty(),
+
+        fn acquire(pool: *ScratchPool, allocator: Allocator, dimensions: usize) ?u8 {
+            var unused = pool.in_use.complement().iterator(.{});
+            const slot = unused.next() orelse return null;
+            if (pool.buffers[slot] == null) {
+                pool.buffers[slot] = allocator.alloc(f32, dimensions) catch return null;
+            }
+            pool.in_use.set(slot);
+            return @intCast(slot);
+        }
+
+        fn release(pool: *ScratchPool, slot: u8) void {
+            pool.in_use.unset(slot);
+        }
+
+        fn deinit(pool: *ScratchPool, allocator: Allocator) void {
+            for (pool.buffers) |buffer| if (buffer) |b| allocator.free(b);
+        }
+    };
+
+    fn validateDimensions(dimensions: u16) VectorStorageError!void {
+        types.validateVectorDimensions(dimensions) catch return VectorStorageError.InvalidDimensions;
+    }
+
+    fn layoutForDimensions(dimensions: u16) VectorLayout {
+        const inline_bytes = inlineBytesPerVector(dimensions);
+        return if (inline_bytes <= inlinePageCapacity()) .inline_data else .overflow;
+    }
+
+    fn inlinePageCapacity() usize {
+        return PAGE_SIZE - VECTOR_DATA_OFFSET;
+    }
+
+    fn inlineBytesPerVector(dimensions: u16) u32 {
+        return @as(u32, INLINE_VECTOR_ID_SIZE) + @as(u32, dimensions) * @as(u32, @sizeOf(f32));
+    }
+
+    fn bytesPerRecord(dimensions: u16, layout: VectorLayout) u32 {
+        return switch (layout) {
+            .inline_data => inlineBytesPerVector(dimensions),
+            .overflow => OVERFLOW_HEAD_RECORD_SIZE,
+        };
+    }
+
+    fn layoutMagic(layout: VectorLayout) u32 {
+        return switch (layout) {
+            .inline_data => 0,
+            .overflow => OVERFLOW_LAYOUT_MAGIC,
+        };
+    }
+
+    fn layoutFromHeader(vph: VectorPageHeader) VectorStorageError!VectorLayout {
+        return switch (vph._reserved) {
+            0 => .inline_data,
+            OVERFLOW_LAYOUT_MAGIC => .overflow,
+            else => VectorStorageError.Corruption,
+        };
+    }
+
+    fn initPageHeader(frame: *BufferFrame, page_type: PageType) void {
+        frame.data[0] = @intFromEnum(page_type);
+        frame.data[1] = 0; // flags
+        std.mem.writeInt(u16, frame.data[2..4], 0, .little); // reserved
+        std.mem.writeInt(u32, frame.data[4..8], 0, .little); // checksum
+    }
+
+    fn writeVectorPageHeader(frame: *BufferFrame, dimensions: u16, bytes_per_vector: u32, layout: VectorLayout) void {
+        initPageHeader(frame, .vector_data);
+        const vph = VectorPageHeader{
+            .dimensions = dimensions,
+            .vector_count = 0,
+            .bytes_per_vector = bytes_per_vector,
+            .next_page = NULL_PAGE,
+            ._reserved = layoutMagic(layout),
+        };
+        vph.write(frame.data);
+    }
+
+    fn validatePageHeader(self: *const Self, vph: VectorPageHeader) VectorStorageError!void {
+        if (vph.dimensions != self.dimensions) return VectorStorageError.DimensionMismatch;
+        const layout = try layoutFromHeader(vph);
+        if (layout != self.layout) return VectorStorageError.DimensionMismatch;
+        if (vph.bytes_per_vector != self.bytes_per_vector) return VectorStorageError.DimensionMismatch;
+        if (vph.vector_count > self.vectors_per_page) return VectorStorageError.Corruption;
+    }
+
+    fn readVectorPageHeader(self: *const Self, frame: *const BufferFrame) VectorStorageError!VectorPageHeader {
+        if (frame.data[0] != @intFromEnum(PageType.vector_data)) return VectorStorageError.Corruption;
+        const vph = VectorPageHeader.read(frame.data);
+        try self.validatePageHeader(vph);
+        if (vph.next_page != NULL_PAGE and !self.bp.pm.isValidPage(vph.next_page)) {
+            return VectorStorageError.Corruption;
+        }
+        return vph;
+    }
+
+    fn validatePageId(self: *const Self, page_id: PageId) VectorStorageError!void {
+        if (!self.bp.pm.isValidPage(page_id)) return VectorStorageError.Corruption;
+    }
+
+    pub fn usesOverflowPages(self: *const Self) bool {
+        return self.layout == .overflow;
+    }
+
+    pub fn overflowPagesPerVector(self: *const Self) u64 {
+        if (!self.usesOverflowPages()) return 0;
+        const floats_per_page: u64 = OVERFLOW_FLOATS_PER_PAGE;
+        return (@as(u64, self.dimensions) + floats_per_page - 1) / floats_per_page;
+    }
+
+    /// Initialize vector storage
+    pub fn init(allocator: Allocator, bp: *BufferPool, dimensions: u16) !Self {
+        try validateDimensions(dimensions);
+
+        const layout = layoutForDimensions(dimensions);
+        const bytes_per_vector = bytesPerRecord(dimensions, layout);
+        const vectors_per_page: u16 = @intCast(inlinePageCapacity() / bytes_per_vector);
+
+        // Allocate first page
+        const first_page = bp.pm.allocatePage() catch return VectorStorageError.IoError;
+
+        // Initialize first page
+        const frame = bp.fetchPage(first_page, .exclusive) catch return VectorStorageError.BufferPoolError;
+
+        writeVectorPageHeader(frame, dimensions, bytes_per_vector, layout);
+        bp.unpinPage(frame, true);
+
+        return Self{
+            .allocator = allocator,
+            .bp = bp,
+            .dimensions = dimensions,
+            .bytes_per_vector = bytes_per_vector,
+            .vectors_per_page = vectors_per_page,
+            .first_page = first_page,
+            .last_page = first_page,
+            .layout = layout,
+        };
+    }
+
+    /// Release the in-memory free-slot list. The storage stays usable; the
+    /// list is rebuilt from the pages if it is needed again.
+    pub fn deinit(self: *Self) void {
+        self.free_slots.deinit(self.allocator);
+        self.free_slots = .empty;
+        self.free_slots_known = false;
+        if (self.scratch) |pool| {
+            pool.deinit(self.allocator);
+            self.allocator.destroy(pool);
+            self.scratch = null;
+        }
+    }
+
+    /// Open existing vector storage from a known first page
+    pub fn open(allocator: Allocator, bp: *BufferPool, first_page: PageId, dimensions: u16) !Self {
+        try validateDimensions(dimensions);
+        if (!bp.pm.isValidPage(first_page)) return VectorStorageError.Corruption;
+
+        const expected_layout = layoutForDimensions(dimensions);
+        const bytes_per_vector = bytesPerRecord(dimensions, expected_layout);
+        const vectors_per_page: u16 = @intCast(inlinePageCapacity() / bytes_per_vector);
+
+        var storage = Self{
+            .allocator = allocator,
+            .bp = bp,
+            .dimensions = dimensions,
+            .bytes_per_vector = bytes_per_vector,
+            .vectors_per_page = vectors_per_page,
+            .first_page = first_page,
+            .last_page = first_page,
+            .layout = expected_layout,
+        };
+
+        // Validate the page chain and find its tail. A valid chain cannot visit
+        // more pages than the database file contains, which also catches cycles.
+        var last_page = first_page;
+        var current_page = first_page;
+        var visited: u32 = 0;
+        const page_count = bp.pm.pageCount();
+        while (current_page != NULL_PAGE) {
+            if (visited >= page_count) return VectorStorageError.Corruption;
+            visited += 1;
+            const frame = bp.fetchPage(current_page, .shared) catch return VectorStorageError.BufferPoolError;
+            const vph = storage.readVectorPageHeader(frame) catch |err| {
+                bp.unpinPage(frame, false);
+                return err;
+            };
+            last_page = current_page;
+            current_page = vph.next_page;
+            bp.unpinPage(frame, false);
+        }
+
+        storage.last_page = last_page;
+        return storage;
+    }
+
+    /// Store a vector and return its location
+    pub fn store(self: *Self, vector_id: u64, vector: []const f32) VectorStorageError!VectorLocation {
+        if (vector_id == DELETED_VECTOR_ID or vector.len != self.dimensions) {
+            return VectorStorageError.DimensionMismatch;
+        }
+
+        if (!self.free_slots_known) try self.collectFreeSlots();
+        while (self.free_slots.pop()) |loc| {
+            // Reuse a listed record only if it is still free.
+            const reused = self.writeAtLocation(loc, vector_id, vector, .only_if_free) catch |err| {
+                self.free_slots.appendAssumeCapacity(loc);
+                return err;
+            };
+            if (reused) return loc;
+        }
+
+        return switch (self.layout) {
+            .inline_data => self.storeInline(vector_id, vector),
+            .overflow => self.storeOverflow(vector_id, vector),
+        };
+    }
+
+    /// Walk the page chain once and list every deleted record, first in chain
+    /// order at the top so stores fill the chain from the front.
+    fn collectFreeSlots(self: *Self) VectorStorageError!void {
+        self.free_slots.clearRetainingCapacity();
+        var current_page = self.first_page;
+        while (current_page != NULL_PAGE) {
+            const frame = self.bp.fetchPage(current_page, .shared) catch return VectorStorageError.BufferPoolError;
+            defer self.bp.unpinPage(frame, false);
+            const vph = try self.readVectorPageHeader(frame);
+
+            var slot: u16 = 0;
+            while (slot < vph.vector_count) : (slot += 1) {
+                const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * self.bytes_per_vector;
+                const vector_id = std.mem.readInt(u64, frame.data[offset..][0..8], .little);
+                if (vector_id == DELETED_VECTOR_ID) {
+                    self.free_slots.append(self.allocator, .{ .page_id = current_page, .slot_index = slot }) catch
+                        return VectorStorageError.OutOfMemory;
+                }
+            }
+            current_page = vph.next_page;
+        }
+        std.mem.reverse(VectorLocation, self.free_slots.items);
+        self.free_slots_known = true;
+    }
+
+    /// Replace an existing vector without allocating a new storage record.
+    pub fn update(
+        self: *Self,
+        loc: VectorLocation,
+        vector_id: u64,
+        vector: []const f32,
+    ) VectorStorageError!void {
+        if (vector_id == DELETED_VECTOR_ID or vector.len != self.dimensions) {
+            return VectorStorageError.DimensionMismatch;
+        }
+        const stored_id = try self.getVectorId(loc);
+        if (stored_id != vector_id) return VectorStorageError.NotFound;
+        _ = try self.writeAtLocation(loc, vector_id, vector, .any);
+    }
+
+    /// Mark a stored vector record reusable by a future insertion.
+    pub fn delete(self: *Self, loc: VectorLocation, vector_id: u64) VectorStorageError!void {
+        const frame = self.bp.fetchPage(loc.page_id, .exclusive) catch return VectorStorageError.BufferPoolError;
+        const vph = self.readVectorPageHeader(frame) catch |err| {
+            self.bp.unpinPage(frame, false);
+            return err;
+        };
+        if (loc.slot_index >= vph.vector_count) {
+            self.bp.unpinPage(frame, false);
+            return VectorStorageError.NotFound;
+        }
+
+        const offset = VECTOR_DATA_OFFSET + @as(usize, loc.slot_index) * self.bytes_per_vector;
+        const stored_id = std.mem.readInt(u64, frame.data[offset..][0..8], .little);
+        if (stored_id != vector_id) {
+            self.bp.unpinPage(frame, false);
+            return VectorStorageError.NotFound;
+        }
+        std.mem.writeInt(u64, frame.data[offset..][0..8], DELETED_VECTOR_ID, .little);
+        self.bp.unpinPage(frame, true);
+
+        if (self.free_slots_known) {
+            self.free_slots.append(self.allocator, loc) catch {
+                // The record is deleted either way; the next store that
+                // needs a free record walks the chain to find it.
+                self.free_slots.clearRetainingCapacity();
+                self.free_slots_known = false;
+            };
+        }
+    }
+
+    const WriteMode = enum { any, only_if_free };
+
+    /// Write a record in place. With `.only_if_free` the record must be
+    /// deleted, and false is returned without writing if it is not.
+    fn writeAtLocation(
+        self: *Self,
+        loc: VectorLocation,
+        vector_id: u64,
+        vector: []const f32,
+        mode: WriteMode,
+    ) VectorStorageError!bool {
+        const frame = self.bp.fetchPage(loc.page_id, .exclusive) catch return VectorStorageError.BufferPoolError;
+        const vph = self.readVectorPageHeader(frame) catch |err| {
+            self.bp.unpinPage(frame, false);
+            return err;
+        };
+        if (loc.slot_index >= vph.vector_count) {
+            self.bp.unpinPage(frame, false);
+            return VectorStorageError.NotFound;
+        }
+
+        const offset = VECTOR_DATA_OFFSET + @as(usize, loc.slot_index) * self.bytes_per_vector;
+        if (mode == .only_if_free and
+            std.mem.readInt(u64, frame.data[offset..][0..8], .little) != DELETED_VECTOR_ID)
+        {
+            self.bp.unpinPage(frame, false);
+            return false;
+        }
+        switch (self.layout) {
+            .inline_data => {
+                const float_offset = offset + INLINE_VECTOR_ID_SIZE;
+                for (vector, 0..) |val, i| {
+                    const byte_offset = float_offset + i * @sizeOf(f32);
+                    std.mem.writeInt(u32, frame.data[byte_offset..][0..4], @bitCast(val), .little);
+                }
+            },
+            .overflow => {
+                const first_overflow = std.mem.readInt(u32, frame.data[offset + 8 ..][0..4], .little);
+                self.writeOverflowChainAt(first_overflow, vector) catch |err| {
+                    self.bp.unpinPage(frame, false);
+                    return err;
+                };
+            },
+        }
+        std.mem.writeInt(u64, frame.data[offset..][0..8], vector_id, .little);
+        self.bp.unpinPage(frame, true);
+        return true;
+    }
+
+    fn storeInline(self: *Self, vector_id: u64, vector: []const f32) VectorStorageError!VectorLocation {
+        std.debug.assert(self.layout == .inline_data);
+
+        // Start from last known page (avoids O(n) chain walk)
+        var current_page = self.last_page;
+        var frame = self.bp.fetchPage(current_page, .exclusive) catch return VectorStorageError.BufferPoolError;
+
+        while (true) {
+            var vph = self.readVectorPageHeader(frame) catch |err| {
+                self.bp.unpinPage(frame, false);
+                return err;
+            };
+
+            if (vph.vector_count < self.vectors_per_page) {
+                // Found space - write vector here
+                const slot = vph.vector_count;
+                const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * self.bytes_per_vector;
+
+                // Write vector_id
+                std.mem.writeInt(u64, frame.data[offset..][0..8], vector_id, .little);
+
+                // Write vector data
+                const float_offset = offset + 8;
+                for (vector, 0..) |val, i| {
+                    const byte_offset = float_offset + i * 4;
+                    std.mem.writeInt(u32, frame.data[byte_offset..][0..4], @bitCast(val), .little);
+                }
+
+                // Update count
+                vph.vector_count = slot + 1;
+                vph.write(frame.data);
+
+                self.bp.unpinPage(frame, true);
+
+                return VectorLocation{
+                    .page_id = current_page,
+                    .slot_index = slot,
+                };
+            }
+
+            // Page is full, check next page
+            if (vph.next_page != NULL_PAGE) {
+                const next_page = vph.next_page;
+                self.bp.unpinPage(frame, false);
+                current_page = next_page;
+                frame = self.bp.fetchPage(current_page, .exclusive) catch return VectorStorageError.BufferPoolError;
+            } else {
+                // Allocate new page
+                const new_page = self.bp.pm.allocatePage() catch {
+                    self.bp.unpinPage(frame, false);
+                    return VectorStorageError.IoError;
+                };
+
+                // Link to new page
+                vph.next_page = new_page;
+                vph.write(frame.data);
+                self.bp.unpinPage(frame, true);
+
+                // Initialize new page
+                frame = self.bp.fetchPage(new_page, .exclusive) catch return VectorStorageError.BufferPoolError;
+
+                writeVectorPageHeader(frame, self.dimensions, self.bytes_per_vector, self.layout);
+
+                current_page = new_page;
+                self.last_page = new_page;
+                // Loop will find space on next iteration
+            }
+        }
+    }
+
+    fn storeOverflow(self: *Self, vector_id: u64, vector: []const f32) VectorStorageError!VectorLocation {
+        std.debug.assert(self.layout == .overflow);
+
+        var current_page = self.last_page;
+        var frame = self.bp.fetchPage(current_page, .exclusive) catch return VectorStorageError.BufferPoolError;
+
+        while (true) {
+            var vph = self.readVectorPageHeader(frame) catch |err| {
+                self.bp.unpinPage(frame, false);
+                return err;
+            };
+
+            if (vph.vector_count < self.vectors_per_page) {
+                const slot = vph.vector_count;
+                const first_overflow = self.writeOverflowChain(vector) catch |err| {
+                    self.bp.unpinPage(frame, false);
+                    return err;
+                };
+
+                const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * self.bytes_per_vector;
+                std.mem.writeInt(u64, frame.data[offset..][0..8], vector_id, .little);
+                std.mem.writeInt(u32, frame.data[offset + 8 ..][0..4], first_overflow, .little);
+                std.mem.writeInt(u32, frame.data[offset + 12 ..][0..4], 0, .little);
+
+                vph.vector_count = slot + 1;
+                vph.write(frame.data);
+
+                self.bp.unpinPage(frame, true);
+                return .{
+                    .page_id = current_page,
+                    .slot_index = slot,
+                };
+            }
+
+            if (vph.next_page != NULL_PAGE) {
+                const next_page = vph.next_page;
+                self.bp.unpinPage(frame, false);
+                current_page = next_page;
+                frame = self.bp.fetchPage(current_page, .exclusive) catch return VectorStorageError.BufferPoolError;
+            } else {
+                const new_page = self.bp.pm.allocatePage() catch {
+                    self.bp.unpinPage(frame, false);
+                    return VectorStorageError.IoError;
+                };
+
+                vph.next_page = new_page;
+                vph.write(frame.data);
+                self.bp.unpinPage(frame, true);
+
+                frame = self.bp.fetchPage(new_page, .exclusive) catch return VectorStorageError.BufferPoolError;
+                writeVectorPageHeader(frame, self.dimensions, self.bytes_per_vector, self.layout);
+
+                current_page = new_page;
+                self.last_page = new_page;
+            }
+        }
+    }
+
+    fn writeOverflowChain(self: *Self, vector: []const f32) VectorStorageError!PageId {
+        var first_page: PageId = NULL_PAGE;
+        var previous_frame: ?*BufferFrame = null;
+        errdefer if (previous_frame) |frame| self.bp.unpinPage(frame, false);
+
+        var vector_offset: usize = 0;
+        while (vector_offset < vector.len) {
+            const page_id = self.bp.pm.allocatePage() catch return VectorStorageError.IoError;
+            const frame = self.bp.fetchPage(page_id, .exclusive) catch return VectorStorageError.BufferPoolError;
+
+            if (first_page == NULL_PAGE) {
+                first_page = page_id;
+            }
+
+            if (previous_frame) |prev| {
+                var prev_header = VectorOverflowPageHeader.read(prev.data);
+                prev_header.next_page = page_id;
+                prev_header.write(prev.data);
+                self.bp.unpinPage(prev, true);
+                previous_frame = null;
+            }
+
+            initPageHeader(frame, .overflow);
+
+            const floats_this_page: usize = @min(OVERFLOW_FLOATS_PER_PAGE, vector.len - vector_offset);
+            const bytes_used = @as(u32, @intCast(floats_this_page)) * @as(u32, @sizeOf(f32));
+            const header = VectorOverflowPageHeader{
+                .next_page = NULL_PAGE,
+                .bytes_used = bytes_used,
+            };
+            header.write(frame.data);
+
+            for (vector[vector_offset..][0..floats_this_page], 0..) |val, i| {
+                const byte_offset = OVERFLOW_DATA_OFFSET + i * @sizeOf(f32);
+                std.mem.writeInt(u32, frame.data[byte_offset..][0..4], @bitCast(val), .little);
+            }
+
+            previous_frame = frame;
+            vector_offset += floats_this_page;
+        }
+
+        if (previous_frame) |frame| {
+            self.bp.unpinPage(frame, true);
+        }
+
+        return first_page;
+    }
+
+    fn writeOverflowChainAt(self: *Self, first_page: PageId, vector: []const f32) VectorStorageError!void {
+        if (first_page == NULL_PAGE) return VectorStorageError.Corruption;
+
+        var current_page = first_page;
+        var vector_offset: usize = 0;
+        while (vector_offset < vector.len) {
+            if (current_page == NULL_PAGE) return VectorStorageError.Corruption;
+            try self.validatePageId(current_page);
+            const frame = self.bp.fetchPage(current_page, .exclusive) catch return VectorStorageError.BufferPoolError;
+            if (frame.data[0] != @intFromEnum(PageType.overflow)) {
+                self.bp.unpinPage(frame, false);
+                return VectorStorageError.Corruption;
+            }
+            const old_header = VectorOverflowPageHeader.read(frame.data);
+            if (old_header.next_page != NULL_PAGE and !self.bp.pm.isValidPage(old_header.next_page)) {
+                self.bp.unpinPage(frame, false);
+                return VectorStorageError.Corruption;
+            }
+            const floats_this_page = @min(OVERFLOW_FLOATS_PER_PAGE, vector.len - vector_offset);
+            const bytes_used = @as(u32, @intCast(floats_this_page)) * @as(u32, @sizeOf(f32));
+
+            initPageHeader(frame, .overflow);
+            const header = VectorOverflowPageHeader{
+                .next_page = old_header.next_page,
+                .bytes_used = bytes_used,
+            };
+            header.write(frame.data);
+            for (vector[vector_offset..][0..floats_this_page], 0..) |val, i| {
+                const byte_offset = OVERFLOW_DATA_OFFSET + i * @sizeOf(f32);
+                std.mem.writeInt(u32, frame.data[byte_offset..][0..4], @bitCast(val), .little);
+            }
+
+            vector_offset += floats_this_page;
+            current_page = old_header.next_page;
+            self.bp.unpinPage(frame, true);
+        }
+        if (current_page != NULL_PAGE) return VectorStorageError.Corruption;
+    }
+
+    /// Get a vector by location
+    pub fn getByLocation(self: *Self, loc: VectorLocation) VectorStorageError![]f32 {
+        const frame = self.bp.fetchPage(loc.page_id, .shared) catch return VectorStorageError.BufferPoolError;
+        defer self.bp.unpinPage(frame, false);
+
+        const vph = try self.readVectorPageHeader(frame);
+
+        if (loc.slot_index >= vph.vector_count) {
+            return VectorStorageError.NotFound;
+        }
+
+        const result = self.allocator.alloc(f32, self.dimensions) catch return VectorStorageError.OutOfMemory;
+        errdefer self.allocator.free(result);
+
+        try self.readVectorFromHeadFrame(frame, loc.slot_index, result);
+        return result;
+    }
+
+    fn readVectorFromHeadFrame(
+        self: *Self,
+        frame: *BufferFrame,
+        slot_index: u16,
+        result: []f32,
+    ) VectorStorageError!void {
+        std.debug.assert(result.len == self.dimensions);
+
+        const offset = VECTOR_DATA_OFFSET + @as(usize, slot_index) * self.bytes_per_vector;
+        if (std.mem.readInt(u64, frame.data[offset..][0..8], .little) == DELETED_VECTOR_ID) {
+            return VectorStorageError.NotFound;
+        }
+
+        switch (self.layout) {
+            .inline_data => {
+                const float_offset = offset + INLINE_VECTOR_ID_SIZE;
+                readFloats(result, frame.data[float_offset..][0 .. result.len * @sizeOf(f32)]);
+            },
+            .overflow => {
+                const first_overflow = std.mem.readInt(u32, frame.data[offset + 8 ..][0..4], .little);
+                try self.readOverflowChain(first_overflow, result);
+            },
+        }
+    }
+
+    /// Copy little-endian f32s out of page bytes.
+    fn readFloats(out: []f32, bytes: []const u8) void {
+        std.debug.assert(bytes.len == out.len * @sizeOf(f32));
+        if (comptime builtin.cpu.arch.endian() == .little) {
+            @memcpy(std.mem.sliceAsBytes(out), bytes);
+        } else {
+            for (out, 0..) |*value, i| {
+                value.* = @bitCast(std.mem.readInt(u32, bytes[i * 4 ..][0..4], .little));
+            }
+        }
+    }
+
+    fn readOverflowChain(self: *Self, first_page: PageId, result: []f32) VectorStorageError!void {
+        if (first_page == NULL_PAGE) return VectorStorageError.Corruption;
+
+        var current_page = first_page;
+        var vector_offset: usize = 0;
+
+        while (current_page != NULL_PAGE and vector_offset < result.len) {
+            try self.validatePageId(current_page);
+            const frame = self.bp.fetchPage(current_page, .shared) catch return VectorStorageError.BufferPoolError;
+            if (frame.data[0] != @intFromEnum(PageType.overflow)) {
+                self.bp.unpinPage(frame, false);
+                return VectorStorageError.Corruption;
+            }
+            const oph = VectorOverflowPageHeader.read(frame.data);
+
+            if (oph.bytes_used > OVERFLOW_DATA_CAPACITY or oph.bytes_used % @sizeOf(f32) != 0) {
+                self.bp.unpinPage(frame, false);
+                return VectorStorageError.Corruption;
+            }
+
+            const expected_floats = @min(OVERFLOW_FLOATS_PER_PAGE, result.len - vector_offset);
+            const expected_bytes = @as(u32, @intCast(expected_floats)) * @as(u32, @sizeOf(f32));
+            if (oph.bytes_used != expected_bytes) {
+                self.bp.unpinPage(frame, false);
+                return VectorStorageError.Corruption;
+            }
+            if (oph.next_page != NULL_PAGE and !self.bp.pm.isValidPage(oph.next_page)) {
+                self.bp.unpinPage(frame, false);
+                return VectorStorageError.Corruption;
+            }
+            const floats_in_page: usize = expected_floats;
+            readFloats(
+                result[vector_offset..][0..floats_in_page],
+                frame.data[OVERFLOW_DATA_OFFSET..][0 .. floats_in_page * @sizeOf(f32)],
+            );
+
+            vector_offset += floats_in_page;
+            current_page = oph.next_page;
+            self.bp.unpinPage(frame, false);
+        }
+
+        if (vector_offset != result.len or current_page != NULL_PAGE) {
+            return VectorStorageError.Corruption;
+        }
+    }
+
+    /// A borrowed vector that points directly into a pinned page buffer.
+    /// Caller must call release() when done to unpin the page.
+    pub const BorrowedVector = struct {
+        data: []const f32,
+        frame: ?*BufferFrame = null,
+        bp: ?*BufferPool = null,
+        owned_data: ?[]f32 = null,
+        allocator: ?Allocator = null,
+        scratch: ?*ScratchPool = null,
+        scratch_slot: u8 = 0,
+
+        pub fn release(self: BorrowedVector) void {
+            if (self.frame) |frame| {
+                self.bp.?.unpinPage(frame, false);
+            }
+            if (self.owned_data) |owned| {
+                self.allocator.?.free(owned);
+            }
+            if (self.scratch) |pool| {
+                pool.release(self.scratch_slot);
+            }
+        }
+    };
+
+    /// Borrow a vector by location, returning a zero-copy view into page data.
+    /// The page stays pinned until the caller calls release() on the result.
+    /// Only valid on little-endian architectures (comptime checked).
+    pub fn borrowByLocation(self: *Self, loc: VectorLocation) VectorStorageError!BorrowedVector {
+        comptime std.debug.assert(builtin.cpu.arch.endian() == .little);
+        const frame = self.bp.fetchPage(loc.page_id, .shared) catch return VectorStorageError.BufferPoolError;
+        // No defer unpin — caller must release
+
+        const vph = self.readVectorPageHeader(frame) catch |err| {
+            self.bp.unpinPage(frame, false);
+            return err;
+        };
+
+        if (loc.slot_index >= vph.vector_count) {
+            self.bp.unpinPage(frame, false);
+            return VectorStorageError.NotFound;
+        }
+
+        switch (self.layout) {
+            .inline_data => {
+                const float_offset = VECTOR_DATA_OFFSET + @as(usize, loc.slot_index) * self.bytes_per_vector + INLINE_VECTOR_ID_SIZE;
+                const f32_ptr: [*]const f32 = @ptrCast(@alignCast(frame.data[float_offset..].ptr));
+                return BorrowedVector{
+                    .data = f32_ptr[0..self.dimensions],
+                    .frame = frame,
+                    .bp = self.bp,
+                };
+            },
+            .overflow => {
+                // The payload spans pages, so it is copied out: into a reused
+                // scratch buffer, or a fresh allocation if all are taken.
+                defer self.bp.unpinPage(frame, false);
+                var borrowed = BorrowedVector{ .data = &.{} };
+                const buffer = blk: {
+                    if (self.scratchPool()) |pool| {
+                        if (pool.acquire(self.allocator, self.dimensions)) |slot| {
+                            borrowed.scratch = pool;
+                            borrowed.scratch_slot = slot;
+                            break :blk pool.buffers[slot].?;
+                        }
+                    }
+                    const owned = self.allocator.alloc(f32, self.dimensions) catch
+                        return VectorStorageError.OutOfMemory;
+                    borrowed.owned_data = owned;
+                    borrowed.allocator = self.allocator;
+                    break :blk owned;
+                };
+                borrowed.data = buffer;
+                errdefer borrowed.release();
+
+                try self.readVectorFromHeadFrame(frame, loc.slot_index, buffer);
+                return borrowed;
+            },
+        }
+    }
+
+    fn scratchPool(self: *Self) ?*ScratchPool {
+        if (self.scratch == null) {
+            const pool = self.allocator.create(ScratchPool) catch return null;
+            pool.* = .{};
+            self.scratch = pool;
+        }
+        return self.scratch;
+    }
+
+    /// Get vector ID at a location
+    pub fn getVectorId(self: *Self, loc: VectorLocation) VectorStorageError!u64 {
+        const frame = self.bp.fetchPage(loc.page_id, .shared) catch return VectorStorageError.BufferPoolError;
+        defer self.bp.unpinPage(frame, false);
+
+        const vph = try self.readVectorPageHeader(frame);
+
+        if (loc.slot_index >= vph.vector_count) {
+            return VectorStorageError.NotFound;
+        }
+
+        const offset = VECTOR_DATA_OFFSET + @as(usize, loc.slot_index) * self.bytes_per_vector;
+        const vector_id = std.mem.readInt(u64, frame.data[offset..][0..8], .little);
+        if (vector_id == DELETED_VECTOR_ID) return VectorStorageError.NotFound;
+        return vector_id;
+    }
+
+    /// Free a stored vector (for future use, currently no-op)
+    pub fn free(self: *Self, vector: []f32) void {
+        self.allocator.free(vector);
+    }
+
+    /// Get total vector count across all pages
+    pub fn count(self: *Self) VectorStorageError!u64 {
+        var total: u64 = 0;
+        var current_page = self.first_page;
+
+        while (current_page != NULL_PAGE) {
+            const frame = self.bp.fetchPage(current_page, .shared) catch return VectorStorageError.BufferPoolError;
+            const vph = self.readVectorPageHeader(frame) catch |err| {
+                self.bp.unpinPage(frame, false);
+                return err;
+            };
+            var slot: u16 = 0;
+            while (slot < vph.vector_count) : (slot += 1) {
+                const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * self.bytes_per_vector;
+                if (std.mem.readInt(u64, frame.data[offset..][0..8], .little) != DELETED_VECTOR_ID) {
+                    total += 1;
+                }
+            }
+            current_page = vph.next_page;
+            self.bp.unpinPage(frame, false);
+        }
+
+        return total;
+    }
+
+    /// Iterate over all stored vectors, calling the callback for each one.
+    /// The callback receives (vector_id, vector_data) and returns true to continue, false to stop.
+    /// The vector data is only valid during the callback.
+    pub fn forEach(self: *Self, callback: *const fn (u64, []const f32) bool) VectorStorageError!void {
+        const vector_buf = self.allocator.alloc(f32, self.dimensions) catch return VectorStorageError.OutOfMemory;
+        defer self.allocator.free(vector_buf);
+
+        var current_page = self.first_page;
+
+        while (current_page != NULL_PAGE) {
+            const frame = self.bp.fetchPage(current_page, .shared) catch return VectorStorageError.BufferPoolError;
+            const vph = self.readVectorPageHeader(frame) catch |err| {
+                self.bp.unpinPage(frame, false);
+                return err;
+            };
+
+            // Process each vector on this page
+            var slot: u16 = 0;
+            while (slot < vph.vector_count) : (slot += 1) {
+                const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * self.bytes_per_vector;
+
+                // Read vector_id
+                const vector_id = std.mem.readInt(u64, frame.data[offset..][0..8], .little);
+
+                if (vector_id == DELETED_VECTOR_ID) continue;
+
+                self.readVectorFromHeadFrame(frame, slot, vector_buf) catch |err| {
+                    self.bp.unpinPage(frame, false);
+                    return err;
+                };
+
+                // Call callback with vector data
+                const should_continue = callback(vector_id, vector_buf);
+                if (!should_continue) {
+                    self.bp.unpinPage(frame, false);
+                    return;
+                }
+            }
+
+            current_page = vph.next_page;
+            self.bp.unpinPage(frame, false);
+        }
+    }
+
+    /// Entry returned by the iterator
+    pub const VectorEntry = struct {
+        id: u64,
+        location: VectorLocation,
+    };
+
+    /// Get all vector IDs and their locations
+    pub fn getAllEntries(self: *Self, allocator: Allocator) VectorStorageError![]VectorEntry {
+        // First count total vectors
+        const total_count = try self.count();
+        if (total_count == 0) return &[_]VectorEntry{};
+
+        // Allocate result array
+        var entries = allocator.alloc(VectorEntry, @intCast(total_count)) catch return VectorStorageError.OutOfMemory;
+        errdefer allocator.free(entries);
+
+        var index: usize = 0;
+        var current_page = self.first_page;
+
+        while (current_page != NULL_PAGE) {
+            const frame = self.bp.fetchPage(current_page, .shared) catch return VectorStorageError.BufferPoolError;
+            const vph = self.readVectorPageHeader(frame) catch |err| {
+                self.bp.unpinPage(frame, false);
+                return err;
+            };
+
+            var slot: u16 = 0;
+            while (slot < vph.vector_count) : (slot += 1) {
+                const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * self.bytes_per_vector;
+                const vector_id = std.mem.readInt(u64, frame.data[offset..][0..8], .little);
+
+                if (vector_id == DELETED_VECTOR_ID) continue;
+
+                entries[index] = VectorEntry{
+                    .id = vector_id,
+                    .location = VectorLocation{
+                        .page_id = current_page,
+                        .slot_index = slot,
+                    },
+                };
+                index += 1;
+            }
+
+            const next_page = vph.next_page;
+            self.bp.unpinPage(frame, false);
+            current_page = next_page;
+        }
+
+        return entries;
+    }
+};
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "vector storage init" {
+    const allocator = std.testing.allocator;
+
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const db_path = "/tmp/lattice_vector_storage_test.db";
+    vfs_impl.delete(db_path) catch {};
+
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    var vs = try VectorStorage.init(allocator, &bp, 128);
+
+    // Verify we can count vectors (should be 0)
+    const cnt = try vs.count();
+    try std.testing.expectEqual(@as(u64, 0), cnt);
+}
+
+test "vector storage rejects corrupt page chains" {
+    const allocator = std.testing.allocator;
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+    const db_path = "/tmp/lattice_vector_corrupt_chain_test.db";
+    vfs_impl.delete(db_path) catch {};
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    const storage = try VectorStorage.init(allocator, &bp, 4);
+    const frame = try bp.fetchPage(storage.first_page, .exclusive);
+    var header = VectorPageHeader.read(frame.data);
+    header.next_page = storage.first_page;
+    header.write(frame.data);
+    bp.unpinPage(frame, true);
+
+    try std.testing.expectError(
+        VectorStorageError.Corruption,
+        VectorStorage.open(allocator, &bp, storage.first_page, 4),
+    );
+}
+
+test "vector storage rejects cyclic overflow payloads" {
+    const allocator = std.testing.allocator;
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+    const db_path = "/tmp/lattice_vector_corrupt_overflow_test.db";
+    vfs_impl.delete(db_path) catch {};
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    var storage = try VectorStorage.init(allocator, &bp, 1536);
+    var vector: [1536]f32 = undefined;
+    fillLargeVector(&vector, 1.0);
+    const loc = try storage.store(7, &vector);
+
+    const head_frame = try bp.fetchPage(loc.page_id, .shared);
+    const record_offset = VECTOR_DATA_OFFSET + @as(usize, loc.slot_index) * storage.bytes_per_vector;
+    var overflow_page = std.mem.readInt(u32, head_frame.data[record_offset + 8 ..][0..4], .little);
+    bp.unpinPage(head_frame, false);
+
+    while (true) {
+        const overflow_frame = try bp.fetchPage(overflow_page, .exclusive);
+        var overflow_header = VectorOverflowPageHeader.read(overflow_frame.data);
+        if (overflow_header.next_page == NULL_PAGE) {
+            overflow_header.next_page = overflow_page;
+            overflow_header.write(overflow_frame.data);
+            bp.unpinPage(overflow_frame, true);
+            break;
+        }
+        overflow_page = overflow_header.next_page;
+        bp.unpinPage(overflow_frame, false);
+    }
+
+    try std.testing.expectError(VectorStorageError.Corruption, storage.getByLocation(loc));
+}
+
+test "vector storage store and retrieve" {
+    const allocator = std.testing.allocator;
+
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const db_path = "/tmp/lattice_vector_store_test.db";
+    vfs_impl.delete(db_path) catch {};
+
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    var storage = try VectorStorage.init(allocator, &bp, 4);
+
+    // Store a vector
+    const vector = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const loc = try storage.store(42, &vector);
+
+    try std.testing.expectEqual(@as(u16, 0), loc.slot_index);
+
+    // Retrieve it
+    const retrieved = try storage.getByLocation(loc);
+    defer storage.free(retrieved);
+
+    try std.testing.expectEqual(@as(usize, 4), retrieved.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), retrieved[0], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), retrieved[1], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), retrieved[2], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), retrieved[3], 0.001);
+
+    // Verify vector ID
+    const id = try storage.getVectorId(loc);
+    try std.testing.expectEqual(@as(u64, 42), id);
+}
+
+test "vector storage updates and reuses deleted records" {
+    const allocator = std.testing.allocator;
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+    const db_path = "/tmp/lattice_vector_reuse_test.db";
+    vfs_impl.delete(db_path) catch {};
+
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    var storage = try VectorStorage.init(allocator, &bp, 4);
+    defer storage.deinit();
+    const original = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const replacement = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const reused = [_]f32{ 0.0, 0.0, 1.0, 0.0 };
+
+    const loc = try storage.store(42, &original);
+    try storage.update(loc, 42, &replacement);
+    try std.testing.expectEqual(@as(u64, 1), try storage.count());
+    const updated = try storage.getByLocation(loc);
+    defer storage.free(updated);
+    try std.testing.expectEqualSlices(f32, &replacement, updated);
+
+    try storage.delete(loc, 42);
+    try std.testing.expectEqual(@as(u64, 0), try storage.count());
+    try std.testing.expectError(VectorStorageError.NotFound, storage.getVectorId(loc));
+
+    const reused_loc = try storage.store(43, &reused);
+    try std.testing.expectEqual(loc, reused_loc);
+    try std.testing.expectEqual(@as(u64, 1), try storage.count());
+    const reused_value = try storage.getByLocation(reused_loc);
+    defer storage.free(reused_value);
+    try std.testing.expectEqualSlices(f32, &reused, reused_value);
+}
+
+test "vector storage multiple vectors" {
+    const allocator = std.testing.allocator;
+
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const db_path = "/tmp/lattice_vector_multi_test.db";
+    vfs_impl.delete(db_path) catch {};
+
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    var storage = try VectorStorage.init(allocator, &bp, 4);
+
+    // Store multiple vectors
+    const v1 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const v2 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const v3 = [_]f32{ 0.0, 0.0, 1.0, 0.0 };
+
+    const loc1 = try storage.store(1, &v1);
+    const loc2 = try storage.store(2, &v2);
+    const loc3 = try storage.store(3, &v3);
+
+    try std.testing.expectEqual(@as(u16, 0), loc1.slot_index);
+    try std.testing.expectEqual(@as(u16, 1), loc2.slot_index);
+    try std.testing.expectEqual(@as(u16, 2), loc3.slot_index);
+
+    // All should be on same page
+    try std.testing.expectEqual(loc1.page_id, loc2.page_id);
+    try std.testing.expectEqual(loc2.page_id, loc3.page_id);
+
+    // Count should be 3
+    const cnt = try storage.count();
+    try std.testing.expectEqual(@as(u64, 3), cnt);
+}
+
+test "vector storage page overflow" {
+    const allocator = std.testing.allocator;
+
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const db_path = "/tmp/lattice_vector_overflow_test.db";
+    vfs_impl.delete(db_path) catch {};
+
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    // Use 384 dimensions: 8 + 384*4 = 1544 bytes per vector
+    // Available: 4096 - 24 = 4072 bytes
+    // Vectors per page: 4072 / 1544 = 2
+    var storage = try VectorStorage.init(allocator, &bp, 384);
+
+    try std.testing.expectEqual(@as(u16, 2), storage.vectors_per_page);
+
+    // Store 3 vectors - should span 2 pages
+    var v1: [384]f32 = undefined;
+    var v2: [384]f32 = undefined;
+    var v3: [384]f32 = undefined;
+    @memset(&v1, 1.0);
+    @memset(&v2, 2.0);
+    @memset(&v3, 3.0);
+
+    const loc1 = try storage.store(1, &v1);
+    const loc2 = try storage.store(2, &v2);
+    const loc3 = try storage.store(3, &v3);
+
+    // First two on page 1
+    try std.testing.expectEqual(loc1.page_id, loc2.page_id);
+    // Third on page 2
+    try std.testing.expect(loc2.page_id != loc3.page_id);
+
+    // Count should be 3
+    const cnt = try storage.count();
+    try std.testing.expectEqual(@as(u64, 3), cnt);
+}
+
+fn expectStoredVector(vector: []const f32, dimensions: usize, base: f32) !void {
+    try std.testing.expectEqual(dimensions, vector.len);
+    try std.testing.expectApproxEqAbs(base, vector[0], 0.001);
+    try std.testing.expectApproxEqAbs(base + @as(f32, @floatFromInt(dimensions - 1)) * 0.001, vector[dimensions - 1], 0.001);
+    try std.testing.expectApproxEqAbs(base + 0.127, vector[127], 0.001);
+}
+
+fn fillLargeVector(vector: []f32, base: f32) void {
+    for (vector, 0..) |*value, i| {
+        value.* = base + @as(f32, @floatFromInt(i)) * 0.001;
+    }
+}
+
+fn testLargeVectorRoundTrip(comptime dimensions: usize) !void {
+    const allocator = std.testing.allocator;
+
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const db_path = try std.fmt.allocPrint(allocator, "/tmp/lattice_vector_large_{d}_test.db", .{dimensions});
+    defer allocator.free(db_path);
+    vfs_impl.delete(db_path) catch {};
+    defer vfs_impl.delete(db_path) catch {};
+
+    var loc: VectorLocation = undefined;
+    var first_page: PageId = undefined;
+    {
+        var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+        defer pm.deinit();
+
+        var bp = try buffer_pool.BufferPool.init(allocator, &pm, 96 * 4096);
+        defer bp.deinit();
+
+        var storage = try VectorStorage.init(allocator, &bp, @intCast(dimensions));
+        defer storage.deinit();
+        first_page = storage.first_page;
+
+        var vector: [dimensions]f32 = undefined;
+        fillLargeVector(&vector, 10.0);
+
+        loc = try storage.store(9001, &vector);
+        try std.testing.expectEqual(@as(u16, 0), loc.slot_index);
+
+        {
+            const borrowed = try storage.borrowByLocation(loc);
+            defer borrowed.release();
+            try expectStoredVector(borrowed.data, dimensions, 10.0);
+        }
+
+        const vector_id = try storage.getVectorId(loc);
+        try std.testing.expectEqual(@as(u64, 9001), vector_id);
+
+        fillLargeVector(&vector, 20.0);
+        try storage.update(loc, 9001, &vector);
+        {
+            const updated = try storage.getByLocation(loc);
+            defer storage.free(updated);
+            try expectStoredVector(updated, dimensions, 20.0);
+        }
+
+        try storage.delete(loc, 9001);
+        fillLargeVector(&vector, 30.0);
+        const reused_loc = try storage.store(9002, &vector);
+        try std.testing.expectEqual(loc, reused_loc);
+
+        try bp.close();
+    }
+
+    {
+        var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{});
+        defer pm.deinit();
+
+        var bp = try buffer_pool.BufferPool.init(allocator, &pm, 96 * 4096);
+        defer bp.deinit();
+
+        var storage = try VectorStorage.open(allocator, &bp, first_page, @intCast(dimensions));
+        const retrieved = try storage.getByLocation(loc);
+        defer storage.free(retrieved);
+
+        try expectStoredVector(retrieved, dimensions, 30.0);
+        try std.testing.expectEqual(@as(u64, 9002), try storage.getVectorId(loc));
+        try std.testing.expectEqual(@as(u64, 1), try storage.count());
+    }
+}
+
+test "vector storage large vector round trip 1536 dimensions" {
+    try testLargeVectorRoundTrip(1536);
+}
+
+test "vector storage large vector round trip 3072 dimensions" {
+    try testLargeVectorRoundTrip(3072);
+}
+
+test "vector storage large vector round trip 4096 dimensions" {
+    try testLargeVectorRoundTrip(4096);
+}
+
+test "vector storage rejects invalid dimensions and mismatched vectors" {
+    const allocator = std.testing.allocator;
+
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const db_path = "/tmp/lattice_vector_invalid_dims_test.db";
+    vfs_impl.delete(db_path) catch {};
+
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    try std.testing.expectError(VectorStorageError.InvalidDimensions, VectorStorage.init(allocator, &bp, 0));
+    try std.testing.expectError(VectorStorageError.InvalidDimensions, VectorStorage.init(allocator, &bp, 4097));
+
+    var storage = try VectorStorage.init(allocator, &bp, 4);
+    const wrong = [_]f32{ 1.0, 2.0, 3.0 };
+    try std.testing.expectError(VectorStorageError.DimensionMismatch, storage.store(1, &wrong));
+}
+
+test "vector storage reuses records deleted before it was opened, then appends" {
+    const allocator = std.testing.allocator;
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+    const db_path = "/tmp/lattice_s2_vector_free_slots_test.db";
+    vfs_impl.delete(db_path) catch {};
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    // 384 dimensions fit two records to a page, so 9 records span 5 pages.
+    var first = try VectorStorage.init(allocator, &bp, 384);
+    defer first.deinit();
+    var vector: [384]f32 = undefined;
+    @memset(&vector, 0.5);
+    var locs: [9]VectorLocation = undefined;
+    for (&locs, 1..) |*loc, id| loc.* = try first.store(id, &vector);
+    try first.delete(locs[1], 2);
+    try first.delete(locs[6], 7);
+
+    var reopened = try VectorStorage.open(allocator, &bp, first.first_page, 384);
+    defer reopened.deinit();
+    const a = try reopened.store(100, &vector);
+    const b = try reopened.store(101, &vector);
+    try std.testing.expectEqual(locs[1], a);
+    try std.testing.expectEqual(locs[6], b);
+
+    // No free record is left, so the next store appends after the last one.
+    const c = try reopened.store(102, &vector);
+    try std.testing.expect(!std.meta.eql(c, a) and !std.meta.eql(c, b));
+    try std.testing.expectEqual(@as(u64, 10), try reopened.count());
+
+    // A record deleted now is reused next.
+    try reopened.delete(locs[3], 4);
+    try std.testing.expectEqual(locs[3], try reopened.store(103, &vector));
+}
+
+test "borrowing overflow vectors reuses scratch buffers instead of allocating" {
+    const allocator = std.testing.allocator;
+    const vfs = @import("../storage/vfs.zig");
+    const page_manager = @import("../storage/page_manager.zig");
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+    const db_path = "/tmp/lattice_s2_vector_scratch_test.db";
+    vfs_impl.delete(db_path) catch {};
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 256 * 4096);
+    defer bp.deinit();
+
+    var counting = std.testing.FailingAllocator.init(allocator, .{});
+    var storage = try VectorStorage.init(counting.allocator(), &bp, 1536);
+    defer storage.deinit();
+
+    var locs: [3]VectorLocation = undefined;
+    var vector: [1536]f32 = undefined;
+    for (&locs, 0..) |*loc, i| {
+        fillLargeVector(&vector, @floatFromInt(i + 1));
+        loc.* = try storage.store(i + 1, &vector);
+    }
+
+    // The pool and one buffer per vector held at once are allocated on the
+    // first pass; later passes allocate nothing.
+    var allocations: usize = 0;
+    for (0..50) |pass| {
+        if (pass == 1) allocations = counting.allocations;
+        const a = try storage.borrowByLocation(locs[0]);
+        const b = try storage.borrowByLocation(locs[1]);
+        const c = try storage.borrowByLocation(locs[2]);
+        a.release();
+        b.release();
+        c.release();
+    }
+    try std.testing.expectEqual(allocations, counting.allocations);
+
+    // Contents match a plain read, including past the scratch slots.
+    var held: [VectorStorage.SCRATCH_SLOTS + 2]VectorStorage.BorrowedVector = undefined;
+    for (&held, 0..) |*h, i| h.* = try storage.borrowByLocation(locs[i % 3]);
+    defer for (held) |h| h.release();
+    for (held, 0..) |h, i| {
+        const copy = try storage.getByLocation(locs[i % 3]);
+        defer storage.free(copy);
+        try std.testing.expectEqualSlices(f32, copy, h.data);
+    }
+}

@@ -1,0 +1,181 @@
+package api_server_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"time"
+
+	"github.com/emicklei/go-restful/v3"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	"github.com/onsi/gomega/types"
+
+	api_common "github.com/kumahq/kuma/v3/api/openapi/types/common"
+	api_server "github.com/kumahq/kuma/v3/pkg/api-server"
+	"github.com/kumahq/kuma/v3/pkg/core"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/manager"
+	core_model "github.com/kumahq/kuma/v3/pkg/core/resources/model"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/store"
+	"github.com/kumahq/kuma/v3/pkg/plugins/resources/memory"
+	"github.com/kumahq/kuma/v3/pkg/test/matchers"
+	"github.com/kumahq/kuma/v3/pkg/test/resources/builders"
+)
+
+var _ = Describe("Inspect WS", func() {
+	type testCase struct {
+		path        string
+		matcher     types.GomegaMatcher
+		resources   []core_model.Resource
+		global      bool
+		contentType string
+		query       string
+	}
+	AfterEach(func() {
+		core.Now = time.Now
+	})
+
+	DescribeTable(
+		"should return valid response",
+		func(given testCase) {
+			// setup
+			core.Now = func() time.Time { return time.Time{} }
+
+			resourceStore := memory.NewStore()
+			rm := manager.NewResourceManager(resourceStore)
+			for _, resource := range given.resources {
+				err := rm.Create(context.Background(), resource,
+					store.CreateBy(core_model.MetaToResourceKey(resource.GetMeta())),
+					store.CreateWithLabels(resource.GetMeta().GetLabels()))
+				Expect(err).ToNot(HaveOccurred())
+			}
+
+			var apiServer *api_server.ApiServer
+			var stop func()
+			conf := NewTestApiServerConfigurer().WithStore(resourceStore)
+			if given.global {
+				conf = conf.WithGlobal()
+			} else {
+				conf = conf.WithZone("local")
+			}
+			apiServer, _, stop = StartApiServer(conf)
+			defer stop()
+
+			// when
+			resp, err := http.Get((&url.URL{
+				Scheme:   "http",
+				Host:     apiServer.Address(),
+				Path:     given.path,
+				RawQuery: given.query,
+			}).String())
+			Expect(err).ToNot(HaveOccurred())
+
+			// then
+			bytes, err := io.ReadAll(resp.Body)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(bytes).To(given.matcher)
+
+			Expect(resp.Header.Get("content-type")).To(Equal(given.contentType))
+		},
+		Entry("inspect xds for dataplane", testCase{
+			path:    "/meshes/mesh-1/dataplanes/backend-1/xds",
+			matcher: matchers.MatchGoldenJSON(path.Join("testdata", "inspect_xds_dataplane.json")),
+			resources: []core_model.Resource{
+				builders.Mesh().WithName("mesh-1").Build(),
+				builders.Dataplane().WithName("backend-1").WithAddress("1.1.1.1").WithMesh("mesh-1").WithAdminPort(3301).WithServices("backend").AddOutboundsToServices("redis", "elastic", "web").Build(),
+			},
+			contentType: restful.MIME_JSON,
+		}),
+		Entry("inspect xds for dataplane with eds", testCase{
+			path:    "/meshes/mesh-1/dataplanes/backend-1/xds",
+			query:   "include_eds=true",
+			matcher: matchers.MatchGoldenJSON(path.Join("testdata", "inspect_xds_dataplane_with_eds.json")),
+			resources: []core_model.Resource{
+				builders.Mesh().WithName("mesh-1").Build(),
+				builders.Dataplane().WithName("backend-1").WithAddress("1.1.1.1").WithMesh("mesh-1").WithAdminPort(3301).WithServices("backend").AddOutboundsToServices("redis", "elastic", "web").Build(),
+			},
+			contentType: restful.MIME_JSON,
+		}),
+		Entry("inspect xds for dataplane on global", testCase{
+			global:  true,
+			path:    "/meshes/mesh-1/dataplanes/backend-1/xds",
+			matcher: matchers.MatchGoldenJSON(path.Join("testdata", "inspect_xds_dataplane.json")),
+			resources: []core_model.Resource{
+				builders.Mesh().WithName("mesh-1").Build(),
+				builders.Dataplane().WithName("backend-1").WithMesh("mesh-1").WithAdminPort(3301).WithAddress("1.1.1.1").WithServices("backend").Build(),
+			},
+			contentType: restful.MIME_JSON,
+		}),
+		Entry("inspect stats for dataplane", testCase{
+			path:    "/meshes/mesh-1/dataplanes/backend-1/stats",
+			matcher: matchers.MatchGoldenEqual(path.Join("testdata", "inspect_stats_dataplane.out")),
+			resources: []core_model.Resource{
+				builders.Mesh().WithName("mesh-1").Build(),
+				builders.Dataplane().WithName("backend-1").WithMesh("mesh-1").WithAdminPort(3301).WithServices("backend").AddOutboundsToServices("redis", "elastic", "web").Build(),
+			},
+			contentType: "text/plain",
+		}),
+		Entry("inspect stats for dataplane as json", testCase{
+			path:    "/meshes/mesh-1/dataplanes/backend-1/stats",
+			query:   "format=json",
+			matcher: matchers.MatchGoldenEqual(path.Join("testdata", "inspect_stats_dataplane.json")),
+			resources: []core_model.Resource{
+				builders.Mesh().WithName("mesh-1").Build(),
+				builders.Dataplane().WithName("backend-1").WithMesh("mesh-1").WithAdminPort(3301).WithServices("backend").AddOutboundsToServices("redis", "elastic", "web").Build(),
+			},
+			contentType: restful.MIME_JSON,
+		}),
+		Entry("inspect clusters for dataplane", testCase{
+			path:    "/meshes/mesh-1/dataplanes/backend-1/clusters",
+			matcher: matchers.MatchGoldenEqual(path.Join("testdata", "inspect_clusters_dataplane.out")),
+			resources: []core_model.Resource{
+				builders.Mesh().WithName("mesh-1").Build(),
+				builders.Dataplane().WithName("backend-1").WithMesh("mesh-1").WithAdminPort(3301).WithServices("backend").AddOutboundsToServices("redis", "elastic", "web").Build(),
+			},
+			contentType: "text/plain",
+		}),
+		Entry("inspect clusters for dataplane as json", testCase{
+			path:    "/meshes/mesh-1/dataplanes/backend-1/clusters",
+			query:   "format=json",
+			matcher: matchers.MatchGoldenEqual(path.Join("testdata", "inspect_clusters_dataplane.json")),
+			resources: []core_model.Resource{
+				builders.Mesh().WithName("mesh-1").Build(),
+				builders.Dataplane().WithName("backend-1").WithMesh("mesh-1").WithAdminPort(3301).WithServices("backend").AddOutboundsToServices("redis", "elastic", "web").Build(),
+			},
+			contentType: restful.MIME_JSON,
+		}),
+		Entry("inspect invalid admin type for dataplane", testCase{
+			path:    "/meshes/mesh-1/dataplanes/backend-1/notAType",
+			query:   "format=json",
+			matcher: matchers.MatchGoldenEqual(path.Join("testdata", "inspect_dataplanes.invalid_admin.json")),
+			resources: []core_model.Resource{
+				builders.Mesh().WithName("mesh-1").Build(),
+				builders.Dataplane().WithName("backend-1").WithMesh("mesh-1").WithAdminPort(3301).WithServices("backend").AddOutboundsToServices("redis", "elastic", "web").Build(),
+			},
+			contentType: restful.MIME_JSON,
+		}),
+	)
+
+	It("marshals empty InspectRule slice fields as arrays", func() {
+		inboundRules := []api_common.InboundRulesEntry{}
+		toResourceRules := []api_common.ResourceRule{}
+		warnings := []string{"warning"}
+
+		bytes, err := json.Marshal(api_common.InspectRule{
+			Type:            "MeshRetry",
+			InboundRules:    &inboundRules,
+			ToResourceRules: &toResourceRules,
+			Warnings:        &warnings,
+		})
+		Expect(err).ToNot(HaveOccurred())
+		Expect(bytes).To(MatchJSON(`{
+			"type": "MeshRetry",
+			"inboundRules": [],
+			"toResourceRules": [],
+			"warnings": ["warning"]
+		}`))
+	})
+})

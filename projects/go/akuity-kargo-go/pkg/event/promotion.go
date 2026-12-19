@@ -1,0 +1,384 @@
+package event
+
+import (
+	"encoding/json"
+	"maps"
+	"sort"
+	"strings"
+	"time"
+
+	cloudevents "github.com/cloudevents/sdk-go/v2/event"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+
+	kargoapi "github.com/akuity/kargo/api/v1alpha1"
+	"github.com/akuity/kargo/pkg/argocd"
+	"github.com/akuity/kargo/pkg/expressions"
+	"github.com/akuity/kargo/pkg/x/promotion/stepconfig"
+)
+
+// Promotion is a struct that contains common fields for promotion-related events.
+type Promotion struct {
+	Freight      *Freight               `json:"freight,omitempty"`
+	Name         string                 `json:"name"`
+	StageName    string                 `json:"stageName"`
+	CreateTime   time.Time              `json:"createTime"`
+	Applications []types.NamespacedName `json:"applications,omitempty"`
+	Rollback     bool                   `json:"rollback,omitempty"`
+}
+
+// PromotionSucceeded is event data related to a successful promotion.
+type PromotionSucceeded struct {
+	Common
+	Promotion
+	VerificationPending *bool `json:"verificationPending,omitempty"`
+}
+
+// NOTE(thomastaylor312): Most of the promotion events are identical, but that could easily change
+// in the future if we want to decorate with more data. That is why all of these are separate types,
+// even though they are identical in structure right now
+
+// PromotionFailed is event data related to a failed promotion.
+type PromotionFailed struct {
+	Common
+	Promotion
+}
+
+// PromotionErrored is event data related to an errored promotion.
+type PromotionErrored struct {
+	Common
+	Promotion
+}
+
+// PromotionAborted is event data related to an aborted promotion.
+type PromotionAborted struct {
+	Common
+	Promotion
+}
+
+// PromotionDiscarded is event data recorded when the control plane removes a
+// Promotion that never ran. Every other way a Promotion can end reports an
+// outcome of its own; this covers the case where the removal *is* the outcome,
+// and the message is the only surviving record of why.
+//
+// Discarding is narrower than deleting. The garbage collector's retention
+// deletes stay silent, because those Promotions already reached a terminal
+// phase and already reported what happened.
+//
+// Nothing in OSS discards a Promotion today. Kargo Enterprise does, when a
+// promotion window closes while a Promotion is still Pending.
+type PromotionDiscarded struct {
+	Common
+	Promotion
+}
+
+// PromotionCreated is event data related to a created promotion.
+type PromotionCreated struct {
+	Common
+	Promotion
+}
+
+// NewPromotionCommon creates a new `Promotion` and `Common` event from the given promotion and
+// freight data. Since these fields are common to all events, this is exposed for convenience. The
+// given actor will be used if it is not empty, but it will be overridden if the promotion has an
+// actor annotation.
+func NewPromotionCommon(message,
+	actor string, promotion *kargoapi.Promotion,
+	freight *kargoapi.Freight,
+) (Common, Promotion) {
+	return newCommonFromPromotion(message, actor, promotion), newPromotion(promotion, freight)
+}
+
+// NewPromotionSucceeded creates a new PromotionSucceeded event from the given promotion and freight
+// data. verificationPending records whether the Stage will verify the Freight next. The given
+// actor will be used if it is not empty, but it will be overridden if the promotion has an actor
+// annotation.
+func NewPromotionSucceeded(
+	message, actor string,
+	promotion *kargoapi.Promotion,
+	freight *kargoapi.Freight,
+	verificationPending bool,
+) (cloudevents.Event, error) {
+	common, promo := NewPromotionCommon(message, actor, promotion, freight)
+	return newUserEvent(
+		string(kargoapi.EventTypePromotionSucceeded),
+		kindPromotion,
+		&PromotionSucceeded{
+			Common:              common,
+			Promotion:           promo,
+			VerificationPending: &verificationPending,
+		},
+	)
+}
+
+// NewPromotionFailed creates a new PromotionFailed event from the given promotion and freight data.
+// The given actor will be used if it is not empty, but it will be overridden if the promotion has
+// an actor annotation.
+func NewPromotionFailed(
+	message, actor string,
+	promotion *kargoapi.Promotion,
+	freight *kargoapi.Freight,
+) (cloudevents.Event, error) {
+	common, promo := NewPromotionCommon(message, actor, promotion, freight)
+	return newUserEvent(
+		string(kargoapi.EventTypePromotionFailed),
+		kindPromotion,
+		&PromotionFailed{
+			Common:    common,
+			Promotion: promo,
+		},
+	)
+}
+
+// NewPromotionErrored creates a new PromotionErrored event from the given promotion and freight data.
+// The given actor will be used if it is not empty, but it will be overridden if the promotion has
+// an actor annotation.
+func NewPromotionErrored(
+	message, actor string,
+	promotion *kargoapi.Promotion,
+	freight *kargoapi.Freight,
+) (cloudevents.Event, error) {
+	common, promo := NewPromotionCommon(message, actor, promotion, freight)
+	return newUserEvent(
+		string(kargoapi.EventTypePromotionErrored),
+		kindPromotion,
+		&PromotionErrored{
+			Common:    common,
+			Promotion: promo,
+		},
+	)
+}
+
+// NewPromotionAborted creates a new PromotionAborted event from the given promotion and freight data.
+// The given actor will be used if it is not empty, but it will be overridden if the promotion has
+// an actor annotation.
+func NewPromotionAborted(
+	message, actor string,
+	promotion *kargoapi.Promotion,
+	freight *kargoapi.Freight,
+) (cloudevents.Event, error) {
+	common, promo := NewPromotionCommon(message, actor, promotion, freight)
+	return newUserEvent(
+		string(kargoapi.EventTypePromotionAborted),
+		kindPromotion,
+		&PromotionAborted{
+			Common:    common,
+			Promotion: promo,
+		},
+	)
+}
+
+// NewPromotionDiscarded creates a new PromotionDiscarded event from the given promotion and freight
+// data. The message should say why the Promotion was discarded, since that is the only record left
+// of it. The given actor will be used if it is not empty, but it will be overridden if the
+// promotion has an actor annotation.
+func NewPromotionDiscarded(
+	message, actor string,
+	promotion *kargoapi.Promotion,
+	freight *kargoapi.Freight,
+) (cloudevents.Event, error) {
+	common, promo := NewPromotionCommon(message, actor, promotion, freight)
+	return newUserEvent(
+		string(kargoapi.EventTypePromotionDiscarded),
+		kindPromotion,
+		&PromotionDiscarded{
+			Common:    common,
+			Promotion: promo,
+		},
+	)
+}
+
+// NewPromotionCreated creates a new PromotionCreated event from the given promotion and freight data.
+// The given actor will be used if it is not empty, but it will be overridden if the promotion has
+// an actor annotation.
+func NewPromotionCreated(
+	message, actor string,
+	promotion *kargoapi.Promotion,
+	freight *kargoapi.Freight,
+) (cloudevents.Event, error) {
+	common, promo := NewPromotionCommon(message, actor, promotion, freight)
+	return newUserEvent(
+		string(kargoapi.EventTypePromotionCreated),
+		kindPromotion,
+		&PromotionCreated{
+			Common:    common,
+			Promotion: promo,
+		},
+	)
+}
+
+func newPromotion(
+	promotion *kargoapi.Promotion,
+	freight *kargoapi.Freight,
+) Promotion {
+	evt := Promotion{
+		Name:       promotion.GetName(),
+		StageName:  promotion.Spec.Stage,
+		CreateTime: promotion.GetCreationTimestamp().Time,
+		Rollback:   promotion.Annotations[kargoapi.AnnotationKeyRollback] == kargoapi.AnnotationValueTrue,
+	}
+
+	if freight != nil {
+		evt.Freight = ptr.To(newFreight(freight, promotion.Spec.Stage))
+	}
+
+	baseEnv := map[string]any{
+		"ctx": map[string]any{
+			"project":   promotion.GetNamespace(),
+			"promotion": promotion.GetName(),
+			"stage":     promotion.Spec.Stage,
+			"meta": map[string]any{
+				"promotion": map[string]any{
+					"actor": promotion.Annotations[kargoapi.AnnotationKeyCreateActor],
+				},
+			},
+		},
+	}
+	if freight != nil {
+		targetFreight := map[string]any{
+			"name": freight.Name,
+		}
+		if freight.Origin.Name != "" {
+			targetFreight["origin"] = map[string]any{
+				"name": freight.Origin.Name,
+			}
+		}
+		if ctx, ok := baseEnv["ctx"].(map[string]any); ok {
+			ctx["targetFreight"] = targetFreight
+		}
+	}
+
+	setVar := func(env map[string]any, vars map[string]any) {
+		if _, ok := env["vars"]; !ok {
+			env["vars"] = make(map[string]any)
+		}
+		if varsMap, ok := env["vars"].(map[string]any); ok {
+			maps.Copy(varsMap, vars)
+		}
+	}
+
+	var allApps []types.NamespacedName
+	appSet := make(map[types.NamespacedName]struct{})
+	promotionVars := calculatePromotionVars(promotion, baseEnv)
+	setVar(baseEnv, promotionVars)
+
+	// NOTE(thomastaylor312): Right now if there are any errors when trying to evaluate the
+	// expressions or convert types, we just skip. Originally we logged this, but this library
+	// doesn't have logging, so this retains the same behavior. If we want to log these errors, we
+	// can add a logger to the context and use that here.
+	for _, step := range promotion.Spec.Steps {
+		if step.Uses != "argocd-update" || step.Config == nil {
+			continue
+		}
+		var cfg stepconfig.ArgoCDUpdateConfig
+		if step.Config == nil {
+			continue
+		}
+
+		if err := json.Unmarshal(step.Config.Raw, &cfg); err != nil {
+			continue
+		}
+		for _, app := range cfg.Apps {
+			namespacedName := types.NamespacedName{
+				Namespace: app.Namespace,
+				Name:      app.Name,
+			}
+
+			if strings.Contains(namespacedName.Namespace, "${{") ||
+				strings.Contains(namespacedName.Name, "${{") {
+				stepEnv := make(map[string]any)
+				maps.Copy(stepEnv, baseEnv)
+				stepVars := calculateStepVars(step, stepEnv)
+				setVar(stepEnv, stepVars)
+				var ok bool
+				namespaceAny, err := expressions.EvaluateTemplate(namespacedName.Namespace, stepEnv)
+				if err != nil {
+					continue
+				}
+				if namespacedName.Namespace, ok = namespaceAny.(string); !ok {
+					continue
+				}
+				appNameAny, err := expressions.EvaluateTemplate(namespacedName.Name, stepEnv)
+				if err != nil {
+					continue
+				}
+				if namespacedName.Name, ok = appNameAny.(string); !ok {
+					continue
+				}
+			}
+
+			if namespacedName.Namespace == "" {
+				namespacedName.Namespace = argocd.Namespace()
+			}
+			if _, exists := appSet[namespacedName]; !exists {
+				appSet[namespacedName] = struct{}{}
+				allApps = append(allApps, namespacedName)
+			}
+		}
+	}
+	if len(allApps) > 0 {
+		sort.Slice(allApps, func(i, j int) bool {
+			if allApps[i].Namespace != allApps[j].Namespace {
+				return allApps[i].Namespace < allApps[j].Namespace
+			}
+			return allApps[i].Name < allApps[j].Name
+		})
+
+		evt.Applications = allApps
+	}
+
+	return evt
+}
+
+func calculatePromotionVars(
+	p *kargoapi.Promotion,
+	baseEnv map[string]any,
+) map[string]any {
+	vars := make(map[string]any)
+
+	for _, v := range p.Spec.Vars {
+		env := make(map[string]any)
+		maps.Copy(env, baseEnv)
+		env["vars"] = vars
+
+		newVar, err := expressions.EvaluateTemplate(v.Value, env)
+		if err != nil {
+			continue
+		}
+		vars[v.Name] = newVar
+	}
+
+	return vars
+}
+
+func calculateStepVars(
+	step kargoapi.PromotionStep,
+	baseEnv map[string]any,
+) map[string]any {
+	vars := make(map[string]any)
+
+	for _, v := range step.Vars {
+		env := make(map[string]any)
+		maps.Copy(env, baseEnv)
+		if existingVars, ok := baseEnv["vars"].(map[string]any); ok {
+			envVars := make(map[string]any)
+			env["vars"] = envVars
+			for k, v := range existingVars {
+				envVars[k] = v
+			}
+			for k, val := range vars {
+				envVars[k] = val
+			}
+		} else {
+			env["vars"] = vars
+		}
+
+		newVar, err := expressions.EvaluateTemplate(v.Value, env)
+		if err != nil {
+			continue
+		}
+		vars[v.Name] = newVar
+	}
+
+	return vars
+}

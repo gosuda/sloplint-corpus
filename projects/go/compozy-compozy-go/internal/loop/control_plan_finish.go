@@ -1,0 +1,126 @@
+package loop
+
+import (
+	"context"
+	"time"
+
+	"github.com/compozy/compozy/internal/loop/execution"
+)
+
+func (r *CoordinatorRunner) finishInitialControlPlan(
+	ctx context.Context,
+	exec *execution.Execution,
+	plan *CoordinatorCompletionPlan,
+	run Run,
+	generation int,
+	resolved *ResolvedDefinition,
+	effective EffectiveConfig,
+	topology controlTopology,
+	outputs []GenerationOutput,
+	outputBlobs []GenerationOutputBlob,
+	gateEvaluations *gateEvaluationCollector,
+	history GenerationHistory,
+	scheduledAt time.Time,
+) (CoordinatorCompletionPlan, error) {
+	graph := resolved.Definition.Graph
+	postReserveOutputs := cloneGenerationOutputs(outputs)
+	if err := appendReadyNodeRunsControlAware(
+		plan,
+		run,
+		generation,
+		resolved,
+		topology,
+		r.gateEvaluator != nil,
+		postReserveOutputs,
+		scheduledAt,
+	); err != nil {
+		return CoordinatorCompletionPlan{}, err
+	}
+	if err := appendCoordinatorArtifactsForOutputs(
+		plan,
+		run,
+		generation,
+		graph,
+		topology,
+		r.gateEvaluator != nil,
+		postReserveOutputs,
+	); err != nil {
+		return CoordinatorCompletionPlan{}, err
+	}
+	if len(plan.NodeExecutions) > 0 {
+		postReserveOutputs = generationOutputsExpectCurrentEpoch(postReserveOutputs)
+		plan.PostReserveSnapshot = generationSnapshotWithOutputs(
+			run.ID,
+			generation,
+			postReserveOutputs,
+			outputBlobs,
+		)
+		return *plan, nil
+	}
+	if allGenerationOutputsSucceededControlAware(graph, topology, outputs) {
+		plan.Terminal = &CoordinatorTerminal{
+			Status: string(StatusDone),
+			Cause:  string(TransitionCauseContract),
+		}
+		return *plan, nil
+	}
+	if generationOutputsWaiting(outputs) {
+		plan.Yield = true
+		plan.GenerationInFlight = true
+		return *plan, nil
+	}
+	return r.finishIdleGenerationPlan(
+		ctx, exec, run, generation, resolved, effective, topology, r.gateEvaluator,
+		*plan, outputs, gateEvaluations, history,
+	)
+}
+
+func generationOutputsWaiting(outputs []GenerationOutput) bool {
+	for _, output := range outputs {
+		if output.Status == generationOutputWaiting {
+			return true
+		}
+	}
+	return false
+}
+
+func generationSnapshotPayload(
+	outputs []GenerationOutput,
+	outputBlobs []GenerationOutputBlob,
+) GenerationSnapshotPayload {
+	return GenerationSnapshotPayload{Outputs: outputs, OutputBlobs: outputBlobs}
+}
+
+func generationSnapshotPayloadPreservingIntents(
+	existing any,
+	outputs []GenerationOutput,
+	outputBlobs []GenerationOutputBlob,
+) (GenerationSnapshotPayload, error) {
+	payload, err := GenerationSnapshotPayloadFrom(existing)
+	if err != nil {
+		return GenerationSnapshotPayload{}, err
+	}
+	payload.Outputs = outputs
+	payload.OutputBlobs = outputBlobs
+	return payload, nil
+}
+
+func generationOutputsExpectCurrentEpoch(outputs []GenerationOutput) []GenerationOutput {
+	for index := range outputs {
+		outputs[index].ExpectedEpoch = new(outputs[index].Epoch)
+	}
+	return outputs
+}
+
+func generationSnapshotWithOutputs(
+	runID RunID,
+	generation int,
+	outputs []GenerationOutput,
+	outputBlobs []GenerationOutputBlob,
+) *GenerationSnapshot {
+	return &GenerationSnapshot{
+		LoopRunID:  string(runID),
+		Generation: generation,
+		Payload:    generationSnapshotPayload(outputs, outputBlobs),
+	}
+}

@@ -1,0 +1,1096 @@
+package projects
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/kelseyhightower/envconfig"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
+
+	rbacapi "github.com/akuity/kargo/api/rbac/v1alpha1"
+	kargoapi "github.com/akuity/kargo/api/v1alpha1"
+	"github.com/akuity/kargo/pkg/api"
+	"github.com/akuity/kargo/pkg/conditions"
+	"github.com/akuity/kargo/pkg/controller"
+	"github.com/akuity/kargo/pkg/database"
+	"github.com/akuity/kargo/pkg/kargo"
+	"github.com/akuity/kargo/pkg/kubeclient"
+	"github.com/akuity/kargo/pkg/logging"
+	"github.com/akuity/kargo/pkg/rbac/defaultroles"
+)
+
+const (
+	controllerServiceAccountLabelKey     = "app.kubernetes.io/component"
+	controllerServiceAccountLabelValue   = "controller"
+	controllerReadSecretsClusterRoleName = "kargo-controller-read-secrets"
+	// nolint: gosec
+	projectSecretsReaderClusterRoleName = "kargo-project-secrets-reader"
+)
+
+type ReconcilerConfig struct {
+	ManageControllerRoleBindings bool   `envconfig:"MANAGE_CONTROLLER_ROLE_BINDINGS" default:"true"`
+	KargoNamespace               string `envconfig:"KARGO_NAMESPACE" default:"kargo"`
+	MaxConcurrentReconciles      int    `envconfig:"MAX_CONCURRENT_PROJECT_RECONCILES" default:"4"`
+}
+
+func ReconcilerConfigFromEnv() ReconcilerConfig {
+	cfg := ReconcilerConfig{}
+	envconfig.MustProcess("", &cfg)
+	return cfg
+}
+
+var errProjectNamespaceExists = errors.New("namespace already exists and is not labeled as a Project namespace")
+
+// TargetCounter counts a Project's Targets, which live in the database: all
+// of them, and the healthy ones among them.
+type TargetCounter interface {
+	Count(ctx context.Context, project string) (database.CountTargetsRow, error)
+}
+
+// reconciler reconciles Project resources.
+type reconciler struct {
+	cfg    ReconcilerConfig
+	client client.Client
+	// targets counts the Targets whose stats a Project reports. It is nil
+	// when the controller runs without a database, and then no Target stats
+	// are reported.
+	targets TargetCounter
+
+	// The following behaviors are overridable for testing purposes:
+
+	getProjectFn func(
+		context.Context,
+		client.Client,
+		string,
+	) (*kargoapi.Project, error)
+
+	reconcileFn func(
+		context.Context,
+		*kargoapi.Project,
+	) (kargoapi.ProjectStatus, error)
+
+	ensureNamespaceFn func(context.Context, *kargoapi.Project) error
+
+	patchProjectStatusFn func(
+		context.Context,
+		*kargoapi.Project,
+		kargoapi.ProjectStatus,
+	) error
+
+	getNamespaceFn func(
+		context.Context,
+		types.NamespacedName,
+		client.Object,
+		...client.GetOption,
+	) error
+
+	createNamespaceFn func(
+		context.Context,
+		client.Object,
+		...client.CreateOption,
+	) error
+
+	deleteNamespaceFn func(
+		context.Context,
+		client.Object,
+		...client.DeleteOption,
+	) error
+
+	ensureFinalizerFn func(
+		context.Context,
+		client.Client,
+		client.Object,
+	) (bool, error)
+
+	removeFinalizerFn func(
+		context.Context,
+		client.Client,
+		client.Object,
+	) error
+
+	ensureSystemPermissionsFn func(context.Context, *kargoapi.Project) error
+
+	ensureControllerPermissionsFn func(context.Context, *kargoapi.Project) error
+
+	ensureDefaultUserRolesFn func(context.Context, *kargoapi.Project) error
+
+	createServiceAccountFn func(
+		context.Context,
+		client.Object,
+		...client.CreateOption,
+	) error
+
+	createRoleFn func(
+		context.Context,
+		client.Object,
+		...client.CreateOption,
+	) error
+
+	createRoleBindingFn func(
+		context.Context,
+		client.Object,
+		...client.CreateOption,
+	) error
+
+	createClusterRoleFn func(
+		context.Context,
+		client.Object,
+		...client.CreateOption,
+	) error
+
+	createClusterRoleBindingFn func(
+		context.Context,
+		client.Object,
+		...client.CreateOption,
+	) error
+
+	deleteClusterRoleFn func(
+		context.Context,
+		client.Object,
+		...client.DeleteOption,
+	) error
+
+	deleteClusterRoleBindingFn func(
+		context.Context,
+		client.Object,
+		...client.DeleteOption,
+	) error
+}
+
+// SetupReconcilerWithManager initializes a reconciler for Project resources and
+// registers it with the provided Manager. The targets counter may be nil; see
+// the reconciler's targets field.
+func SetupReconcilerWithManager(
+	ctx context.Context,
+	kargoMgr manager.Manager,
+	cfg ReconcilerConfig,
+	targets TargetCounter,
+) error {
+	c, err := ctrl.NewControllerManagedBy(kargoMgr).
+		For(&kargoapi.Project{}).
+		WithEventFilter(
+			predicate.Or(
+				predicate.GenerationChangedPredicate{},
+				kargo.RefreshRequested{},
+			),
+		).
+		WithEventFilter(
+			predicate.Funcs{
+				DeleteFunc: func(event.DeleteEvent) bool {
+					// We're not interested in any deletes
+					return false
+				},
+			},
+		).
+		WithOptions(controller.CommonOptions(cfg.MaxConcurrentReconciles)).
+		Build(newReconciler(kargoMgr.GetClient(), cfg, targets))
+	if err != nil {
+		return fmt.Errorf("error creating Project reconciler: %w", err)
+	}
+
+	// Watch for Warehouses for which the health condition has changed.
+	if err = c.Watch(
+		source.Kind(
+			kargoMgr.GetCache(),
+			&kargoapi.Warehouse{},
+			&projectWarehouseHealthEnqueuer[*kargoapi.Warehouse]{},
+		),
+	); err != nil {
+		return fmt.Errorf("unable to watch Warehouses: %w", err)
+	}
+
+	// Watch for Stages for which the health condition has changed.
+	if err = c.Watch(
+		source.Kind(
+			kargoMgr.GetCache(),
+			&kargoapi.Stage{},
+			&projectStageHealthEnqueuer[*kargoapi.Stage]{},
+		),
+	); err != nil {
+		return fmt.Errorf("unable to watch Stages: %w", err)
+	}
+
+	logging.LoggerFromContext(ctx).Info(
+		"Initialized Project reconciler",
+		"maxConcurrentReconciles", cfg.MaxConcurrentReconciles,
+	)
+
+	return err
+}
+
+func newReconciler(
+	kubeClient client.Client,
+	cfg ReconcilerConfig,
+	targets TargetCounter,
+) *reconciler {
+	r := &reconciler{
+		cfg:     cfg,
+		client:  kubeClient,
+		targets: targets,
+	}
+	r.getProjectFn = api.GetProject
+	r.reconcileFn = r.reconcile
+	r.ensureNamespaceFn = r.ensureNamespace
+	r.patchProjectStatusFn = r.patchProjectStatus
+	r.getNamespaceFn = r.client.Get
+	r.createNamespaceFn = r.client.Create
+	r.deleteNamespaceFn = r.client.Delete
+	r.ensureFinalizerFn = api.EnsureFinalizer
+	r.removeFinalizerFn = api.RemoveFinalizer
+	r.ensureSystemPermissionsFn = r.ensureSystemPermissions
+	r.ensureControllerPermissionsFn = r.ensureControllerPermissions
+	r.ensureDefaultUserRolesFn = r.ensureDefaultUserRoles
+	r.createServiceAccountFn = r.client.Create
+	r.createRoleFn = r.client.Create
+	r.createRoleBindingFn = r.client.Create
+	r.createClusterRoleFn = r.client.Create
+	r.createClusterRoleBindingFn = r.client.Create
+	r.deleteClusterRoleFn = r.client.Delete
+	r.deleteClusterRoleBindingFn = r.client.Delete
+	return r
+}
+
+// Reconcile is part of the main Kubernetes reconciliation loop which aims to
+// move the current state of the cluster closer to the desired state.
+func (r *reconciler) Reconcile(
+	ctx context.Context,
+	req ctrl.Request,
+) (ctrl.Result, error) {
+	logger := logging.LoggerFromContext(ctx).WithValues(
+		"project", req.Name,
+	)
+	ctx = logging.ContextWithLogger(ctx, logger)
+
+	// Find the Project
+	project, err := r.getProjectFn(ctx, r.client, req.Name)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if project == nil {
+		// Ignore if not found. This can happen if the Project was deleted after the
+		// current reconciliation request was issued.
+		return ctrl.Result{}, nil
+	}
+
+	// ensure the finalizer is present on the Project
+	updated, err := r.ensureFinalizerFn(ctx, r.client, project)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("error ensuring finalizer on Project %q: %w", project.Name, err)
+	}
+	if updated {
+		logger.Debug("added finalizer to Project")
+	}
+
+	if project.DeletionTimestamp != nil {
+		if err = r.cleanupProject(ctx, project); err != nil {
+			return ctrl.Result{}, err
+		}
+
+		return ctrl.Result{}, nil
+	}
+
+	logger.Debug("reconciling Project")
+	newStatus, reconcileErr := r.reconcileFn(ctx, project)
+	logger.Debug("done reconciling Project")
+
+	// Patch the status of the Project.
+	if err := kubeclient.PatchStatus(ctx, r.client, project, func(status *kargoapi.ProjectStatus) {
+		*status = newStatus
+	}); err != nil {
+		// Prioritize the reconcile error if it exists.
+		if reconcileErr != nil {
+			logger.Error(err, "failed to update Project status after reconciliation error")
+			return ctrl.Result{}, reconcileErr
+		}
+		return ctrl.Result{}, fmt.Errorf("failed to update Project status: %w", err)
+	}
+
+	// Return the reconcile error if it exists.
+	if reconcileErr != nil {
+		return ctrl.Result{}, reconcileErr
+	}
+	// Otherwise, requeue after a delay.
+	// TODO: Make the requeue delay configurable.
+	return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
+}
+
+func (r *reconciler) reconcile(
+	ctx context.Context,
+	project *kargoapi.Project,
+) (kargoapi.ProjectStatus, error) {
+	logger := logging.LoggerFromContext(ctx)
+
+	// working is the Project the sub-reconcilers operate on. Its status is
+	// unconditionally brought up to date after each sub-reconciler, whether or
+	// not persisting that status succeeded, so no sub-reconciler ever computes
+	// from a stale view of this pass.
+	//
+	// project itself is only ever touched by PatchStatus, which refreshes it from
+	// the server's response on success and leaves it alone on failure. It
+	// therefore always reflects persisted state. Because it is also the base
+	// PatchStatus diffs against, a failed patch loses nothing: the next patch
+	// (including the final one in Reconcile) diffs against true server state and
+	// re-carries any unpersisted changes.
+	working := project.DeepCopy()
+
+	status := *working.Status.DeepCopy()
+
+	subReconcilers := []struct {
+		name      string
+		reconcile func() (kargoapi.ProjectStatus, error)
+	}{
+		{
+			name: "syncing project resources",
+			reconcile: func() (kargoapi.ProjectStatus, error) {
+				return r.syncProject(ctx, working)
+			},
+		},
+		{
+			name: "collecting project stats",
+			reconcile: func() (kargoapi.ProjectStatus, error) {
+				return r.collectStats(ctx, working)
+			},
+		},
+	}
+	for _, subR := range subReconcilers {
+		logger.Debug(subR.name)
+
+		// Reconcile the Project with the sub-reconciler.
+		var err error
+		status, err = subR.reconcile()
+		// If an error occurred during the sub-reconciler, then we should return the
+		// error which will cause the Project to be requeued.
+		if err != nil {
+			return status, err
+		}
+
+		// Patch the status of the Project after each sub-reconciler to show
+		// progress. Failure is non-fatal: working carries this pass's status
+		// forward regardless, and the next patch attempt's diff against project
+		// (which still reflects persisted state) will include these changes.
+		if err = kubeclient.PatchStatus(
+			ctx,
+			r.client,
+			project,
+			func(st *kargoapi.ProjectStatus) { *st = status },
+		); err != nil {
+			logger.Error(
+				err,
+				fmt.Sprintf("failed to update Project status after %s", subR.name),
+			)
+		}
+		working.Status = status
+	}
+
+	return status, nil
+}
+
+// cleanupProject handles the deletion and cleanup of a Project's associated
+// resources.
+func (r *reconciler) cleanupProject(ctx context.Context, project *kargoapi.Project) error {
+	logger := logging.LoggerFromContext(ctx)
+
+	// Run EE cleanup contributors before removing OSS base resources, so that
+	// any EE resources that reference OSS resources are removed first.
+	cleanupContribs, contribsErr := defaultProjectCleanupContributorRegistry.GetAll(ctx, project)
+	if contribsErr != nil {
+		return fmt.Errorf("error getting project cleanup contributors: %w", contribsErr)
+	}
+	for _, contrib := range cleanupContribs {
+		if contribErr := contrib.Value(ctx, project); contribErr != nil {
+			return contribErr
+		}
+	}
+
+	// Delete the project-admin ClusterRoleBinding and ClusterRole.
+	crbName := defaultroles.ProjectAdminClusterRoleName(project.Name)
+	if err := r.deleteClusterRoleBindingFn(
+		ctx,
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: crbName}},
+	); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("error deleting ClusterRoleBinding %q: %w", crbName, err)
+	}
+	if err := r.deleteClusterRoleFn(
+		ctx,
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: crbName}},
+	); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("error deleting ClusterRole %q: %w", crbName, err)
+	}
+
+	// Get namespace for the Project
+	ns := &corev1.Namespace{}
+	err := r.getNamespaceFn(ctx, types.NamespacedName{Name: project.Name}, ns)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// Namespace already deleted or never existed, just remove finalizer
+			// from project
+			logger.Debug("namespace not found, removing project finalizer")
+			if err = r.removeFinalizerFn(ctx, r.client, project); err != nil {
+				return fmt.Errorf("failed to remove finalizer from project %q: %w", project.Name, err)
+			}
+			return nil
+		}
+		return fmt.Errorf("error getting namespace %q: %w", project.Name, err)
+	}
+
+	// Remove finalizer from namespace
+	if err = r.removeFinalizerFn(ctx, r.client, ns); err != nil {
+		return fmt.Errorf("failed to remove finalizer from namespace %q: %w", ns.Name, err)
+	}
+
+	if !shouldKeepNamespace(project, ns) {
+		logger.Debug("keep-namespace annotation absent; deleting namespace")
+		if err = r.deleteNamespaceFn(ctx, ns); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("error deleting namespace %q: %w", ns.Name, err)
+		}
+	}
+
+	// Remove finalizer from Project
+	if err = r.removeFinalizerFn(ctx, r.client, project); err != nil {
+		return fmt.Errorf("failed to remove finalizer from project %q: %w", project.Name, err)
+	}
+	return nil
+}
+
+// syncProject ensures the existence of the Project's namespace and any
+// resources that are required for the Project to function properly. It
+// returns an updated ProjectStatus.
+func (r *reconciler) syncProject(
+	ctx context.Context,
+	project *kargoapi.Project,
+) (kargoapi.ProjectStatus, error) {
+	status := project.Status.DeepCopy()
+
+	conditions.Set(status, &metav1.Condition{
+		Type:               kargoapi.ConditionTypeReconciling,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Syncing",
+		Message:            "Ensuring project namespace and permissions",
+		ObservedGeneration: project.GetGeneration(),
+	})
+	conditions.Set(status, &metav1.Condition{
+		Type:               kargoapi.ConditionTypeReady,
+		Status:             metav1.ConditionFalse,
+		Reason:             "Syncing",
+		Message:            "Ensuring project namespace and permissions",
+		ObservedGeneration: project.GetGeneration(),
+	})
+
+	if err := r.ensureNamespaceFn(ctx, project); err != nil {
+		if errors.Is(err, errProjectNamespaceExists) {
+			// Stalled is a special condition because this won't be resolved without
+			// user intervention.
+			conditions.Set(status, &metav1.Condition{
+				Type:   kargoapi.ConditionTypeStalled,
+				Status: metav1.ConditionTrue,
+				Reason: "ExistingNamespaceMissingLabel",
+				Message: fmt.Sprintf(
+					"Namespace %q already exists but is not labeled as a Project namespace using label %q",
+					project.Name,
+					kargoapi.LabelKeyProject,
+				),
+				ObservedGeneration: project.GetGeneration(),
+			})
+		} else {
+			conditions.Delete(status, kargoapi.ConditionTypeStalled)
+		}
+		conditions.Set(status, &metav1.Condition{
+			Type:               kargoapi.ConditionTypeReady,
+			Status:             metav1.ConditionFalse,
+			Reason:             "EnsuringNamespaceFailed",
+			Message:            "Failed to ensure existence of project namespace: " + err.Error(),
+			ObservedGeneration: project.GetGeneration(),
+		})
+		return *status, fmt.Errorf("error ensuring namespace: %w", err)
+	}
+
+	if err := r.ensureSystemPermissionsFn(ctx, project); err != nil {
+		conditions.Set(status, &metav1.Condition{
+			Type:   kargoapi.ConditionTypeReady,
+			Status: metav1.ConditionFalse,
+			Reason: "EnsuringSystemPermissionsFailed",
+			Message: "Failed to ensure Project permissions for system " +
+				"ServiceAccounts: " + err.Error(),
+			ObservedGeneration: project.GetGeneration(),
+		})
+		return *status, fmt.Errorf(
+			"error ensuring Project permissions for system ServiceAccounts: %w",
+			err,
+		)
+	}
+
+	if r.cfg.ManageControllerRoleBindings {
+		if err := r.ensureControllerPermissionsFn(ctx, project); err != nil {
+			conditions.Set(status, &metav1.Condition{
+				Type:               kargoapi.ConditionTypeReady,
+				Status:             metav1.ConditionFalse,
+				Reason:             "EnsuringControllerPermissionsFailed",
+				Message:            "Failed to ensure project permissions for controller: " + err.Error(),
+				ObservedGeneration: project.GetGeneration(),
+			})
+			return *status, fmt.Errorf("error ensuring controller permissions: %w", err)
+		}
+	}
+
+	if err := r.ensureDefaultUserRolesFn(ctx, project); err != nil {
+		conditions.Set(status, &metav1.Condition{
+			Type:   kargoapi.ConditionTypeReady,
+			Status: metav1.ConditionFalse,
+			Reason: "EnsuringDefaultUserRoles",
+			Message: "Failed to ensure existence of default project " +
+				"ServiceAccount, Roles, and RoleBindings: " + err.Error(),
+			ObservedGeneration: project.GetGeneration(),
+		})
+		return *status, fmt.Errorf("error ensuring default project roles: %w", err)
+	}
+
+	setupContribs, err := defaultProjectSetupContributorRegistry.GetAll(ctx, project)
+	if err != nil {
+		return *status, fmt.Errorf("error getting project setup contributors: %w", err)
+	}
+	for _, contrib := range setupContribs {
+		if err := contrib.Value(ctx, project); err != nil {
+			conditions.Set(status, &metav1.Condition{
+				Type:               kargoapi.ConditionTypeReady,
+				Status:             metav1.ConditionFalse,
+				Reason:             "EnsuringExtendedPermissionsFailed",
+				Message:            "Failed to ensure existence of extended permissions: " + err.Error(),
+				ObservedGeneration: project.GetGeneration(),
+			})
+			return *status, fmt.Errorf("error ensuring extended permissions: %w", err)
+		}
+	}
+
+	conditions.Delete(status, kargoapi.ConditionTypeReconciling)
+	conditions.Set(status, &metav1.Condition{
+		Type:               kargoapi.ConditionTypeReady,
+		Status:             metav1.ConditionTrue,
+		Reason:             "Synced",
+		Message:            "Project is synced and ready for use",
+		ObservedGeneration: project.GetGeneration(),
+	})
+	return *status, nil
+}
+
+func (r *reconciler) ensureNamespace(ctx context.Context, project *kargoapi.Project) error {
+	logger := logging.LoggerFromContext(ctx).WithValues("project", project.Name)
+
+	// Note: We intentionally do not set an owner reference from the Namespace to the Project.
+	// Two-way deletion semantics between a Project and its Namespace are instead implemented via
+	// finalizers: this controller adds a finalizer to the Namespace, and the Namespace reconciler
+	// uses it to delete the Project when the Namespace is deleted. Owner references are avoided
+	// because they break foreground cascade deletion of the Project (the Namespace would block on
+	// garbage collection) and can leave the Namespace pointing at a non-existent Project. See
+	// https://github.com/akuity/kargo/issues/4627. The Namespace reconciler strips any Project
+	// owner reference it finds.
+
+	ns := &corev1.Namespace{}
+	if err := r.getNamespaceFn(
+		ctx,
+		types.NamespacedName{Name: project.Name},
+		ns,
+	); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("error getting namespace %q: %w", project.Name, err)
+	} else if err == nil {
+		// We found an existing namespace with the same name as the Project. It's
+		// only a problem if it is not labeled as a Project namespace.
+		if ns.Labels[kargoapi.LabelKeyProject] != kargoapi.LabelValueTrue {
+			return fmt.Errorf(
+				"failed to sync Project %q with namespace %q: %w",
+				project.Name, project.Name, errProjectNamespaceExists,
+			)
+		}
+
+		// always ensure finalizer is present on the namespace
+		updated, err := r.ensureFinalizerFn(ctx, r.client, ns)
+		if err != nil {
+			return fmt.Errorf("error ensuring finalizer on namespace %q: %w", project.Name, err)
+		}
+		if updated {
+			logger.Debug("added finalizer to namespace")
+		}
+		return nil
+	}
+
+	// If we get to here, we had a not found error and we can proceed with
+	// creating the namespace.
+
+	logger.Debug("namespace does not exist yet; creating namespace")
+
+	ns = &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: project.Name,
+			Labels: map[string]string{
+				kargoapi.LabelKeyProject: kargoapi.LabelValueTrue,
+			},
+		},
+	}
+	controllerutil.AddFinalizer(ns, kargoapi.FinalizerName)
+	if err := r.createNamespaceFn(ctx, ns); err != nil {
+		return fmt.Errorf("error creating namespace %q: %w", project.Name, err)
+	}
+	logger.Debug("created namespace")
+
+	return nil
+}
+
+// ensureSystemPermissions ensures that system-level ServiceAccounts, including
+// that for the Kargo admin, have all necessary permissions to operate on the
+// specified Project. This excludes permissions for the controllers, which have
+// their own dedicated method for ensuring their permissions.
+func (r *reconciler) ensureSystemPermissions(
+	ctx context.Context,
+	project *kargoapi.Project,
+) error {
+	logger := logging.LoggerFromContext(ctx).WithValues(
+		"project", project.Name,
+		"name", project.Name,
+		"namespace", project.Name,
+	)
+
+	roleBindings := []rbacv1.RoleBinding{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kargo-project-admin",
+				Namespace: project.Name,
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     "kargo-project-admin",
+			},
+			Subjects: []rbacv1.Subject{
+				{
+					Kind:      "ServiceAccount",
+					Name:      "kargo-api",
+					Namespace: r.cfg.KargoNamespace,
+				},
+				{
+					Kind:      "ServiceAccount",
+					Name:      "kargo-admin",
+					Namespace: r.cfg.KargoNamespace,
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "kargo-project-secrets-reader",
+				Namespace: project.Name,
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     projectSecretsReaderClusterRoleName,
+			},
+			Subjects: []rbacv1.Subject{{
+				Kind:      "ServiceAccount",
+				Name:      "kargo-external-webhooks-server",
+				Namespace: r.cfg.KargoNamespace,
+			}},
+		},
+	}
+	for i := range roleBindings {
+		desired := &roleBindings[i]
+		rbLogger := logger.WithValues("roleBinding", desired.Name)
+		existing := &rbacv1.RoleBinding{}
+		if err := r.client.Get(
+			ctx,
+			client.ObjectKeyFromObject(desired),
+			existing,
+		); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return fmt.Errorf(
+					"error getting RoleBinding %q in Project namespace %q: %w",
+					desired.Name, project.Name, err,
+				)
+			}
+			if err = r.createRoleBindingFn(ctx, desired); err != nil {
+				return fmt.Errorf(
+					"error creating RoleBinding %q in Project namespace %q: %w",
+					desired.Name, project.Name, err,
+				)
+			}
+			rbLogger.Debug("created RoleBinding in Project namespace")
+			continue
+		}
+		if reflect.DeepEqual(existing.Subjects, desired.Subjects) {
+			continue
+		}
+		existing.Subjects = desired.Subjects
+		if err := r.client.Update(ctx, existing); err != nil {
+			return fmt.Errorf(
+				"error updating RoleBinding %q in Project namespace %q: %w",
+				desired.Name, project.Name, err,
+			)
+		}
+		rbLogger.Debug("updated RoleBinding")
+	}
+
+	return nil
+}
+
+func (r *reconciler) ensureControllerPermissions(
+	ctx context.Context,
+	project *kargoapi.Project,
+) error {
+	logger := logging.LoggerFromContext(ctx).WithValues(
+		"project", project.Name,
+		"namespace", project.Name,
+	)
+
+	// Get all ServiceAccounts labeled as controller ServiceAccounts
+	controllerSAs := &corev1.ServiceAccountList{}
+	if err := r.client.List(
+		ctx, controllerSAs,
+		client.InNamespace(r.cfg.KargoNamespace),
+		client.MatchingLabels{
+			controllerServiceAccountLabelKey: controllerServiceAccountLabelValue,
+		},
+	); err != nil {
+		return fmt.Errorf("error listing controller ServiceAccounts: %w", err)
+	}
+
+	// Create/update RoleBindings for each ServiceAccount
+	for _, controllerSA := range controllerSAs.Items {
+		sa := &controllerSA
+		if controllerutil.AddFinalizer(sa, kargoapi.FinalizerName) {
+			if err := r.client.Update(ctx, sa); err != nil {
+				return fmt.Errorf(
+					"error adding finalizer to controller ServiceAccount %q in namespace %q: %w",
+					sa.Name, sa.Namespace, err,
+				)
+			}
+		}
+
+		roleBindingName := getRoleBindingName(sa.Name)
+		saLogger := logger.WithValues(
+			"serviceAccount", sa.Name,
+			corev1.ServiceAccountNameKey, sa.Namespace,
+			"roleBinding", roleBindingName,
+		)
+
+		roleBinding := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      roleBindingName,
+				Namespace: project.Name,
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "ClusterRole",
+				Name:     controllerReadSecretsClusterRoleName,
+			},
+			Subjects: []rbacv1.Subject{
+				{
+					Kind:      "ServiceAccount",
+					Name:      sa.Name,
+					Namespace: sa.Namespace,
+				},
+			},
+		}
+
+		existing := &rbacv1.RoleBinding{}
+		if err := r.client.Get(
+			ctx,
+			client.ObjectKeyFromObject(roleBinding),
+			existing,
+		); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return fmt.Errorf(
+					"error getting RoleBinding %q in Project namespace %q: %w",
+					roleBinding.Name, project.Name, err,
+				)
+			}
+			if err = r.client.Create(ctx, roleBinding); err != nil {
+				return fmt.Errorf(
+					"error creating RoleBinding %q for ServiceAccount %q in Project namespace %q: %w",
+					roleBinding.Name, sa.Name, project.Name, err,
+				)
+			}
+			saLogger.Debug("created RoleBinding")
+			continue
+		}
+		if reflect.DeepEqual(existing.Subjects, roleBinding.Subjects) {
+			continue
+		}
+		existing.Subjects = roleBinding.Subjects
+		if err := r.client.Update(ctx, existing); err != nil {
+			return fmt.Errorf(
+				"error updating RoleBinding %q in Project namespace %q: %w",
+				roleBinding.Name, project.Name, err,
+			)
+		}
+		saLogger.Debug("updated RoleBinding")
+	}
+
+	return nil
+}
+
+func (r *reconciler) ensureDefaultUserRoles(
+	ctx context.Context,
+	project *kargoapi.Project,
+) error {
+	logger := logging.LoggerFromContext(ctx).WithValues("project", project.Name)
+
+	allRoles := defaultroles.Names()
+	saAnnotations := map[string]string{
+		rbacapi.AnnotationKeyManaged: rbacapi.AnnotationValueTrue,
+	}
+	// The creator is mapped to the default roles only when Kargo created the
+	// Project's namespace. A namespace that already existed may hold resources
+	// and grants that belong to someone else.
+	if creator, ok := project.Annotations[kargoapi.AnnotationKeyCreateActor]; ok &&
+		project.Annotations[kargoapi.AnnotationKeyNamespaceCreated] == kargoapi.AnnotationValueTrue &&
+		!strings.HasPrefix(creator, kargoapi.EventActorKubernetesUserPrefix) {
+		if parts := strings.SplitN(creator, ":", 2); len(parts) == 2 {
+			saAnnotations[rbacapi.AnnotationKeyOIDCClaims] = fmt.Sprintf("{%q:[%q]}", parts[0], parts[1])
+		}
+	}
+	for _, saName := range allRoles {
+		saLogger := logger.WithValues(
+			"name", saName,
+			"namespace", project.Name,
+		)
+		desired := &corev1.ServiceAccount{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        saName,
+				Namespace:   project.Name,
+				Annotations: saAnnotations,
+			},
+		}
+		if err := r.client.Get(
+			ctx,
+			types.NamespacedName{Name: saName, Namespace: project.Name},
+			&corev1.ServiceAccount{},
+		); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return fmt.Errorf(
+					"error getting ServiceAccount %q in project namespace %q: %w",
+					saName, project.Name, err,
+				)
+			}
+			if err = r.createServiceAccountFn(ctx, desired); err != nil {
+				return fmt.Errorf(
+					"error creating ServiceAccount %q in project namespace %q: %w",
+					saName, project.Name, err,
+				)
+			}
+			saLogger.Debug("created ServiceAccount in project namespace")
+		}
+	}
+
+	roles := make([]*rbacv1.Role, len(allRoles))
+	for i, roleName := range allRoles {
+		rules, err := defaultroles.Rules(ctx, roleName)
+		if err != nil {
+			return err
+		}
+		roles[i] = &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      roleName,
+				Namespace: project.Name,
+				Annotations: map[string]string{
+					rbacapi.AnnotationKeyManaged: rbacapi.AnnotationValueTrue,
+				},
+			},
+			Rules: rules,
+		}
+	}
+	for _, role := range roles {
+		roleLogger := logger.WithValues(
+			"name", role.Name,
+			"namespace", project.Name,
+		)
+		existing := &rbacv1.Role{}
+		if err := r.client.Get(
+			ctx,
+			client.ObjectKeyFromObject(role),
+			existing,
+		); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return fmt.Errorf(
+					"error getting Role %q in project namespace %q: %w",
+					role.Name, project.Name, err,
+				)
+			}
+			if err = r.createRoleFn(ctx, role); err != nil {
+				return fmt.Errorf(
+					"error creating Role %q in project namespace %q: %w",
+					role.Name, project.Name, err,
+				)
+			}
+			roleLogger.Debug("created Role in project namespace")
+			continue
+		}
+		if reflect.DeepEqual(existing.Rules, role.Rules) {
+			continue
+		}
+		existing.Rules = role.Rules
+		if err := r.client.Update(ctx, existing); err != nil {
+			return fmt.Errorf(
+				"error updating Role %q in project namespace %q: %w",
+				role.Name, project.Name, err,
+			)
+		}
+		roleLogger.Debug("updated Role in project namespace")
+	}
+
+	for _, rbName := range allRoles {
+		rbLogger := logger.WithValues(
+			"name", rbName,
+			"namespace", project.Name,
+		)
+		desired := &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      rbName,
+				Namespace: project.Name,
+				Annotations: map[string]string{
+					rbacapi.AnnotationKeyManaged: rbacapi.AnnotationValueTrue,
+				},
+			},
+			RoleRef: rbacv1.RoleRef{
+				APIGroup: rbacv1.GroupName,
+				Kind:     "Role",
+				Name:     rbName,
+			},
+			Subjects: []rbacv1.Subject{{
+				Kind:      "ServiceAccount",
+				Name:      rbName,
+				Namespace: project.Name,
+			}},
+		}
+		existing := &rbacv1.RoleBinding{}
+		if err := r.client.Get(
+			ctx,
+			client.ObjectKeyFromObject(desired),
+			existing,
+		); err != nil {
+			if !apierrors.IsNotFound(err) {
+				return fmt.Errorf(
+					"error getting RoleBinding %q in project namespace %q: %w",
+					rbName, project.Name, err,
+				)
+			}
+			if err = r.createRoleBindingFn(ctx, desired); err != nil {
+				return fmt.Errorf(
+					"error creating RoleBinding %q in project namespace %q: %w",
+					rbName, project.Name, err,
+				)
+			}
+			rbLogger.Debug("created RoleBinding in project namespace")
+			continue
+		}
+		if reflect.DeepEqual(existing.Subjects, desired.Subjects) {
+			continue
+		}
+		existing.Subjects = desired.Subjects
+		if err := r.client.Update(ctx, existing); err != nil {
+			return fmt.Errorf(
+				"error updating RoleBinding %q in project namespace %q: %w",
+				rbName, project.Name, err,
+			)
+		}
+		rbLogger.Debug("updated RoleBinding in project namespace")
+	}
+
+	// This ClusterRole allows those bound to it to update and delete one specific
+	// Project. This is necessary since Projects are cluster-scoped, meaning this
+	// permission cannot be defined anywhere except at the cluster-level.
+	crName := defaultroles.ProjectAdminClusterRoleName(project.Name)
+	crLogger := logger.WithValues("name", crName)
+	desiredCR := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: crName},
+		Rules:      defaultroles.ProjectAdminClusterRules(project.Name),
+	}
+	existingCR := &rbacv1.ClusterRole{}
+	if err := r.client.Get(ctx, client.ObjectKeyFromObject(desiredCR), existingCR); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("error getting ClusterRole %q: %w", crName, err)
+		}
+		if err = r.createClusterRoleFn(ctx, desiredCR); err != nil {
+			return fmt.Errorf("error creating ClusterRole %q: %w", crName, err)
+		}
+		crLogger.Debug("created ClusterRole")
+	} else if !reflect.DeepEqual(existingCR.Rules, desiredCR.Rules) {
+		existingCR.Rules = desiredCR.Rules
+		if err := r.client.Update(ctx, existingCR); err != nil {
+			return fmt.Errorf("error updating ClusterRole %q: %w", crName, err)
+		}
+		crLogger.Debug("updated ClusterRole")
+	}
+
+	crbName := crName
+	crbLogger := logger.WithValues("name", crbName)
+	desiredCRB := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: crbName},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "ClusterRole",
+			Name:     crName,
+		},
+		Subjects: []rbacv1.Subject{{
+			Kind:      "ServiceAccount",
+			Name:      defaultroles.AdminRoleName,
+			Namespace: project.Name,
+		}},
+	}
+	existingCRB := &rbacv1.ClusterRoleBinding{}
+	if err := r.client.Get(ctx, client.ObjectKeyFromObject(desiredCRB), existingCRB); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return fmt.Errorf("error getting ClusterRoleBinding %q: %w", crbName, err)
+		}
+		if err = r.createClusterRoleBindingFn(ctx, desiredCRB); err != nil {
+			return fmt.Errorf("error creating ClusterRoleBinding %q: %w", crbName, err)
+		}
+		crbLogger.Debug("created ClusterRoleBinding")
+	} else if !reflect.DeepEqual(existingCRB.Subjects, desiredCRB.Subjects) {
+		existingCRB.Subjects = desiredCRB.Subjects
+		if err := r.client.Update(ctx, existingCRB); err != nil {
+			return fmt.Errorf("error updating ClusterRoleBinding %q: %w", crbName, err)
+		}
+		crbLogger.Debug("updated ClusterRoleBinding")
+	}
+
+	return nil
+}
+
+func (r *reconciler) patchProjectStatus(
+	ctx context.Context,
+	project *kargoapi.Project,
+	status kargoapi.ProjectStatus,
+) error {
+	return kubeclient.PatchStatus(
+		ctx,
+		r.client,
+		project,
+		func(s *kargoapi.ProjectStatus) {
+			*s = status
+		},
+	)
+}
+
+// shouldKeepNamespace determines if a Namespace should be kept during Project
+// cleanup based on the keep-namespace annotation on either the Project or
+// Namespace.
+func shouldKeepNamespace(project *kargoapi.Project, ns *corev1.Namespace) bool {
+	return project.Annotations[kargoapi.AnnotationKeyKeepNamespace] == kargoapi.AnnotationValueTrue ||
+		ns.Annotations[kargoapi.AnnotationKeyKeepNamespace] == kargoapi.AnnotationValueTrue
+}
+
+func getRoleBindingName(serviceAccountName string) string {
+	return fmt.Sprintf("%s-read-secrets", serviceAccountName)
+}

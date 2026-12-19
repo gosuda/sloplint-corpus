@@ -1,0 +1,156 @@
+package acp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"slices"
+	"time"
+
+	"github.com/compozy/compozy/internal/subprocess"
+)
+
+var (
+	_ Launcher = (*localLauncher)(nil)
+	_ Handle   = (*localProcessHandle)(nil)
+)
+
+type localLauncher struct {
+	logger      *slog.Logger
+	stopTimeout time.Duration
+	// stderrSink receives live subprocess stderr. It stays nil for normal
+	// sessions; authentication flows set it to the operator's local writer so
+	// live login progress never enters persisted diagnostics.
+	stderrSink    io.Writer
+	niceness      int
+	installations *npxInstallations
+}
+
+type localProcessHandle struct {
+	process *subprocess.Process
+	cwd     string
+}
+
+// NewLocalLauncher returns the local daemon-host subprocess launcher.
+func NewLocalLauncher(logger *slog.Logger, stopTimeout time.Duration) Launcher {
+	return newLocalLauncher(logger, stopTimeout, 0)
+}
+
+func newLocalLauncher(logger *slog.Logger, stopTimeout time.Duration, niceness int) *localLauncher {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if stopTimeout <= 0 {
+		stopTimeout = defaultStopTimeout
+	}
+	return &localLauncher{
+		logger:        logger,
+		stopTimeout:   stopTimeout,
+		niceness:      niceness,
+		installations: processInstallations,
+	}
+}
+
+func (l *localLauncher) Launch(
+	ctx context.Context,
+	spec LaunchSpec,
+) (Handle, error) {
+	if ctx == nil {
+		return nil, errors.New("acp: launch context is required")
+	}
+	prepared, err := l.PrepareLaunch(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := l.prepareNPX(ctx, prepared); err != nil {
+		return nil, err
+	}
+
+	managed, err := subprocess.Launch(ctx, subprocess.LaunchConfig{
+		Command:          prepared.ResolvedExecutable,
+		Executable:       prepared.ResolvedExecutable,
+		Args:             append([]string(nil), prepared.Args...),
+		Dir:              prepared.Cwd,
+		Env:              slices.Clone(prepared.Env),
+		Logger:           l.logger,
+		StderrSink:       l.stderrSink,
+		DisableTransport: true,
+		ShutdownTimeout:  l.stopTimeout,
+		Niceness:         l.niceness,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("acp: start subprocess %s: %w", launchCommandIdentity(prepared.Command), err)
+	}
+
+	return &localProcessHandle{
+		process: managed,
+		cwd:     prepared.Cwd,
+	}, nil
+}
+
+func (h *localProcessHandle) PID() int {
+	if h == nil || h.process == nil {
+		return 0
+	}
+	return h.process.PID()
+}
+
+func (h *localProcessHandle) Cwd() string {
+	if h == nil {
+		return ""
+	}
+	return h.cwd
+}
+
+func (h *localProcessHandle) Stdin() io.WriteCloser {
+	if h == nil || h.process == nil {
+		return nil
+	}
+	return h.process.Stdin()
+}
+
+func (h *localProcessHandle) Stdout() io.ReadCloser {
+	if h == nil || h.process == nil {
+		return nil
+	}
+	return h.process.Stdout()
+}
+
+func (h *localProcessHandle) Stderr() string {
+	if h == nil || h.process == nil {
+		return ""
+	}
+	return h.process.Stderr()
+}
+
+func (h *localProcessHandle) Done() <-chan struct{} {
+	if h == nil || h.process == nil {
+		done := make(chan struct{})
+		close(done)
+		return done
+	}
+	return h.process.Done()
+}
+
+func (h *localProcessHandle) Wait() error {
+	if h == nil || h.process == nil {
+		return nil
+	}
+	return h.process.Wait()
+}
+
+func (h *localProcessHandle) ExitStatus() (subprocess.ExitStatus, bool) {
+	if h == nil || h.process == nil {
+		return subprocess.ExitStatus{}, false
+	}
+	return h.process.ExitStatus()
+}
+
+func (h *localProcessHandle) Stop(ctx context.Context) error {
+	if h == nil || h.process == nil {
+		return nil
+	}
+	return h.process.Shutdown(ctx)
+}

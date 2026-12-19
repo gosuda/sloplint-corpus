@@ -1,0 +1,41 @@
+package api_server
+
+import (
+	"sort"
+
+	"github.com/emicklei/go-restful/v3"
+
+	"github.com/kumahq/kuma/v3/pkg/api-server/mappers"
+	"github.com/kumahq/kuma/v3/pkg/api-server/types"
+	"github.com/kumahq/kuma/v3/pkg/core/resources/model"
+)
+
+func addPoliciesWsEndpoints(ws *restful.WebService, isGlobal bool, isFederatedZone bool, readOnly bool, defs []model.ResourceTypeDescriptor) {
+	ws.Route(ws.GET("/policies").To(handle(func(_ *restful.Request) (any, error) {
+		response := types.PoliciesResponse{}
+		for _, def := range defs {
+			if !def.IsPolicy {
+				continue
+			}
+			response.Policies = append(response.Policies, types.PolicyEntry{
+				Name:                string(def.Name),
+				ReadOnly:            readOnly || def.IsReadOnly(isGlobal, isFederatedZone),
+				Path:                def.WsPath,
+				SingularDisplayName: def.SingularDisplayName,
+				PluralDisplayName:   def.PluralDisplayName,
+				IsExperimental:      false,
+				IsTargetRefBased:    true,
+				IsInbound:           def.SupportsInbound(),
+				IsOutbound:          def.HasToTargetRef,
+			})
+		}
+		sort.SliceStable(response.Policies, func(i, j int) bool {
+			return response.Policies[i].Name < response.Policies[j].Name
+		})
+
+		return response, nil
+	})))
+	ws.Route(ws.GET("/_resources").To(handle(func(_ *restful.Request) (any, error) {
+		return mappers.MapResourceTypeDescription(defs, readOnly, isGlobal, isFederatedZone), nil
+	})))
+}

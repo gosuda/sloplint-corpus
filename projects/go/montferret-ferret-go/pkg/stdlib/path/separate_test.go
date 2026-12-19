@@ -1,0 +1,72 @@
+package path_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/MontFerret/ferret/v2/pkg/runtime"
+
+	. "github.com/smartystreets/goconvey/convey"
+
+	"github.com/MontFerret/ferret/v2/pkg/stdlib/path"
+)
+
+func TestSeparate(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("Wrong argument", t, func() {
+		var err error
+		_, err = path.Separate(callCtx, runtime.NewInt(0))
+
+		So(err, ShouldBeError)
+	})
+
+	Convey("Separate('http://site.com/logo.png') should return ['http://site.com/', 'logo.png']", t, func() {
+		out, _ := path.Separate(
+			callCtx,
+			runtime.NewString("http://site.com/logo.png"),
+		)
+
+		expected := runtime.NewArrayWith(runtime.NewString("http://site.com/"), runtime.NewString("logo.png"))
+		So(out, ShouldResemble, expected)
+	})
+
+	Convey("Separate('/') should return ['/', '']", t, func() {
+		out, _ := path.Separate(
+			callCtx,
+			runtime.NewString("/"),
+		)
+
+		expected := runtime.NewArrayWith(runtime.NewString("/"), runtime.NewString(""))
+		So(out, ShouldResemble, expected)
+	})
+
+	Convey("Separate('file') should return ['', 'file']", t, func() {
+		out, _ := path.Separate(
+			callCtx,
+			runtime.NewString("file"),
+		)
+
+		expected := runtime.NewArrayWith(runtime.NewString(""), runtime.NewString("file"))
+		So(out, ShouldResemble, expected)
+	})
+
+	Convey("Separate('') should return ['', '']", t, func() {
+		out, _ := path.Separate(
+			callCtx,
+			runtime.NewString(""),
+		)
+
+		expected := runtime.NewArrayWith(runtime.NewString(""), runtime.NewString(""))
+		So(out, ShouldResemble, expected)
+	})
+
+	Convey("Separate('/a/b/c') should return ['/a/b/', 'c']", t, func() {
+		out, _ := path.Separate(
+			callCtx,
+			runtime.NewString("/a/b/c"),
+		)
+
+		expected := runtime.NewArrayWith(runtime.NewString("/a/b/"), runtime.NewString("c"))
+		So(out, ShouldResemble, expected)
+	})
+}

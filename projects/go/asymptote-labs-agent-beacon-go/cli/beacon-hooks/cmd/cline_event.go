@@ -1,0 +1,635 @@
+package cmd
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+
+	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve"
+	hookdiff "github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve/diff"
+	"github.com/asymptote-labs/agent-beacon/pkg/asymptoteobserve/toolclass"
+	"github.com/spf13/cobra"
+)
+
+// cline-event is the single entry point for every Cline lifecycle payload.
+//
+// Cline delivers its hooks through an in-process plugin whose handlers all fire in the same
+// process, so one command that receives a typed envelope is a better fit than the
+// command-per-hook shape used for runtimes that exec a separate hook per event. This mirrors how
+// opencode is integrated.
+var clineEventCmd = &cobra.Command{
+	Use:   "cline-event",
+	Short: "Record Cline hook telemetry",
+	Long:  `cline-event receives raw Beacon Cline plugin payloads and writes local endpoint telemetry.`,
+	Run:   runClineEvent,
+}
+
+func init() {
+	rootCmd.AddCommand(clineEventCmd)
+}
+
+func runClineEvent(cmd *cobra.Command, args []string) {
+	recordRuntimeEnvelope("cline", clineEndpointEvents)
+	outputJSON(emptyResponse)
+}
+
+// The lifecycle points Beacon records, independent of which name Cline used to announce them.
+const (
+	clineStageTaskStart  = "task_start"
+	clineStagePrompt     = "prompt"
+	clineStageToolBefore = "tool_before"
+	clineStageToolAfter  = "tool_after"
+	clineStageTaskEnd    = "task_end"
+	clineStageTaskCancel = "task_cancel"
+	clineStageTaskError  = "task_error"
+)
+
+// clineStage decides which lifecycle point a payload describes.
+//
+// Cline names the same points more than one way, and Beacon has to accept all of them because two
+// different surfaces produce these payloads. The plugin SDK exposes handlers (beforeRun,
+// beforeTool, afterTool, afterRun) over a documented stage list that spells them differently
+// (run_start, tool_call_before, tool_call_after, run_end), and Cline's file-based hooks name the
+// script after the hook itself (PreToolUse, PostToolUse, TaskStart) and pass the same name back in
+// the payload's `hookName` base field. Recognizing every spelling is what lets one mapper serve
+// both surfaces instead of two mappers disagreeing about the same task.
+//
+// Matching is done on letters and digits only, lowercased, so PreToolUse, pre_tool_use and
+// tool_call_before all reduce to a single comparison instead of a case list per spelling.
+func clineStage(input map[string]interface{}) string {
+	var normalized strings.Builder
+	for _, r := range strings.ToLower(getFirstStr(input, "type", "hookName", "hook_name", "stage", "event")) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			normalized.WriteRune(r)
+		}
+	}
+	switch normalized.String() {
+	case "beforerun", "runstart", "sessionstart", "taskstart", "taskresume":
+		return clineStageTaskStart
+	case "userpromptsubmit", "promptsubmit", "input":
+		return clineStagePrompt
+	case "beforetool", "toolcallbefore", "pretooluse":
+		return clineStageToolBefore
+	case "aftertool", "toolcallafter", "posttooluse":
+		return clineStageToolAfter
+	case "afterrun", "runend", "sessionshutdown", "taskcomplete":
+		return clineStageTaskEnd
+	case "taskcancel":
+		return clineStageTaskCancel
+	case "stoperror", "error":
+		return clineStageTaskError
+	default:
+		return ""
+	}
+}
+
+// clineEndpointEvents maps one Cline payload onto the endpoint events it justifies.
+//
+// An unrecognized stage returns nothing rather than a generic event. Cline streams runtime events
+// well beyond the lifecycle points above, and turning each into an undifferentiated
+// "something happened" record would fill the runtime log with rows no query asks for.
+func clineEndpointEvents(input map[string]interface{}, sessionID string) []normalizedEvent {
+	event := clineBaseEvent(input, sessionID)
+	one := func(action, severity, message string, ev *asymptoteobserve.Event) []normalizedEvent {
+		return []normalizedEvent{{action: action, severity: severity, message: message, event: ev}}
+	}
+
+	switch clineStage(input) {
+	case clineStageTaskStart:
+		events := one("session.started", "info", "Cline task started", event)
+		// Cline's run-start context carries the message that started the task, so the prompt is
+		// recorded from the same payload rather than waiting for a prompt hook that only the
+		// file-based surface has.
+		if prompt := clinePromptText(input); prompt != "" {
+			events = append(events, clinePromptEvents(new(asymptoteobserve.CloneEvent(*event)), prompt)...)
+		}
+		return events
+	case clineStagePrompt:
+		prompt := clinePromptText(input)
+		if prompt == "" {
+			return nil
+		}
+		return clinePromptEvents(event, prompt)
+	case clineStageToolBefore:
+		setClineTool(event, input, false)
+		return one("tool.invoked", "info", "Cline tool invoked", event)
+	case clineStageToolAfter:
+		return clineToolAfterEvents(input, event)
+	case clineStageTaskEnd:
+		// A task end does not imply a task success. The plugin surface has one run-completion
+		// handler for all three outcomes, so a cancel or a failure arrives here rather than at
+		// the cancel and error stages, which only the file-based surface names separately.
+		switch clineTaskOutcome(input) {
+		case clineOutcomeCancelled:
+			return clineCancelEvents(input, event, one)
+		case clineOutcomeFailed:
+			return clineErrorEvents(input, event, one)
+		}
+		setClineUsage(event, input)
+		return one("session.ended", "info", "Cline task completed", event)
+	case clineStageTaskCancel:
+		return clineCancelEvents(input, event, one)
+	case clineStageTaskError:
+		return clineErrorEvents(input, event, one)
+	default:
+		return nil
+	}
+}
+
+// clineBaseEvent builds the event every Cline event starts from.
+//
+// The workspace is resolved for "cline" by name rather than through platformFlag, as the shared
+// enrichment step resolves the rest (recordRuntimeEnvelope). The shared helpers once defaulted to
+// the flag, which made this depend on how the binary was invoked: without --platform cline the
+// default reader found none of Cline's keys and the event carried no working directory, repository
+// or branch, while the file path beside it resolved correctly because that path already named the
+// runtime.
+func clineBaseEvent(input map[string]interface{}, sessionID string) *asymptoteobserve.Event {
+	event := sessionEventForPlatform(sessionID, input, "cline")
+	event.Raw = map[string]interface{}{"cline": input}
+	event.Model = clineModel(input)
+	return event
+}
+
+// clinePromptEvents is the prompt event plus, when the prompt carries a handoff marker, the
+// session.handoff link.
+func clinePromptEvents(event *asymptoteobserve.Event, prompt string) []normalizedEvent {
+	events := []normalizedEvent{clinePromptEvent(event, prompt)}
+	if link, ok := handoffLinkEvent(event, prompt); ok {
+		events = append(events, link)
+	}
+	return events
+}
+
+func clinePromptEvent(event *asymptoteobserve.Event, prompt string) normalizedEvent {
+	setPrompt(event, prompt)
+	return normalizedEvent{
+		action: "prompt.submitted", severity: "info",
+		message: "Prompt submitted to Cline", event: event,
+	}
+}
+
+// clinePromptText finds the user's message in a run-start or prompt payload.
+//
+// Reads a nested "input" key, which on a tool payload would be the tool's arguments instead. That
+// is safe because only the two prompt-bearing stages reach here, and stated because the collision
+// is not obvious to the next reader.
+func clinePromptText(input map[string]interface{}) string {
+	if text := getFirstStr(input, "prompt", "userMessage", "user_message", "message", "text"); text != "" {
+		return text
+	}
+	for _, key := range []string{"input", "message", "prompt", "run", "context"} {
+		nested := firstMap(input, key)
+		if nested == nil {
+			continue
+		}
+		if text := getFirstStr(nested, "text", "content", "message", "prompt"); text != "" {
+			return text
+		}
+		if text := clineTextParts(nested["content"]); text != "" {
+			return text
+		}
+	}
+	return clineTextParts(input["content"])
+}
+
+// clineTextParts joins the text of a structured message body, skipping non-text parts.
+func clineTextParts(value interface{}) string {
+	parts, ok := value.([]interface{})
+	if !ok {
+		return ""
+	}
+	var texts []string
+	for _, part := range parts {
+		partMap, ok := part.(map[string]interface{})
+		if !ok {
+			if text, ok := part.(string); ok && text != "" {
+				texts = append(texts, text)
+			}
+			continue
+		}
+		if partType := getFirstStr(partMap, "type"); partType != "" && partType != "text" {
+			continue
+		}
+		if text := getFirstStr(partMap, "text", "content"); text != "" {
+			texts = append(texts, text)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
+// clineModel reports the model behind a payload, qualified by its provider when both are present
+// (asymptoteobserve.JoinModelProvider, the one join every runtime's provider-qualified model goes
+// through).
+//
+// The composite is the transport, not the stored shape. The logging layer splits it back apart on
+// the way out (see normalizeEventModel), writing the bare id to `model` and the prefix to
+// gen_ai.provider.name. Both facts survive, and they survive in separate fields: packing them
+// into one string is what made a Cline turn and an OTLP turn on the same model two different rows
+// in the BY MODEL rollup, since the OTLP path never built a composite.
+func clineModel(input map[string]interface{}) string {
+	model := getFirstStr(input, "model", "modelId", "model_id")
+	provider := getFirstStr(input, "apiProvider", "api_provider", "provider", "providerId", "provider_id")
+	if model == "" {
+		info := firstMap(input, "modelInfo", "model_info", "model", "api", "apiConfiguration")
+		model = getFirstStr(info, "modelId", "model_id", "model", "id", "name")
+		provider = asymptoteobserve.FirstNonEmpty(provider, getFirstStr(info, "apiProvider", "api_provider", "provider", "providerId", "provider_id"))
+	}
+	if model == "" {
+		return ""
+	}
+	return asymptoteobserve.JoinModelProvider(provider, model)
+}
+
+func clineToolName(input map[string]interface{}) string {
+	if tool := getFirstStr(input, "toolName", "tool_name", "tool"); tool != "" {
+		return tool
+	}
+	call := firstMap(input, "toolCall", "tool_call")
+	if tool := getFirstStr(call, "name", "toolName", "tool_name", "tool"); tool != "" {
+		return tool
+	}
+	return getFirstStr(input, "name")
+}
+
+func clineToolInput(input map[string]interface{}) map[string]interface{} {
+	if args := firstMap(input, "input", "toolInput", "tool_input", "arguments", "args", "params"); args != nil {
+		return args
+	}
+	call := firstMap(input, "toolCall", "tool_call")
+	return firstMap(call, "input", "arguments", "args", "params")
+}
+
+func clineToolResponse(input map[string]interface{}) map[string]interface{} {
+	if response := firstMap(input, "result", "toolResult", "tool_result", "output", "response"); response != nil {
+		return response
+	}
+	// A tool that returns a bare string still has a result worth recording, so it is wrapped in the
+	// same shape the map case produces rather than being dropped.
+	if text := getFirstStr(input, "result", "output", "response"); text != "" {
+		return map[string]interface{}{"output": text}
+	}
+	return nil
+}
+
+// clineToolFailure reports whether a completed tool call failed, and the text describing it.
+//
+// Failure and its description are separate answers because a payload can carry one without the
+// other. Reading the text and treating "" as success left the reported bug half-open: an error
+// object of {"code": 2} has no string field at all, and an empty {} has no field, so both were
+// still recorded as successful tool calls -- the quietest way to be wrong, since the event writes
+// and reads as ordinary activity. The presence of the error object is the failure signal; its
+// contents only describe it.
+//
+// The response is read only for keys that name an error explicitly. It deliberately does not read
+// `message`: Cline results carry status text there on success ("File written successfully"), and
+// reading it turned every such completion into a high-severity failure.
+func clineToolFailure(input map[string]interface{}) (string, bool) {
+	if text := getFirstStr(input, "error", "errorMessage", "error_message"); text != "" {
+		return text, true
+	}
+	if errMap := firstMap(input, "error"); errMap != nil {
+		return getFirstStr(errMap, "message", "error", "errorMessage", "error_message", "name", "type", "code"), true
+	}
+	if response := clineToolResponse(input); response != nil {
+		if text := getFirstStr(response, "error", "errorMessage", "error_message"); text != "" {
+			return text, true
+		}
+	}
+	return "", false
+}
+
+// clineToolErrorType names a failed tool call's error for the error.type field.
+//
+// Reads the same keys clineErrorType reads for session errors, which were inconsistent: a session
+// error reported its name while a tool error was always "tool_error", discarding the one detail an
+// investigator would filter on.
+func clineToolErrorType(input map[string]interface{}) string {
+	if errMap := firstMap(input, "error"); errMap != nil {
+		if name := getFirstStr(errMap, "name", "type", "code"); name != "" {
+			return name
+		}
+	}
+	return "tool_error"
+}
+
+func clineErrorType(input map[string]interface{}) string {
+	if errorInfo := firstMap(input, "error"); errorInfo != nil {
+		if name := getFirstStr(errorInfo, "name", "type", "code"); name != "" {
+			return name
+		}
+	}
+	return asymptoteobserve.FirstNonEmpty(getFirstStr(input, "errorType", "error_type", "reason"), "task_error")
+}
+
+// clineToolPath resolves a Cline tool path against the workspace root: Cline addresses files
+// relative to the workspace (read_file receives "src/app.ts"), and the session collector resolves
+// the same path through the same asymptoteobserve.WorkspacePath, so one file has one file.path on
+// both paths.
+func clineToolPath(toolInput map[string]interface{}, root string) string {
+	return asymptoteobserve.WorkspacePath(
+		firstToolString(toolInput, "path", "file_path", "filePath", "target_file", "targetFile"),
+		root,
+	)
+}
+
+// setClineTool records a Cline tool call on event: the blocks its name, arguments and output
+// spell, the execute_tool gen_ai block, and, once it completed, the diff of a file edit or the
+// result of a command. It returns the call's class (toolclass.Cline), as it would be had it not
+// failed.
+func setClineTool(event *asymptoteobserve.Event, input map[string]interface{}, completed bool) toolclass.Class {
+	toolName := clineToolName(input)
+	toolInput := clineToolInput(input)
+	toolResponse := clineToolResponse(input)
+	tool, class := classifiedToolEvent(toolclass.Cline, toolName, toolInput, toolResponse)
+	call := &asymptoteobserve.GenAIToolCallInfo{}
+	if len(toolInput) > 0 {
+		call.Arguments = toolInput
+	}
+	if completed && len(toolResponse) > 0 {
+		if output, ok := toolResponse["output"]; ok {
+			call.Result = output
+		} else {
+			call.Result = toolResponse
+		}
+	}
+	tool.GenAI = &asymptoteobserve.GenAIInfo{
+		Operation: &asymptoteobserve.GenAIOperationInfo{Name: "execute_tool"},
+		Tool:      &asymptoteobserve.GenAIToolInfo{Name: toolName, Call: call},
+	}
+	// The event has no tool field for a call's duration, so it stays under raw where it has always
+	// been written.
+	if duration, ok := firstToolIntAcross([]map[string]interface{}{input, toolResponse}, "durationMs", "duration_ms"); ok {
+		tool.Raw = map[string]interface{}{"tool": map[string]interface{}{"duration_ms": duration}}
+	}
+
+	// resolveCwd is asked for the cline shape explicitly rather than through platformFlag: this
+	// function only ever runs on Cline payloads, and reading the flag would make the resolved path
+	// depend on how the binary happened to be invoked.
+	root := resolveCwd(input, "cline")
+	path := clineToolPath(toolInput, root)
+	if path != "" {
+		if !class.Kind.IsFile() {
+			// A path on a tool that does nothing to files -- a search root, a project directory --
+			// is not file activity, and recording it as such would put unread files in the log.
+			tool.File = nil
+			if tool.Tool != nil {
+				tool.Tool.Path = ""
+			}
+		} else {
+			tool.File = &asymptoteobserve.FileInfo{
+				Path:      path,
+				Operation: class.Kind.FileOperation(),
+				Language:  strings.TrimPrefix(filepath.Ext(path), "."),
+			}
+			if tool.Tool == nil {
+				tool.Tool = &asymptoteobserve.ToolInfo{}
+			}
+			tool.Tool.Name, tool.Tool.Path = toolName, path
+		}
+	}
+
+	if completed {
+		// A failed edit changed nothing, so it carries its path and operation and no diff.
+		if _, failed := clineToolFailure(input); class.Kind.WritesFile() && path != "" && !failed {
+			setClineDiff(tool, toolName, toolInput, toolResponse, path)
+			// setDiff records every diff as a modification; a create stays a create.
+			tool.File.Operation = class.Kind.FileOperation()
+		}
+		if class.Kind == toolclass.Command {
+			tool.Command = clineCommand(input, toolInput, toolResponse)
+		}
+	}
+
+	if tool.Content == nil {
+		if encoded, err := json.Marshal(map[string]interface{}{"input": toolInput, "response": toolResponse}); err == nil && len(encoded) > 0 {
+			tool.Content = asymptoteobserve.ContentMarker(string(encoded))
+		}
+	}
+	overlayEvent(event, tool)
+	return class
+}
+
+// setClineDiff records the file diff of a mutation on event.
+//
+// write_to_file goes through the shared builder, which turns its `content` argument into an
+// added-lines diff. replace_in_file deliberately does not: its `diff` argument is already a diff,
+// so passing it through records what Cline actually applied instead of an approximation
+// reconstructed from the pieces.
+//
+// The path is only used for the event field. The shared builder names files by base name in diff
+// headers, the same for every runtime, so it needs nothing resolved.
+func setClineDiff(event *asymptoteobserve.Event, toolName string, toolInput, toolResponse map[string]interface{}, path string) {
+	diffText := hookdiff.FromToolResponse(toolName, toolInput, toolResponse)
+	if diffText == "" {
+		diffText = firstToolString(toolInput, "diff", "content", "new_string", "newString")
+	}
+	setDiff(event, path, diffText)
+}
+
+func clineCommand(input, toolInput, toolResponse map[string]interface{}) *asymptoteobserve.CommandInfo {
+	command := &asymptoteobserve.CommandInfo{Command: normalizeToolString(asymptoteobserve.ToolCommandLine("", toolInput))}
+	command.Output = firstToolString(toolResponse, "output", "stdout", "text", "result")
+	if exitCode, ok := firstToolIntAcross([]map[string]interface{}{toolResponse, input}, "exit_code", "exitCode"); ok {
+		command.ExitCode = &exitCode
+	}
+	if duration, ok := firstToolIntAcross([]map[string]interface{}{input, toolResponse}, "durationMs", "duration_ms"); ok {
+		command.DurationMS = int64(duration)
+	}
+	return command
+}
+
+func clineToolAfterEvents(input map[string]interface{}, event *asymptoteobserve.Event) []normalizedEvent {
+	class := setClineTool(event, input, true)
+	if errText, failed := clineToolFailure(input); failed {
+		event.Error = &asymptoteobserve.ErrorInfo{Type: clineToolErrorType(input)}
+		if errText != "" {
+			event.Content = asymptoteobserve.ContentMarker(errText)
+		}
+		class = toolclass.Cline.Of(class.Kind, true)
+		return []normalizedEvent{{action: class.Action, severity: string(class.Severity), message: class.Message, event: event}}
+	}
+	// A file action with no file is not a file action. Cline's read tools accept a directory or a
+	// pattern instead of a path, and reporting those as file.read with no file field produces a row
+	// that every file-scoped query matches and none can explain.
+	if class.Kind.IsFile() && event.File == nil {
+		class = toolclass.Cline.Of(toolclass.Tool, false)
+	}
+	return []normalizedEvent{{action: class.Action, severity: string(class.Severity), message: class.Message, event: event}}
+}
+
+// Outcomes a run-completion payload can report, beyond plain success.
+const (
+	clineOutcomeCancelled = "cancelled"
+	clineOutcomeFailed    = "failed"
+)
+
+// clineTaskOutcome reads how a Cline task actually finished.
+//
+// This exists because the two Cline surfaces disagree about where the outcome lives. The
+// file-based hooks name it in the stage itself -- TaskCancel, error -- so the stage alone is
+// enough. The plugin SDK, which is the surface Beacon installs, has a single run-completion
+// handler for every outcome and reports the difference as a field on the context. Without this
+// read, an aborted or failed task reaches the log as a clean session.ended, and the cancel and
+// error paths below would be unreachable through Beacon's own plugin.
+//
+// The documented values are Cline's own: AgentRunResult.status is completed | aborted | failed.
+// Those three are what the plugin surface sends. The extra spellings accepted below are tolerance
+// for the file-based surface, whose status-like fields are free-form -- its stage is literally
+// named TaskCancel -- and they cost nothing to accept.
+//
+// Returns "" when nothing says otherwise, so a payload that reports no outcome stays a success --
+// the same behavior as before this read existed. An unrecognized value is also a success rather
+// than a guess: mislabelling a completed task as failed is worse than missing a label, and a
+// status Cline adds later must not turn every finished task into an incident.
+func clineTaskOutcome(input map[string]interface{}) string {
+	status := getFirstStr(input, "status", "outcome", "runStatus", "run_status", "completionStatus", "completion_status")
+	if status == "" {
+		for _, key := range []string{"result", "run", "task", "taskMetadata", "task_metadata", "metadata"} {
+			if nested := firstMap(input, key); nested != nil {
+				status = getFirstStr(nested, "status", "outcome", "runStatus", "run_status", "completionStatus", "completion_status")
+				if status != "" {
+					break
+				}
+			}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	// "aborted" and "failed" are the documented enum; the rest are file-hook tolerance.
+	case "aborted", "cancelled", "canceled":
+		return clineOutcomeCancelled
+	case "failed", "failure", "error":
+		return clineOutcomeFailed
+	}
+	// Deliberately no fallback to "there is an error object on the payload". clineToolFailure
+	// answers that question for a tool call, where the error belongs to the call itself; a run
+	// context is not the same thing, and a run that carried an error field for any other reason
+	// would be reported as a failed task. A false session.error is worse than a missed one in a
+	// log people alert on, so the status field is the only signal until a capture shows another.
+	return ""
+}
+
+// clineCancelEvents and clineErrorEvents keep the cancel and failure shapes in one place, since
+// both the stage-named surface and the outcome-carrying one have to produce them identically.
+func clineCancelEvents(input map[string]interface{}, event *asymptoteobserve.Event, one func(action, severity, message string, ev *asymptoteobserve.Event) []normalizedEvent) []normalizedEvent {
+	setClineUsage(event, input)
+	// The event has no session field for why a task was cancelled, so the reason is kept under
+	// raw.session where it has always been written.
+	addRaw(event, map[string]interface{}{"session": map[string]interface{}{"cancel_reason": clineCancelReason(input)}})
+	return one("session.ended", "info", "Cline task cancelled", event)
+}
+
+func clineErrorEvents(input map[string]interface{}, event *asymptoteobserve.Event, one func(action, severity, message string, ev *asymptoteobserve.Event) []normalizedEvent) []normalizedEvent {
+	// Usage is recorded on a failed task too: the tokens were spent whether or not the task
+	// finished, and dropping them would understate the task's cost.
+	setClineUsage(event, input)
+	event.Error = &asymptoteobserve.ErrorInfo{Type: clineErrorType(input)}
+	return one("session.error", "high", "Cline task ended with an error", event)
+}
+
+// setClineUsage records the token usage a task-end payload reports, when it reports any.
+func setClineUsage(event *asymptoteobserve.Event, input map[string]interface{}) {
+	if usage := clineUsage(input); usage != nil {
+		genAIOf(event).Usage = usage
+	}
+}
+
+// clineCancelReason reports why a task ended without completing: cancelled, abandoned, or whatever
+// else the payload says.
+//
+// Searched across the nestings Cline's file-based hook payload is reported to use -- notably
+// taskCancel.taskMetadata.completionStatus -- as well as the top level, because the two hook
+// surfaces do not agree on shape. Those paths come from a review of this change rather than from a
+// payload captured from a running Cline, so the search is additive: a miss costs the
+// cancelled-versus-abandoned distinction and falls back to "cancelled", never to a wrong reason.
+//
+// A named function rather than a loop inside the event switch so it can be tested directly, which
+// is what a set of guessed field paths most needs.
+func clineCancelReason(input map[string]interface{}) string {
+	if reason := getFirstStr(input, "completionStatus", "completion_status", "reason"); reason != "" {
+		return reason
+	}
+	outers := []map[string]interface{}{input}
+	for _, key := range []string{"taskCancel", "task_cancel", "taskMetadata", "task_metadata", "result", "metadata"} {
+		if nested := firstMap(input, key); nested != nil {
+			outers = append(outers, nested)
+		}
+	}
+	for _, outer := range outers {
+		if reason := getFirstStr(outer, "completionStatus", "completion_status", "reason"); reason != "" {
+			return reason
+		}
+		inner := firstMap(outer, "taskMetadata", "task_metadata", "metadata")
+		if reason := getFirstStr(inner, "completionStatus", "completion_status", "reason"); reason != "" {
+			return reason
+		}
+	}
+	// A cancel recognized from the run status rather than the stage name has that status as its
+	// only stated reason, and "aborted" says more than the generic default does.
+	for _, outer := range outers {
+		if status := getFirstStr(outer, "status", "outcome", "runStatus", "run_status"); status != "" {
+			return status
+		}
+	}
+	return "cancelled"
+}
+
+// clineUsage normalizes Cline's reported token counts into gen_ai.usage.
+//
+// Read from the task-end payload only, and deliberately not from any per-model-call stage. Beacon's
+// token rollups sum gen_ai.usage across events, so emitting usage at both granularities would count
+// every token twice. Cline's documented usage lives on the run result, which makes task-end the one
+// place it can be read without guessing at a field path.
+//
+// Cost is taken only as Cline reports it. Beacon never derives cost from a local price table.
+func clineUsage(input map[string]interface{}) *asymptoteobserve.GenAIUsageInfo {
+	usage := firstMap(input, "usage", "tokens")
+	if usage == nil {
+		for _, key := range []string{"result", "run", "output", "metrics"} {
+			if nested := firstMap(input, key); nested != nil {
+				if usage = firstMap(nested, "usage", "tokens"); usage != nil {
+					break
+				}
+			}
+		}
+	}
+	if usage == nil {
+		return nil
+	}
+	sources := []map[string]interface{}{usage}
+	count := func(value int) *int64 { return new(int64(value)) }
+	out := &asymptoteobserve.GenAIUsageInfo{}
+	if value, ok := firstToolIntAcross(sources, "inputTokens", "input_tokens", "tokensIn", "tokens_in", "promptTokens", "prompt_tokens"); ok {
+		out.InputTokens = count(value)
+	}
+	if value, ok := firstToolIntAcross(sources, "outputTokens", "output_tokens", "tokensOut", "tokens_out", "completionTokens", "completion_tokens"); ok {
+		out.OutputTokens = count(value)
+	}
+	if value, ok := firstToolIntAcross(sources, "cacheReadTokens", "cache_read_tokens", "cachedTokens", "cached_tokens"); ok {
+		out.CacheRead = &asymptoteobserve.GenAIUsageCacheReadInfo{InputTokens: count(value)}
+	}
+	if value, ok := firstToolIntAcross(sources, "cacheWriteTokens", "cache_write_tokens", "cacheCreationTokens", "cache_creation_tokens"); ok {
+		out.CacheCreation = &asymptoteobserve.GenAIUsageCacheCreationInfo{InputTokens: count(value)}
+	}
+	if value, ok := clineCost(usage, input); ok {
+		out.CostUSD = &value
+	}
+	if *out == (asymptoteobserve.GenAIUsageInfo{}) {
+		return nil
+	}
+	return out
+}
+
+func clineCost(sources ...map[string]interface{}) (float64, bool) {
+	for _, source := range sources {
+		if source == nil {
+			continue
+		}
+		for _, key := range []string{"totalCost", "total_cost", "costUsd", "cost_usd", "cost"} {
+			if value, ok := jsonFloat(source[key]); ok {
+				return value, true
+			}
+		}
+	}
+	return 0, false
+}

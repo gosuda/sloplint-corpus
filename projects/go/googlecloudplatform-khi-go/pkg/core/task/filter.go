@@ -1,0 +1,31 @@
+// Copyright 2025 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package coretask
+
+import (
+	"github.com/GoogleCloudPlatform/khi/pkg/common/filter"
+	"github.com/GoogleCloudPlatform/khi/pkg/common/typedmap"
+)
+
+// Subset returns a new TaskSet filtered using the provided type-safe filter.
+func Subset[T any](taskSet *TaskSet, mapFilter filter.TypedMapFilter[T]) *TaskSet {
+	getMap := func(d UntypedTask) *typedmap.ReadonlyTypedMap {
+		return d.Labels()
+	}
+
+	filteredTasks := filter.FilterTypedMapCollection(taskSet.GetAll(), getMap, mapFilter)
+	result, _ := NewTaskSet(filteredTasks)
+	return result
+}

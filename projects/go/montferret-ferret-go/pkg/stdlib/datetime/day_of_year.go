@@ -1,0 +1,20 @@
+package datetime
+
+import (
+	"github.com/MontFerret/ferret/v2/pkg/runtime"
+)
+
+// DayOfYear returns the day of year number of date.
+// The return value range from 1 to 365 (366 in a leap year).
+// @param date {DateTime} Source DateTime.
+// @return {Int} A day of year number.
+func DayOfYear(_ runtime.CallContext, arg runtime.Value) (runtime.Value, error) {
+	dt, err := runtime.CastArg[runtime.DateTime](arg, 0)
+	if err != nil {
+		return runtime.None, err
+	}
+
+	dayOfYear := dt.YearDay()
+
+	return runtime.Int(dayOfYear), nil
+}

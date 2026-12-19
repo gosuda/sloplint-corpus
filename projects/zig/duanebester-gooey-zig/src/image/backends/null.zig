@@ -1,0 +1,39 @@
+const std = @import("std");
+const atlas = @import("../atlas.zig");
+const ImageData = atlas.ImageData;
+
+pub const DecodedImage = struct {
+    width: u32,
+    height: u32,
+    pixels: []u8,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *DecodedImage) void {
+        self.allocator.free(self.pixels);
+        self.* = undefined;
+    }
+
+    pub fn toImageData(self: *const DecodedImage) ImageData {
+        return .{
+            .width = self.width,
+            .height = self.height,
+            .pixels = self.pixels,
+            .format = .rgba,
+        };
+    }
+};
+
+pub const LoadError = error{
+    FileNotFound,
+    InvalidFormat,
+    DecodeFailed,
+    OutOfMemory,
+    UnsupportedSource,
+    IoError,
+};
+
+pub fn loadFromMemory(allocator: std.mem.Allocator, data: []const u8) LoadError!DecodedImage {
+    _ = allocator;
+    _ = data;
+    return error.UnsupportedSource;
+}

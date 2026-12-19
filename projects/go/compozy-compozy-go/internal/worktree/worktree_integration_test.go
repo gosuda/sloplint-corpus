@@ -1,0 +1,3929 @@
+//go:build integration
+
+package worktree
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/compozy/compozy/internal/config"
+)
+
+// Canonical integration suite: the domain lifecycle against a real Git repository.
+func TestWorktreeLifecycleIntegration(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should remove a large real checkout before deleting dependency files", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(
+			t.Context(),
+			f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Large removal"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dependencies := filepath.Join(item.Path, "node_modules")
+		if err := os.Mkdir(dependencies, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		content := []byte(strings.Repeat("dependency bytes", 512))
+		const files = 8192
+		for index := range files {
+			if err := os.WriteFile(
+				filepath.Join(dependencies, fmt.Sprintf("file-%05d", index)),
+				content,
+				0o600,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		started := time.Now()
+		if refusal, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, true); err != nil || refusal != nil {
+			t.Fatalf("Remove() = %#v, %v", refusal, err)
+		}
+		t.Logf(
+			"real Git removal request: %s; dependency files: %d; bytes staged: %d (single CI sample, no latency threshold)",
+			time.Since(started),
+			files,
+			files*len(content),
+		)
+		staged := filepath.Join(f.worktreesRoot, trashDirectory, item.ID, "node_modules", "file-00000")
+		assertFileContent(t, staged, string(content))
+		if listing := f.git(f.workspace.Root, "worktree", "list", "--porcelain"); strings.Contains(listing, item.Path) {
+			t.Fatalf("registration remains: %s", listing)
+		}
+		recovered := f.newService(f.runner)
+		if err := recovered.collectTrash(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Dir(staged)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dependency bytes remain after collection: %v", err)
+		}
+	})
+
+	for _, rootName := range []string{"linked-worktrees", "100%", "my%20dir", "cafe\u0301"} {
+		for _, restart := range []bool{false, true} {
+			name := fmt.Sprintf("Should recover staged Git cleanup through %q restart=%t", rootName, restart)
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				f := newRealGitFixture(t)
+				f.useSymlinkedWorktreesRoot(rootName)
+				item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+					ProfileID: testWorktreeProfileID, Name: "Staged state recovery",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.store.SetState(
+					t.Context(), f.workspace.ID, item.ID, StateRemoving, item.UpdatedAt,
+				); err != nil {
+					t.Fatal(err)
+				}
+				sessionErr := errors.New("session inventory unavailable before staging")
+				f.service.sessions = fixedSessionGuard{err: sessionErr}
+				if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false); !errors.Is(
+					err,
+					sessionErr,
+				) || f.item(item.ID).State != StateReady {
+					t.Fatalf("intact checkout recovery = %v, state=%s", err, f.item(item.ID).State)
+				}
+				assertFileContent(t, filepath.Join(item.Path, "README.md"), "initial\n")
+				f.service.sessions = nil
+				writeErr := errors.New("removal state write failed")
+				f.service.store = &removalStateErrorStore{Store: f.store, err: writeErr}
+				if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false); !errors.Is(err, writeErr) {
+					t.Fatalf("Remove() = %v, want state write failure", err)
+				}
+				if f.item(item.ID).State != StateRemoving || f.events.count(EventRemoved) != 0 {
+					t.Fatal("failed state write completed removal")
+				}
+				for _, absent := range []string{item.Path, item.GitDir} {
+					if _, err := os.Lstat(absent); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("Git cleanup retained %s: %v", absent, err)
+					}
+				}
+				staged := filepath.Join(f.worktreesRoot, trashDirectory, item.ID, "README.md")
+				assertFileContent(t, staged, "initial\n")
+				f.service = f.newService(f.runner)
+				f.service.sessions = fixedSessionGuard{err: errors.New("session inventory unavailable")}
+				if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false); !errors.Is(
+					err,
+					ErrNotReady,
+				) {
+					t.Fatalf("recovery with unavailable sessions = %v", err)
+				}
+				if f.item(item.ID).State != StateRemoving {
+					t.Fatal("session inspection failure cleared the removing fence")
+				}
+				if err := f.service.collectTrash(t.Context(), nil); err != nil {
+					t.Fatal(err)
+				}
+				assertFileContent(t, staged, "initial\n")
+				f.service.sessions = nil
+				if restart {
+					err = f.service.RecoverCreations(t.Context())
+				} else {
+					_, err = f.service.Remove(t.Context(), f.workspace.ID, item.ID, false)
+				}
+				if err != nil || f.item(item.ID).State != StateRemoved || f.events.count(EventRemoved) != 1 {
+					t.Fatalf("recovery = %v, state=%s, events=%d",
+						err, f.item(item.ID).State, f.events.count(EventRemoved))
+				}
+				if _, err := os.Lstat(item.Path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("recovery restored an unregistered checkout: %v", err)
+				}
+				assertFileContent(t, staged, "initial\n")
+				if err := f.service.collectTrash(t.Context(), nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Stat(filepath.Dir(staged)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("completed recovery retained staged bytes: %v", err)
+				}
+			})
+		}
+	}
+
+	t.Run("Should retain refused staged changes after external Git pruning", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+			ProfileID: testWorktreeProfileID, Name: "Pruned refused removal",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.service.renameCheckout = func(from, to string) error {
+			if from != item.Path {
+				return errors.New("restore busy")
+			}
+			if err := os.WriteFile(
+				filepath.Join(from, "README.md"), []byte("refused change\n"), 0o600,
+			); err != nil {
+				return err
+			}
+			return os.Rename(from, to)
+		}
+		refusal, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false)
+		if !errors.Is(err, ErrDirtyRequiresForce) || refusal == nil || f.item(item.ID).State != StateRemoving {
+			t.Fatalf("failed refusal restore = %#v, %v, state=%s", refusal, err, f.item(item.ID).State)
+		}
+		f.git(f.workspace.Root, "worktree", "prune", "--expire=now")
+		if _, err := os.Lstat(item.GitDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("prune retained Git registration: %v", err)
+		}
+		f.service = f.newService(f.runner)
+		if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false); !errors.Is(err, ErrNotReady) {
+			t.Fatalf("recovery after external prune = %v", err)
+		}
+		if err := f.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.service.collectTrash(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		assertFileContent(t,
+			filepath.Join(f.worktreesRoot, trashDirectory, item.ID, "README.md"),
+			"refused change\n",
+		)
+		if f.item(item.ID).State != StateRemoving || f.events.count(EventRemoved) != 0 {
+			t.Fatal("external pruning authorized disposal of refused work")
+		}
+		if got := f.git(f.workspace.Root, "rev-parse", "refs/heads/"+item.Branch); got != item.CreatedHead {
+			t.Fatalf("refused work branch = %s, want %s", got, item.CreatedHead)
+		}
+	})
+
+	t.Run("Should restore a clean checkout through a linked root after Git cleanup fails", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		f.useSymlinkedWorktreesRoot("rollback%20-root")
+		item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+			ProfileID: testWorktreeProfileID, Name: "Approved cleanup rollback",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.service.runner = &interceptingGitRunner{
+			inner: f.runner,
+			intercept: func(_ string, args []string) ([]byte, []byte, error, bool) {
+				if len(args) >= 5 && args[2] == "worktree" && args[3] == "remove" {
+					return nil, []byte("cleanup busy"), errors.New("exit 1"), true
+				}
+				return nil, nil, nil, false
+			},
+		}
+		if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false); !errors.Is(
+			err,
+			ErrRemovalFailed,
+		) {
+			t.Fatalf("Git cleanup failure = %v", err)
+		}
+		assertFileContent(t, filepath.Join(item.Path, "README.md"), "initial\n")
+		if f.item(item.ID).State != StateReady || f.git(item.Path, "status", "--porcelain") != "" {
+			t.Fatal("cleanup rollback left an unusable or dirty checkout")
+		}
+	})
+
+	t.Run("Should restore a real tracked write made immediately before staging", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+			ProfileID: testWorktreeProfileID, Name: "Late write removal",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.service.renameCheckout = func(from, to string) error {
+			if from == item.Path {
+				if err := os.WriteFile(
+					filepath.Join(from, "README.md"),
+					[]byte("late tracked change\n"),
+					0o600,
+				); err != nil {
+					return err
+				}
+			}
+			return os.Rename(from, to)
+		}
+		refusal, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false)
+		if !errors.Is(err, ErrDirtyRequiresForce) || refusal == nil || refusal.Risk.ChangedFiles != 1 {
+			t.Fatalf("late tracked write = %#v, %v", refusal, err)
+		}
+		assertFileContent(t, filepath.Join(item.Path, "README.md"), "late tracked change\n")
+		if f.item(item.ID).State != StateReady ||
+			!strings.Contains(f.git(f.workspace.Root, "worktree", "list", "--porcelain"), item.Path) {
+			t.Fatal("late tracked work lost its ready registration")
+		}
+	})
+
+	t.Run("Should synchronously remove a real checkout with a relative Git pointer", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+			ProfileID: testWorktreeProfileID, Name: "Relative pointer removal",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pointer, err := filepath.Rel(item.Path, item.GitDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(item.Path, ".git"), []byte("gitdir: "+pointer+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		if f.item(item.ID).State != StateRemoved {
+			t.Fatal("relative-pointer checkout was not removed")
+		}
+		if _, err := os.Stat(item.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("checkout remains: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(f.worktreesRoot, trashDirectory, item.ID)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("relative-pointer checkout was staged: %v", err)
+		}
+	})
+
+	t.Run("Should preserve Git refusal for populated submodules before forced synchronous removal", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		module := newRealGitFixture(t)
+		f.git(f.workspace.Root, "-c", "protocol.file.allow=always", "submodule", "add", module.workspace.Root, "module")
+		f.git(f.workspace.Root, "commit", "-am", "add submodule")
+		item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+			ProfileID: testWorktreeProfileID, Name: "Submodule removal",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.git(item.Path, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+		if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false); !errors.Is(err, ErrRemovalFailed) {
+			t.Fatalf("Remove(submodule) = %v, want Git refusal", err)
+		}
+		assertFileContent(t, filepath.Join(item.Path, "module", "README.md"), "initial\n")
+		if f.item(item.ID).State != StateReady {
+			t.Fatal("refused submodule removal did not restore ready state")
+		}
+		if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(item.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("forced synchronous removal left checkout: %v", err)
+		}
+		assertFileContent(t, filepath.Join(module.workspace.Root, "README.md"), "initial\n")
+	})
+
+	t.Run("Should tear down external resources before removing the real checkout", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		f.settings.TeardownCommand = `test -f .setup-marker && printf '%s' "$COMPOZY_WORKTREE_ID" > "$COMPOZY_WORKSPACE_ROOT/teardown-marker"`
+		f.service = f.newService(f.runner)
+		f.service.getenv = func(string) string { return "/bin/sh" }
+		item, err := f.service.Create(
+			t.Context(),
+			f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Teardown"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false); err != nil {
+			t.Fatal(err)
+		}
+		assertFileContent(t, filepath.Join(f.workspace.Root, "teardown-marker"), item.ID)
+		if _, err := os.Stat(item.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("checkout remains: %v", err)
+		}
+		if f.item(item.ID).State != StateRemoved || f.events.count(EventTeardownFailed) != 0 {
+			t.Fatal("teardown or removal failed")
+		}
+	})
+
+	t.Run("Should read exit plans locally while display refresh is in backoff", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		f.git(f.workspace.Root, "remote", "add", "origin", "https://github.com/acme/repo.git")
+		item, err := f.service.Create(
+			t.Context(),
+			f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Local Plan"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		provider := &recordingExitForge{capabilities: &ForgeCapabilities{Provider: "github"}}
+		WithForge(provider)(f.service)
+		cache := newPullRequestMemoryStore()
+		now := statusTestClock()
+		key := PullRequestKey{f.workspace.ID, "github.com/acme/repo", item.Branch}
+		if err := cache.SavePullRequest(
+			t.Context(),
+			PullRequestEntry{
+				Key:         key,
+				LookupState: "error",
+				LookupCause: "rate_limited",
+				RetryAfter:  new(now.Add(time.Hour)),
+				Facts:       &ForgeStatus{FetchedAt: new(now.Add(-time.Hour))},
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+		pulls := NewPullRequestService(t.Context(), cache, provider, f.service.runner, nil)
+		pulls.now = func() time.Time { return now }
+		t.Cleanup(pulls.Close)
+		f.service.pullRequests = pulls
+		plan, err := f.service.ExitPlan(t.Context(), f.workspace.ID, item.ID)
+		if err != nil || plan.Forge != nil {
+			t.Fatalf("plan=%#v, %v", plan, err)
+		}
+		pulls.Close()
+		if provider.capabilityCalls != 0 || provider.statusCalls != 0 {
+			t.Fatalf("provider invoked: %#v", provider)
+		}
+	})
+
+	// Invariant: replay recognizes only the authorized selected tree and parent,
+	// preserving outsiders and blocking hook-expanded commits before publication.
+	// Owner: worktree delivery; canonical real Git lifecycle integration suite.
+	t.Run("Should reconcile an interrupted selective managed commit without replaying it", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(
+			t.Context(),
+			f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Managed Journal"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range map[string]string{"selected.txt": "reviewed\n", "outside.txt": "private staged\n"} {
+			if err := os.WriteFile(filepath.Join(item.Path, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.git(item.Path, "add", "outside.txt")
+		outside := f.git(item.Path, "show", ":outside.txt")
+		head := f.git(item.Path, "rev-parse", "HEAD")
+		tree, err := f.service.deliveryExpectedTree(t.Context(), *item, []string{"selected.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := &managedDeliveryJournal{
+			Version:      1,
+			OperationID:  "managed-op",
+			SessionID:    "managed-caller",
+			Item:         *item,
+			OriginalHead: head,
+			Snapshot:     tree,
+			Tree:         tree,
+			Phase:        "committing",
+			Request: ExitActionRequest{
+				Action:       ExitActionDeliver,
+				DeliveryID:   "managed-intent",
+				Message:      "Reviewed delivery",
+				IncludePaths: []string{"selected.txt"},
+			},
+		}
+		path := filepath.Join(f.worktreesRoot, ".delivery", "test.json")
+		if err := saveDeliveryJournal(path, journal); err != nil {
+			t.Fatal(err)
+		}
+		f.git(item.Path, "add", "selected.txt")
+		f.git(
+			item.Path,
+			"commit",
+			"--only",
+			"-m",
+			"Reviewed delivery\n\nCompozy-Delivery: managed-intent",
+			"--",
+			"selected.txt",
+		)
+		committed := f.git(item.Path, "rev-parse", "HEAD")
+		if err := f.service.commitManagedDelivery(
+			t.Context(),
+			path,
+			journal,
+			ExitOperation{ID: "managed-op"},
+		); err != nil {
+			t.Fatal(err)
+		}
+		if journal.Head != committed || journal.Phase != "committed" {
+			t.Fatalf("journal=%#v", journal)
+		}
+		if err := f.service.commitManagedDelivery(
+			t.Context(),
+			path,
+			journal,
+			ExitOperation{ID: "managed-op"},
+		); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.git(item.Path, "rev-parse", "HEAD"); got != committed {
+			t.Fatal("recovery duplicated commit")
+		}
+		if got := f.git(item.Path, "show", ":outside.txt"); got != outside {
+			t.Fatal("recovery changed unrelated staged content")
+		}
+		if got := f.git(item.Path, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"); got != "selected.txt" {
+			t.Fatalf("committed paths=%q", got)
+		}
+	})
+	t.Run("Should refuse managed publication when a commit hook expands selected content", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(
+			t.Context(),
+			f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Managed Hook"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range map[string]string{"selected.txt": "reviewed\n", "private.txt": "private\n"} {
+			if err := os.WriteFile(filepath.Join(item.Path, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hook := filepath.Join(f.workspace.Root, ".git", "hooks", "pre-commit")
+		if err := os.WriteFile(hook, []byte("#!/bin/sh\ngit add private.txt\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		head := f.git(item.Path, "rev-parse", "HEAD")
+		tree, err := f.service.deliveryExpectedTree(t.Context(), *item, []string{"selected.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope, err := f.service.selectedCommitScope(t.Context(), item.Path, []string{"selected.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		journal := &managedDeliveryJournal{
+			Version:      1,
+			Item:         *item,
+			OriginalHead: head,
+			Snapshot:     tree,
+			Phase:        "prepared",
+			Request: ExitActionRequest{
+				DeliveryID:    "hook-intent",
+				ExpectedScope: scope.Fingerprint,
+				Message:       "Reviewed delivery",
+				IncludePaths:  []string{"selected.txt"},
+			},
+		}
+		err = f.service.commitManagedDelivery(
+			t.Context(),
+			filepath.Join(f.worktreesRoot, ".delivery", "hook.json"),
+			journal,
+			ExitOperation{ID: "hook-op"},
+		)
+		if !errors.Is(err, ErrSafetyCheckFailed) {
+			t.Fatalf("hook-expanded commit error=%v", err)
+		}
+		if journal.Phase == "committed" {
+			t.Fatal("hook-expanded commit was admitted for push")
+		}
+	})
+
+	fixture := newRealGitFixture(t)
+
+	t.Run("Should refuse selective commit when identical-tree HEAD advances before commit", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(t.Context(), f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Selective Parent Race"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, content := range map[string]string{"selected.txt": "reviewed", "outside.txt": "private staged"} {
+			if err := os.WriteFile(filepath.Join(item.Path, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.git(item.Path, "add", "outside.txt")
+		indexBefore := f.git(item.Path, "show", ":outside.txt")
+		original := f.git(item.Path, "rev-parse", "HEAD")
+		tree := f.git(item.Path, "rev-parse", "HEAD^{tree}")
+		reviewed, err := f.service.selectedCommitScope(t.Context(), item.Path, []string{"selected.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		intercepted := false
+		f.service.runner = &interceptingGitRunner{inner: f.runner,
+			intercept: func(dir string, args []string) ([]byte, []byte, error, bool) {
+				if len(args) > 1 && args[0] == gitLiteralPathspecs && args[1] == "commit" {
+					intercepted = true
+					replacement := f.git(dir, "commit-tree", tree, "-p", original, "-m", "External same-tree advance")
+					f.git(dir, "update-ref", "HEAD", replacement, original)
+				}
+				return nil, nil, nil, false
+			}}
+		step, err := f.service.runExitCommit(t.Context(), ExitOperation{}, ExitActionCommit,
+			*item, reviewed, "Reviewed selective commit")
+		if !intercepted || !errors.Is(err, ErrSafetyCheckFailed) || step.State == exitStepCompleted {
+			t.Fatalf("same-tree parent race admitted: intercepted=%v step=%#v err=%v", intercepted, step, err)
+		}
+		if got := f.git(item.Path, "show", ":outside.txt"); got != indexBefore {
+			t.Fatalf("outside staged bytes changed=%q want=%q", got, indexBefore)
+		}
+	})
+
+	t.Run("Should commit an already staged tracked deletion within the reviewed scope", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(
+			t.Context(),
+			f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Staged Deletion Proof"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(item.Path, "README.md")); err != nil {
+			t.Fatal(err)
+		}
+		f.git(item.Path, "add", "-A", "--", "README.md")
+		reviewed, err := f.service.selectedCommitScope(t.Context(), item.Path, []string{"README.md"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		step, err := f.service.runExitCommit(
+			t.Context(),
+			ExitOperation{},
+			ExitActionCommit,
+			*item,
+			reviewed,
+			"Reviewed deletion",
+		)
+		if err != nil || step.State != exitStepCompleted {
+			t.Fatalf("tracked deletion step=%#v error=%v", step, err)
+		}
+		if files := f.git(item.Path, "ls-tree", "--name-only", "HEAD"); strings.Contains(files, "README.md") {
+			t.Fatalf("deleted path remained in commit=%q", files)
+		}
+	})
+
+	t.Run("Should bind complete selected index identities beyond the Git output cap", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(
+			t.Context(),
+			f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Large Index Proof"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		large := make([]byte, 2*maxGitOutputBytes)
+		for offset := 0; offset < len(large); offset += sha256.Size {
+			digest := sha256.Sum256([]byte(fmt.Sprintf("index-proof-%d", offset)))
+			copy(large[offset:], digest[:])
+		}
+		if err := os.WriteFile(filepath.Join(item.Path, "a-large.bin"), large, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(
+			filepath.Join(item.Path, "z-index-tail.txt"),
+			[]byte("staged original"),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+		f.git(item.Path, "add", "a-large.bin", "z-index-tail.txt")
+		if err := os.WriteFile(
+			filepath.Join(item.Path, "z-index-tail.txt"),
+			[]byte("unchanged working bytes"),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+		paths := []string{"a-large.bin", "z-index-tail.txt"}
+		reviewed, err := f.service.selectedCommitScope(t.Context(), item.Path, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(
+			filepath.Join(item.Path, "z-index-tail.txt"),
+			[]byte("different staged bytes"),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+		f.git(item.Path, "add", "z-index-tail.txt")
+		if err := os.WriteFile(
+			filepath.Join(item.Path, "z-index-tail.txt"),
+			[]byte("unchanged working bytes"),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+		matches, err := f.service.VerifyReviewCandidate(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			paths,
+			reviewed.Fingerprint,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if matches {
+			t.Fatal("changed selected index identity beyond the capped binary patch was accepted")
+		}
+		_, err = f.service.runExitCommit(
+			t.Context(),
+			ExitOperation{},
+			ExitActionCommit,
+			*item,
+			reviewed,
+			"Stale selected index",
+		)
+		if !errors.Is(err, ErrExitActionInvalid) {
+			t.Fatalf("stale index commit error=%v", err)
+		}
+	})
+
+	t.Run("Should commit only reviewed files while preserving private and pre-staged work", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(
+			t.Context(),
+			f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Scoped Delivery"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(item.Path, ".compozy/tasks"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for path, content := range map[string]string{"reviewed.txt": "reviewed\n", ".compozy/tasks/private.md": "private\n", "outside.txt": "staged outside\n"} {
+			if err := os.WriteFile(filepath.Join(item.Path, path), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range exitUntrackedFileLimit + 5 {
+			if err := os.WriteFile(
+				filepath.Join(item.Path, fmt.Sprintf("extra-%03d.txt", i)),
+				[]byte("extra"),
+				0o600,
+			); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.git(item.Path, "add", "outside.txt")
+		if err := os.WriteFile(
+			filepath.Join(item.Path, "outside.txt"),
+			[]byte("unstaged outside\n"),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+		indexBefore := f.git(item.Path, "show", ":outside.txt")
+		tree, err := f.service.deliveryExpectedTree(
+			t.Context(),
+			*item,
+			[]string{"reviewed.txt", "extra-204.txt"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.git(item.Path, "show", tree+":reviewed.txt"); got != "reviewed" {
+			t.Fatalf("isolated reviewed content=%q", got)
+		}
+		if got := f.git(
+			item.Path,
+			"ls-tree",
+			"--name-only",
+			tree,
+		); strings.Contains(got, "outside.txt") ||
+			strings.Contains(got, ".compozy") {
+			t.Fatalf("isolated tree leaked outside paths=%q", got)
+		}
+		if got := f.git(item.Path, "show", ":outside.txt"); got != indexBefore {
+			t.Fatalf("isolated tree mutated real index=%q", got)
+		}
+
+		full, err := f.service.ExitPlan(t.Context(), f.workspace.ID, item.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !full.CommitScope.UntrackedTruncated {
+			t.Fatal("expected truncated whole-worktree display")
+		}
+		plan, err := f.service.ExitPlanForPaths(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			[]string{"reviewed.txt", "extra-204.txt"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !plan.CommitScope.Complete || len(plan.CommitScope.IncludePaths) != 2 {
+			t.Fatalf("scope=%#v", plan.CommitScope)
+		}
+		matches, err := f.service.VerifyReviewCandidate(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			plan.CommitScope.IncludePaths,
+			plan.CommitScope.Fingerprint,
+		)
+		if err != nil || !matches {
+			t.Fatalf("unchanged candidate=%t/%v", matches, err)
+		}
+		if err := os.WriteFile(
+			filepath.Join(item.Path, "reviewed.txt"),
+			[]byte("changed candidate"),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+		matches, err = f.service.VerifyReviewCandidate(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			plan.CommitScope.IncludePaths,
+			plan.CommitScope.Fingerprint,
+		)
+		if err != nil || matches {
+			t.Fatalf("changed content candidate=%t/%v", matches, err)
+		}
+		if err := os.WriteFile(filepath.Join(item.Path, "reviewed.txt"), []byte("reviewed\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.git(item.Path, "add", "reviewed.txt")
+		matches, err = f.service.VerifyReviewCandidate(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			plan.CommitScope.IncludePaths,
+			plan.CommitScope.Fingerprint,
+		)
+		if err != nil || matches {
+			t.Fatalf("changed index candidate=%t/%v", matches, err)
+		}
+		plan, err = f.service.ExitPlanForPaths(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			plan.CommitScope.IncludePaths,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opID, err := f.service.RunExitAction(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			ExitActionRequest{
+				Action:        ExitActionCommit,
+				Message:       "Reviewed delivery",
+				IncludePaths:  plan.CommitScope.IncludePaths,
+				ExpectedScope: plan.CommitScope.Fingerprint,
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForExitOperation(t, f.store, opID, "completed", 30*time.Second)
+		matches, err = f.service.VerifyReviewCandidate(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			plan.CommitScope.IncludePaths,
+			plan.CommitScope.Fingerprint,
+		)
+		if err != nil || matches {
+			t.Fatalf("changed HEAD candidate=%t/%v", matches, err)
+		}
+
+		committed := f.git(item.Path, "show", "--format=", "--name-only", "HEAD")
+		if committed != "extra-204.txt\nreviewed.txt" {
+			t.Fatalf("committed=%q", committed)
+		}
+		if got := f.git(item.Path, "show", ":outside.txt"); got != indexBefore {
+			t.Fatalf("outside staged content=%q want=%q", got, indexBefore)
+		}
+		assertFileContent(t, filepath.Join(item.Path, "outside.txt"), "unstaged outside\n")
+		assertFileContent(t, filepath.Join(item.Path, ".compozy/tasks/private.md"), "private\n")
+		plan, err = f.service.ExitPlanForPaths(t.Context(), f.workspace.ID, item.ID, []string{"extra-203.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(
+			filepath.Join(item.Path, "extra-203.txt"),
+			[]byte("changed after review"),
+			0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.service.RunExitAction(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			ExitActionRequest{
+				Action:        ExitActionCommit,
+				IncludePaths:  plan.CommitScope.IncludePaths,
+				ExpectedScope: plan.CommitScope.Fingerprint,
+			},
+		)
+		if !errors.Is(err, ErrExitActionInvalid) {
+			t.Fatalf("stale scope error=%v", err)
+		}
+		stagedBefore := f.git(item.Path, "diff", "--cached", "--name-only")
+		_, err = f.service.runExitCommit(
+			t.Context(),
+			ExitOperation{},
+			ExitActionCommit,
+			*item,
+			plan.CommitScope,
+			"Stale queued delivery",
+		)
+		if !errors.Is(err, ErrExitActionInvalid) {
+			t.Fatalf("pre-staging scope error=%v", err)
+		}
+		if got := f.git(item.Path, "diff", "--cached", "--name-only"); got != stagedBefore {
+			t.Fatalf("stale queued delivery changed index=%q", got)
+		}
+
+		for _, path := range []string{"../outside", ".git/config", "reviewed.txt/../outside.txt"} {
+			if _, err := f.service.ExitPlanForPaths(
+				t.Context(),
+				f.workspace.ID,
+				item.ID,
+				[]string{path},
+			); !errors.Is(
+				err,
+				ErrExitActionInvalid,
+			) {
+				t.Fatalf("path %q error=%v", path, err)
+			}
+		}
+		if err := os.Symlink(t.TempDir(), filepath.Join(item.Path, "escape")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.service.ExitPlanForPaths(
+			t.Context(),
+			f.workspace.ID,
+			item.ID,
+			[]string{"escape/file"},
+		); !errors.Is(
+			err,
+			ErrExitActionInvalid,
+		) {
+			t.Fatalf("symlink error=%v", err)
+		}
+	})
+
+	t.Run("Should materialize bootstrap inspect and safely remove a real linked worktree", func(t *testing.T) {
+		item, err := fixture.service.Create(
+			t.Context(),
+			fixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Feature A"},
+		)
+		if err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+		if item.State != StateReady || item.CreatedHead == "" || item.BaseRef != "main" {
+			t.Fatalf("created item = %#v, want ready item with recorded main head", item)
+		}
+		wantPath, err := canonicalFuturePath(filepath.Join(fixture.worktreesRoot, "real-workspace", "feature-a"))
+		if err != nil {
+			t.Fatalf("canonicalFuturePath() error = %v", err)
+		}
+		if got, want := item.Path, wantPath; got != want {
+			t.Fatalf("item.Path = %q, want %q", got, want)
+		}
+		assertFileContent(t, filepath.Join(item.Path, ".env"), "local=true\n")
+		assertFileContent(t, filepath.Join(item.Path, ".setup-marker"), item.ID+"\n")
+		if output := fixture.git(
+			item.Path,
+			"status",
+			"--porcelain",
+			"--ignored",
+		); !strings.Contains(
+			output,
+			"!! .env",
+		) {
+			t.Fatalf("ignored status = %q, want copied .env", output)
+		}
+		if got := fixture.git(
+			fixture.workspace.Root,
+			"config",
+			"--get",
+			"branch.feature-a.gh-merge-base",
+		); got != "main" {
+			t.Fatalf("gh-merge-base = %q, want main", got)
+		}
+		if got := fixture.git(fixture.workspace.Root, "rev-parse", "feature-a"); got != item.CreatedHead {
+			t.Fatalf("branch head = %q, want recorded %q", got, item.CreatedHead)
+		}
+
+		if err := os.WriteFile(filepath.Join(item.Path, "README.md"), []byte("changed\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(README.md) error = %v", err)
+		}
+		status, err := fixture.service.Status(t.Context(), fixture.workspace.ID, item.ID, true)
+		if err != nil {
+			t.Fatalf("Status() error = %v", err)
+		}
+		if status.DirtyFiles == nil || *status.DirtyFiles != 1 || status.Insertions == nil || *status.Insertions != 1 {
+			t.Fatalf("dirty status = %#v, want one changed file and one insertion", status)
+		}
+		refusalResult, err := fixture.service.Remove(t.Context(), fixture.workspace.ID, item.ID, false)
+		if !errors.Is(err, ErrDirtyRequiresForce) || refusalResult == nil || refusalResult.Risk.ChangedFiles != 1 {
+			t.Fatalf("Remove(dirty) = (%#v, %v), want dirty refusal", refusalResult, err)
+		}
+		persisted := fixture.item(item.ID)
+		if persisted.State != StateReady {
+			t.Fatalf("state after refusal = %q, want ready", persisted.State)
+		}
+
+		if err := os.WriteFile(filepath.Join(item.Path, "README.md"), []byte("initial\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(README.md restore) error = %v", err)
+		}
+		refusalResult, err = fixture.service.Remove(t.Context(), fixture.workspace.ID, item.ID, false)
+		if err != nil || refusalResult != nil {
+			t.Fatalf("Remove(clean) = (%#v, %v), want success", refusalResult, err)
+		}
+		if _, err := os.Stat(item.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Stat(removed path) error = %v, want not-exist", err)
+		}
+		if got := fixture.git(fixture.workspace.Root, "rev-parse", "--verify", "refs/heads/feature-a"); got == "" {
+			t.Fatal("manual branch was removed, want it preserved")
+		}
+		if got := fixture.item(item.ID).State; got != StateRemoved {
+			t.Fatalf("registry state = %q, want removed", got)
+		}
+	})
+
+	t.Run("Should discover and strictly adopt a real external linked worktree", func(t *testing.T) {
+		fixture.git(fixture.workspace.Root, "branch", "external", "main")
+		externalPath := filepath.Join(t.TempDir(), "external")
+		fixture.git(fixture.workspace.Root, "worktree", "add", externalPath, "external")
+
+		listing, err := fixture.service.List(t.Context(), fixture.workspace.ID, true)
+		if err != nil {
+			t.Fatalf("List(refresh) error = %v", err)
+		}
+		if len(listing.Discovered) != 1 ||
+			canonicalComparablePath(listing.Discovered[0].Path) != canonicalComparablePath(externalPath) ||
+			!listing.Discovered[0].Selectable {
+			t.Fatalf("discovered = %#v, want selectable external worktree", listing.Discovered)
+		}
+		item, err := fixture.service.Adopt(
+			t.Context(),
+			testWorktreeProfileID,
+			fixture.workspace.ID,
+			externalPath,
+		)
+		if err != nil {
+			t.Fatalf("Adopt() error = %v", err)
+		}
+		if item.Origin != OriginAdopted || item.GitDir == "" || item.State != StateReady {
+			t.Fatalf("adopted item = %#v, want ready identity", item)
+		}
+		again, err := fixture.service.Adopt(
+			t.Context(),
+			testWorktreeProfileID,
+			fixture.workspace.ID,
+			externalPath,
+		)
+		if err != nil || again.ID != item.ID {
+			t.Fatalf("Adopt(retry) = (%#v, %v), want idempotent %q", again, err, item.ID)
+		}
+		fixture.git(fixture.workspace.Root, "branch", "discovered-alongside-adopted", "main")
+		discoveredPath := filepath.Join(t.TempDir(), "discovered-alongside-adopted")
+		fixture.git(
+			fixture.workspace.Root,
+			"worktree",
+			"add",
+			discoveredPath,
+			"discovered-alongside-adopted",
+		)
+		merged, err := fixture.service.List(t.Context(), fixture.workspace.ID, true)
+		adoptedFound := false
+		if err == nil {
+			for _, registered := range merged.Worktrees {
+				if registered.ID == item.ID && registered.State == StateReady {
+					adoptedFound = true
+					break
+				}
+			}
+		}
+		if err != nil || !adoptedFound || len(merged.Discovered) != 1 ||
+			canonicalComparablePath(merged.Discovered[0].Path) != canonicalComparablePath(discoveredPath) {
+			t.Fatalf("List(adopted plus discovered) = %#v, %v, want one registry row and one Git-only row", merged, err)
+		}
+		if _, err := fixture.service.Adopt(
+			t.Context(),
+			testWorktreeProfileID,
+			fixture.workspace.ID,
+			fixture.workspace.Root,
+		); !errors.Is(
+			err,
+			ErrAdoptionMainCheckout,
+		) {
+			t.Fatalf("Adopt(main) error = %v, want ErrAdoptionMainCheckout", err)
+		}
+		if refusalResult, err := fixture.service.Remove(
+			t.Context(), fixture.workspace.ID, item.ID, false,
+		); err != nil || refusalResult != nil {
+			t.Fatalf("Remove(adopted) = (%#v, %v), want success", refusalResult, err)
+		}
+	})
+
+	t.Run("Should recover a checkout-phase crash from persisted ownership", func(t *testing.T) {
+		branch := "recovery"
+		path := filepath.Join(fixture.worktreesRoot, "real-workspace", branch)
+		fixture.git(fixture.workspace.Root, "branch", branch, "main")
+		fixture.git(fixture.workspace.Root, "worktree", "add", path, branch)
+		gitDir := fixture.git(path, "rev-parse", "--path-format=absolute", "--git-dir")
+		head := fixture.git(fixture.workspace.Root, "rev-parse", branch)
+		now := time.Date(2026, 8, 12, 20, 0, 0, 0, time.UTC)
+		item := Worktree{
+			ID: "wt-recovery", WorkspaceID: fixture.workspace.ID, Name: branch, Branch: branch,
+			Path: path, GitDir: gitDir, State: StatePending, PendingPhase: PhaseCheckout,
+			Origin: OriginManual, SetupState: SetupNone, BaseRef: "main", CreatedBranch: true,
+			CreatedHead: head, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := fixture.store.Insert(t.Context(), item); err != nil {
+			t.Fatalf("Insert(recovery row) error = %v", err)
+		}
+		if err := fixture.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatalf("RecoverCreations() error = %v", err)
+		}
+		if got := fixture.item(item.ID).State; got != StateFailed {
+			t.Fatalf("recovered state = %q, want failed", got)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Stat(recovered checkout) error = %v, want not-exist", err)
+		}
+		if _, stderr, err := fixture.runner.Run(
+			t.Context(), fixture.workspace.Root, "rev-parse", "--verify", "refs/heads/"+branch,
+		); err == nil {
+			t.Fatalf("recovery branch still exists; stderr=%q", strings.TrimSpace(string(stderr)))
+		}
+
+		usableBranch := "recovery-usable"
+		usablePath := filepath.Join(fixture.worktreesRoot, "real-workspace", usableBranch)
+		fixture.git(fixture.workspace.Root, "branch", usableBranch, "main")
+		fixture.git(fixture.workspace.Root, "worktree", "add", usablePath, usableBranch)
+		usableGitDir := fixture.git(usablePath, "rev-parse", "--path-format=absolute", "--git-dir")
+		usable := Worktree{
+			ID: "wt-recovery-usable", WorkspaceID: fixture.workspace.ID, Name: usableBranch, Branch: usableBranch,
+			Path: usablePath, GitDir: usableGitDir, State: StatePending, PendingPhase: PhaseCopy,
+			Origin: OriginManual, SetupState: SetupNone, BaseRef: "main", CreatedBranch: true,
+			CreatedHead: head, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := fixture.store.Insert(t.Context(), usable); err != nil {
+			t.Fatalf("Insert(usable recovery row) error = %v", err)
+		}
+		if err := fixture.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatalf("RecoverCreations(usable) error = %v", err)
+		}
+		usable = fixture.item(usable.ID)
+		if usable.State != StateReady || usable.SetupState != SetupFailed ||
+			!strings.Contains(usable.SetupError, "daemon restart") {
+			t.Fatalf("usable recovery = %#v, want ready checkout with interrupted setup", usable)
+		}
+		if _, err := os.Stat(usablePath); err != nil {
+			t.Fatalf("Stat(usable recovery path) error = %v", err)
+		}
+
+		absentBranch := "recovery-absent"
+		absentPath := filepath.Join(fixture.worktreesRoot, "real-workspace", absentBranch)
+		fixture.git(fixture.workspace.Root, "branch", absentBranch, "main")
+		absent := Worktree{
+			ID: "wt-recovery-absent", WorkspaceID: fixture.workspace.ID, Name: absentBranch, Branch: absentBranch,
+			Path: absentPath, State: StatePending, PendingPhase: PhaseCheckout,
+			Origin: OriginManual, SetupState: SetupNone, BaseRef: "main", CreatedBranch: true,
+			CreatedHead: head, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := fixture.store.Insert(t.Context(), absent); err != nil {
+			t.Fatalf("Insert(absent recovery row) error = %v", err)
+		}
+		if err := fixture.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatalf("RecoverCreations(absent) error = %v", err)
+		}
+		if got := fixture.item(absent.ID).State; got != StateFailed {
+			t.Fatalf("absent recovery state = %q, want failed", got)
+		}
+		if _, err := os.Stat(absentPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Stat(absent recovery path) error = %v, want not-exist", err)
+		}
+	})
+
+	t.Run("Should classify existing held root and unborn branch cases with real Git", func(t *testing.T) {
+		branchFixture := newRealGitFixture(t)
+		branchFixture.git(branchFixture.workspace.Root, "branch", "feature/existing", "main")
+		existing, err := branchFixture.service.Create(
+			t.Context(),
+			branchFixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Existing Real", ExistingBranch: "feature/existing"},
+		)
+		if err != nil || existing.CreatedBranch {
+			t.Fatalf("Create(existing) = (%#v, %v), want non-created branch", existing, err)
+		}
+		if _, err := branchFixture.service.Create(
+			t.Context(),
+			branchFixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Root Held", Branch: "main"},
+		); !errors.Is(err, ErrBranchCheckedOutAtRoot) {
+			t.Fatalf("Create(root-held) error = %v, want ErrBranchCheckedOutAtRoot", err)
+		}
+		if _, err := branchFixture.service.Create(
+			t.Context(),
+			branchFixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Linked Held", Branch: "feature/existing"},
+		); !errors.Is(err, ErrBranchHeld) || !strings.Contains(err.Error(), existing.Path) {
+			t.Fatalf("Create(linked-held) error = %v, want holder path", err)
+		}
+
+		unborn := newRealGitFixtureWithCommit(t, false)
+		if _, err := unborn.service.Create(
+			t.Context(), unborn.workspace.ID, CreateOptions{ProfileID: testWorktreeProfileID, Name: "Unborn"},
+		); !errors.Is(err, ErrRepoHasNoCommits) {
+			t.Fatalf("Create(unborn) error = %v, want ErrRepoHasNoCommits", err)
+		}
+	})
+
+	t.Run("Should fully unwind a real checkout failure and allow retry", func(t *testing.T) {
+		rollback := newRealGitFixture(t)
+		injected := &interceptingGitRunner{
+			inner: rollback.runner,
+			intercept: func(_ string, args []string) ([]byte, []byte, error, bool) {
+				if len(args) >= 2 && args[0] == "worktree" && args[1] == "add" {
+					return nil, []byte("injected add failure"), errors.New("injected add failure"), true
+				}
+				return nil, nil, nil, false
+			},
+		}
+		service := rollback.newService(injected)
+		_, err := service.Create(
+			t.Context(),
+			rollback.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Retry Real"},
+		)
+		if err == nil || !strings.Contains(err.Error(), "injected add failure") {
+			t.Fatalf("Create(injected failure) error = %v", err)
+		}
+		if item, getErr := rollback.store.Get(
+			t.Context(), rollback.workspace.ID, "retry-real",
+		); !errors.Is(getErr, ErrNotFound) || item != nil {
+			t.Fatalf("failed registry row = (%#v, %v), want absent", item, getErr)
+		}
+		if _, stderr, refErr := rollback.runner.Run(
+			t.Context(), rollback.workspace.Root, "show-ref", "--verify", "refs/heads/retry-real",
+		); refErr == nil {
+			t.Fatalf("failed branch still exists; stderr=%q", strings.TrimSpace(string(stderr)))
+		}
+		item, err := rollback.service.Create(
+			t.Context(),
+			rollback.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Retry Real"},
+		)
+		if err != nil || item.State != StateReady {
+			t.Fatalf("Create(retry) = (%#v, %v), want ready", item, err)
+		}
+	})
+
+	t.Run("Should let one real concurrent creation and adoption own each intent", func(t *testing.T) {
+		concurrent := newRealGitFixture(t)
+		createResults := make(chan createIntegrationResult, 2)
+		start := make(chan struct{})
+		for range 2 {
+			go func() {
+				<-start
+				item, err := concurrent.service.Create(
+					t.Context(),
+					concurrent.workspace.ID,
+					CreateOptions{ProfileID: testWorktreeProfileID, Name: "Concurrent Real"},
+				)
+				createResults <- createIntegrationResult{item: item, err: err}
+			}()
+		}
+		close(start)
+		created, conflicts := 0, 0
+		for range 2 {
+			result := <-createResults
+			switch {
+			case result.err == nil && result.item != nil && result.item.State == StateReady:
+				created++
+			case errors.Is(result.err, ErrNameTaken):
+				conflicts++
+			default:
+				t.Fatalf("concurrent Create() = (%#v, %v)", result.item, result.err)
+			}
+		}
+		if created != 1 || conflicts != 1 {
+			t.Fatalf("concurrent create = %d ready, %d conflict, want one each", created, conflicts)
+		}
+
+		concurrent.git(concurrent.workspace.Root, "branch", "adopt-race", "main")
+		adoptPath := filepath.Join(t.TempDir(), "adopt-race")
+		concurrent.git(concurrent.workspace.Root, "worktree", "add", adoptPath, "adopt-race")
+		adoptResults := make(chan createIntegrationResult, 2)
+		start = make(chan struct{})
+		for range 2 {
+			go func() {
+				<-start
+				item, err := concurrent.service.Adopt(
+					t.Context(), testWorktreeProfileID, concurrent.workspace.ID, adoptPath,
+				)
+				adoptResults <- createIntegrationResult{item: item, err: err}
+			}()
+		}
+		close(start)
+		first := <-adoptResults
+		second := <-adoptResults
+		if first.err != nil || second.err != nil || first.item == nil || second.item == nil ||
+			first.item.ID != second.item.ID {
+			t.Fatalf(
+				"concurrent Adopt() = (%#v, %v) / (%#v, %v), want one identity",
+				first.item,
+				first.err,
+				second.item,
+				second.err,
+			)
+		}
+	})
+
+	t.Run("Should preserve foreign adoption targets byte for byte", func(t *testing.T) {
+		owner := newRealGitFixture(t)
+		foreign := newRealGitFixture(t)
+		foreign.git(foreign.workspace.Root, "branch", "foreign", "main")
+		foreignPath := filepath.Join(t.TempDir(), "foreign")
+		foreign.git(foreign.workspace.Root, "worktree", "add", foreignPath, "foreign")
+		sentinel := filepath.Join(foreignPath, "sentinel.txt")
+		if err := os.WriteFile(sentinel, []byte("untouched\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(sentinel) error = %v", err)
+		}
+		before, err := os.Stat(sentinel)
+		if err != nil {
+			t.Fatalf("Stat(sentinel before) error = %v", err)
+		}
+		if _, err := owner.service.Adopt(
+			t.Context(), testWorktreeProfileID, owner.workspace.ID, foreignPath,
+		); !errors.Is(err, ErrAdoptionForeignRepo) {
+			t.Fatalf("Adopt(foreign) error = %v, want ErrAdoptionForeignRepo", err)
+		}
+		after, err := os.Stat(sentinel)
+		if err != nil {
+			t.Fatalf("Stat(sentinel after) error = %v", err)
+		}
+		assertFileContent(t, sentinel, "untouched\n")
+		if !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+			t.Fatalf("foreign sentinel changed: before=%#v after=%#v", before, after)
+		}
+	})
+
+	t.Run("Should refuse dirty and unpushed real loss then honor explicit evidence", func(t *testing.T) {
+		risk := newRealGitFixture(t)
+		dirty, err := risk.service.Create(
+			t.Context(),
+			risk.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Dirty Force"},
+		)
+		if err != nil {
+			t.Fatalf("Create(dirty force) error = %v", err)
+		}
+		lostPath := filepath.Join(dirty.Path, "lost.txt")
+		if err := os.WriteFile(lostPath, []byte("lost\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(lost) error = %v", err)
+		}
+		refusalResult, err := risk.service.Remove(t.Context(), risk.workspace.ID, dirty.ID, false)
+		if !errors.Is(err, ErrDirtyRequiresForce) || refusalResult == nil || refusalResult.Risk.ChangedFiles != 1 {
+			t.Fatalf("Remove(dirty real) = (%#v, %v), want one-file refusal", refusalResult, err)
+		}
+		if refusalResult, err = risk.service.Remove(
+			t.Context(), risk.workspace.ID, dirty.ID, true,
+		); err != nil || refusalResult != nil {
+			t.Fatalf("Remove(force real) = (%#v, %v), want success", refusalResult, err)
+		}
+		if _, err := os.Stat(lostPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Stat(lost after force) error = %v, want not-exist", err)
+		}
+
+		bare := filepath.Join(t.TempDir(), "origin.git")
+		if err := os.MkdirAll(bare, 0o700); err != nil {
+			t.Fatalf("MkdirAll(bare) error = %v", err)
+		}
+		risk.git(bare, "init", "--bare")
+		risk.git(risk.workspace.Root, "remote", "add", "origin", bare)
+		risk.git(risk.workspace.Root, "push", "-u", "origin", "main")
+		unpushed, err := risk.service.Create(
+			t.Context(),
+			risk.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Unpushed Real"},
+		)
+		if err != nil {
+			t.Fatalf("Create(unpushed) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(unpushed.Path, "commit.txt"), []byte("commit\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(commit) error = %v", err)
+		}
+		risk.git(unpushed.Path, "add", "commit.txt")
+		risk.git(unpushed.Path, "commit", "-m", "unique")
+		refusalResult, err = risk.service.Remove(t.Context(), risk.workspace.ID, unpushed.ID, false)
+		if !errors.Is(err, ErrUnpushedRequiresForce) || refusalResult == nil ||
+			refusalResult.Risk.UnpushedCommits != 1 {
+			t.Fatalf("Remove(unpushed real) = (%#v, %v), want one-commit refusal", refusalResult, err)
+		}
+		risk.git(unpushed.Path, "push", "-u", "origin", unpushed.Branch)
+		refusalResult, err = risk.service.Remove(t.Context(), risk.workspace.ID, unpushed.ID, false)
+		if err != nil || refusalResult != nil {
+			t.Fatalf("Remove(pushed real) = (%#v, %v), want informational success", refusalResult, err)
+		}
+	})
+
+	t.Run("Should apply the normal removal policy after the base branch is deleted", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		f.git(f.workspace.Root, "branch", "integration")
+		commitOn := func(item *Worktree, file string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(item.Path, file), []byte(file+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.git(item.Path, "add", file)
+			f.git(item.Path, "commit", "-m", file)
+		}
+		create := func(name string) *Worktree {
+			t.Helper()
+			item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+				ProfileID: testWorktreeProfileID, Name: name, BaseRef: "integration",
+			})
+			if err != nil {
+				t.Fatalf("Create(%s) error = %v", name, err)
+			}
+			return item
+		}
+		merged := create("Merged Slice")
+		commitOn(merged, "merged.txt")
+		orphaned := create("Orphaned Slice")
+		commitOn(orphaned, "orphaned.txt")
+		renamed := create("Renamed Slice")
+		commitOn(renamed, "renamed.txt")
+		f.git(renamed.Path, "branch", "-m", "slice-after-rename")
+		tagged := create("Tagged Slice")
+		commitOn(tagged, "tagged.txt")
+		f.git(tagged.Path, "tag", "keep-tagged")
+		f.git(f.workspace.Root, "merge", "--no-ff", "-m", "land slice", merged.Branch)
+		f.git(f.workspace.Root, "branch", "-D", "integration")
+
+		for _, item := range []*Worktree{orphaned, renamed} {
+			refusalResult, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false)
+			if !errors.Is(err, ErrUnpushedRequiresForce) || refusalResult == nil ||
+				refusalResult.Risk.UnpushedCommits != 1 {
+				t.Fatalf("Remove(%s) = (%#v, %v), want one-commit unpushed refusal", item.Name, refusalResult, err)
+			}
+		}
+		assertFileContent(t, filepath.Join(orphaned.Path, "orphaned.txt"), "orphaned.txt\n")
+		refusalResult, err := f.service.Remove(t.Context(), f.workspace.ID, orphaned.ID, true)
+		if err != nil || refusalResult != nil {
+			t.Fatalf("Remove(orphaned forced) = (%#v, %v), want success", refusalResult, err)
+		}
+		for _, item := range []*Worktree{merged, tagged} {
+			if refusalResult, err = f.service.Remove(
+				t.Context(), f.workspace.ID, item.ID, false,
+			); err != nil || refusalResult != nil {
+				t.Fatalf("Remove(%s) = (%#v, %v), want success", item.Name, refusalResult, err)
+			}
+		}
+		for _, item := range []*Worktree{merged, orphaned, tagged} {
+			if _, err := os.Stat(item.Path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("Stat(%s) error = %v, want not-exist", item.Name, err)
+			}
+		}
+	})
+
+	t.Run("Should recognize patch-equivalent landings without losing unique commits", func(t *testing.T) {
+		t.Parallel()
+		for _, target := range []string{"base", "pinned base", "custom default", "remote", "split refs", "split mixed", "mixed", "hook"} {
+			t.Run("Should preserve work landed on "+target, func(t *testing.T) {
+				t.Parallel()
+				f := newRealGitFixture(t)
+				base := "main"
+				if target == "custom default" {
+					f.git(f.workspace.Root, "branch", "-m", "trunk")
+					f.git(f.workspace.Root, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+					f.git(f.workspace.Root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+				}
+				if target == "pinned base" || target == "custom default" {
+					base = strings.TrimSpace(f.git(f.workspace.Root, "rev-parse", "HEAD"))
+				}
+				item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+					ProfileID: testWorktreeProfileID, Name: "Patch landing", BaseRef: base,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(item.Path, "patch.txt"), []byte("landed\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				f.git(item.Path, "add", "patch.txt")
+				f.git(item.Path, "commit", "-m", "feature")
+				head := strings.TrimSpace(f.git(item.Path, "rev-parse", "HEAD"))
+				landing := f.workspace.Root
+				if target != "base" && target != "pinned base" && target != "custom default" {
+					landing = filepath.Join(t.TempDir(), "landing")
+					f.git(f.workspace.Root, "worktree", "add", "-b", "landing", landing, "main")
+				}
+				f.git(landing, "commit", "--allow-empty", "-m", "diverge")
+				f.git(landing, "cherry-pick", head)
+				if target != "base" && target != "pinned base" && target != "custom default" {
+					landed := strings.TrimSpace(f.git(landing, "rev-parse", "HEAD"))
+					f.git(f.workspace.Root, "update-ref", "refs/remotes/origin/landed", landed)
+				}
+				if target == "split refs" || target == "split mixed" {
+					if err := os.WriteFile(
+						filepath.Join(item.Path, "second.txt"),
+						[]byte("second patch\n"),
+						0o600,
+					); err != nil {
+						t.Fatal(err)
+					}
+					f.git(item.Path, "add", "second.txt")
+					f.git(item.Path, "commit", "-m", "second feature")
+					second := f.git(item.Path, "rev-parse", "HEAD")
+					other := filepath.Join(t.TempDir(), "other-landing")
+					f.git(f.workspace.Root, "worktree", "add", "-b", "other-landing", other, "main")
+					f.git(other, "commit", "--allow-empty", "-m", "other divergence")
+					f.git(other, "cherry-pick", second)
+					tip := f.git(other, "rev-parse", "HEAD")
+					for n := range 20 {
+						f.git(f.workspace.Root, "update-ref", fmt.Sprintf("refs/remotes/other/landed-%d", n), tip)
+					}
+				}
+				addUnique := func() {
+					t.Helper()
+					if err := os.WriteFile(
+						filepath.Join(item.Path, "unique.txt"),
+						[]byte("unique\n"),
+						0o600,
+					); err != nil {
+						t.Fatal(err)
+					}
+					f.git(item.Path, "add", "unique.txt")
+					f.git(item.Path, "commit", "-m", "unique")
+				}
+				if target == "mixed" || target == "split mixed" {
+					addUnique()
+				}
+				if target == "hook" {
+					f.service.hooks = removalHookDispatcher{dispatch: func(request HookRequest) (HookVerdict, error) {
+						if request.Event == EventPreRemove {
+							addUnique()
+						}
+						return HookVerdict{}, nil
+					}}
+				}
+				refusal, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false)
+				if target == "mixed" || target == "split mixed" || target == "hook" {
+					if !errors.Is(err, ErrUnpushedRequiresForce) || refusal == nil ||
+						refusal.Risk.UnpushedCommits != 1 {
+						t.Fatalf("Remove(mixed) = (%#v, %v), want one unique commit", refusal, err)
+					}
+					assertFileContent(t, filepath.Join(item.Path, "unique.txt"), "unique\n")
+				} else if err != nil || refusal != nil {
+					t.Fatalf("Remove(landed) = (%#v, %v)", refusal, err)
+				}
+			})
+		}
+	})
+
+	t.Run("Should clean up a gone upstream only with current merged HEAD evidence", func(t *testing.T) {
+		t.Parallel()
+		for _, scenario := range []string{"merged", "later commit", "dirty", "stale", "no forge", "wrong head", "no base", "persisted merge", "provider unavailable"} {
+			t.Run("Should handle "+scenario, func(t *testing.T) {
+				t.Parallel()
+				f := newRealGitFixture(t)
+				bare := t.TempDir()
+				f.git(bare, "init", "--bare")
+				f.git(f.workspace.Root, "remote", "add", "origin", bare)
+				f.git(f.workspace.Root, "push", "-u", "origin", "main")
+				item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+					ProfileID: testWorktreeProfileID, Name: "Gone Upstream",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(
+					filepath.Join(item.Path, "feature.txt"),
+					[]byte("feature\n"),
+					0o600,
+				); err != nil {
+					t.Fatal(err)
+				}
+				f.git(item.Path, "add", "feature.txt")
+				f.git(item.Path, "commit", "-m", "feature")
+				f.git(item.Path, "commit", "--allow-empty", "-m", "second feature commit")
+				head := f.git(item.Path, "rev-parse", "HEAD")
+				f.git(item.Path, "push", "-u", "origin", item.Branch)
+				f.git(f.workspace.Root, "merge", "--squash", item.Branch)
+				f.git(f.workspace.Root, "commit", "-m", "squash feature")
+				f.git(f.workspace.Root, "push", "origin", "main")
+				f.git(f.workspace.Root, "push", "origin", "--delete", item.Branch)
+				f.git(item.Path, "fetch", "--prune")
+				if scenario == "later commit" {
+					f.git(item.Path, "commit", "--allow-empty", "-m", "unpublished followup")
+				}
+				if scenario == "dirty" {
+					if err := os.WriteFile(filepath.Join(item.Path, "dirty.txt"), []byte("keep\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				now := time.Date(2026, time.October, 19, 12, 0, 0, 0, time.UTC)
+				f.service.now = func() time.Time { return now }
+				forge := ForgeStatus{Provider: "github", PRState: new("merged"), HeadSHA: head, FetchedAt: &now}
+				if scenario == "stale" {
+					forge.FetchedAt = new(now.Add(-exitForgeFreshness))
+				}
+				if scenario == "wrong head" {
+					forge.HeadSHA = f.git(f.workspace.Root, "rev-parse", "HEAD")
+				}
+				if scenario != "no forge" {
+					live := forge
+					provider := &recordingExitForge{status: &live}
+					if scenario == "provider unavailable" {
+						provider.statusErr = ErrForgeUnavailable
+					}
+					WithForge(provider)(f.service)
+				}
+				if scenario == "no base" {
+					item.BaseRef = ""
+					f.store.mu.Lock()
+					f.store.items[worktreeStoreKey(item.WorkspaceID, item.ID)] = *item
+					f.store.mu.Unlock()
+				}
+				status, err := f.service.Status(t.Context(), f.workspace.ID, item.ID, true)
+				if err != nil || status.ReadError != "" || status.HasUpstream == nil || !*status.HasUpstream ||
+					status.Ahead != nil || status.Behind != nil {
+					t.Fatalf("gone status = (%#v, %v)", status, err)
+				}
+				plan, err := f.service.ExitPlan(t.Context(), f.workspace.ID, item.ID)
+				if err != nil || plan.Cleanup.Safe || plan.Cleanup.Source != cleanupLocalSource {
+					t.Fatalf("exit plan = (%#v, %v), want conservative local evidence", plan, err)
+				}
+				if provider, ok := f.service.forge.(*recordingExitForge); ok &&
+					(provider.capabilityCalls != 0 || provider.statusCalls != 0) {
+					t.Fatalf("plan invoked forge: %#v", provider)
+				}
+				for _, action := range plan.Actions {
+					if scenario == "dirty" && action.Action == ExitActionCommit && !action.Enabled {
+						t.Fatalf("local commit must remain available: %#v", action)
+					}
+					if (action.Action == ExitActionPush || action.Action == ExitActionCommitPush) &&
+						(action.Enabled || action.BlockedReason != reasonUpstreamGone) {
+						t.Fatalf("gone upstream action = %#v", action)
+					}
+				}
+				refusal, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, false)
+				switch scenario {
+				case "merged", "no base", "persisted merge":
+					if err != nil || refusal != nil || f.item(item.ID).State != StateRemoved {
+						t.Fatalf("Remove(merged) = (%#v, %v)", refusal, err)
+					}
+				case "dirty":
+					if !errors.Is(err, ErrDirtyRequiresForce) {
+						t.Fatalf("Remove(dirty) = %v", err)
+					}
+				default:
+					if !errors.Is(err, ErrUnpushedRequiresForce) || refusal == nil ||
+						refusal.Risk.UnpushedCommits == 0 {
+						t.Fatalf("Remove(unproven) = (%#v, %v)", refusal, err)
+					}
+					if refusal, err := f.service.Remove(
+						t.Context(),
+						f.workspace.ID,
+						item.ID,
+						true,
+					); err != nil ||
+						refusal != nil {
+						t.Fatalf("Remove(force) = (%#v, %v)", refusal, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("Should reclaim only unchanged real runtime branches", func(t *testing.T) {
+		reclaim := newRealGitFixture(t)
+		unchanged, err := reclaim.service.Create(t.Context(), reclaim.workspace.ID, CreateOptions{
+			ProfileID:    testWorktreeProfileID,
+			Name:         "Run Clean",
+			Branch:       "run/clean",
+			Origin:       OriginPerRun,
+			RunNamespace: "run/",
+		})
+		if err != nil {
+			t.Fatalf("Create(run clean) error = %v", err)
+		}
+		if refusalResult, err := reclaim.service.Remove(
+			t.Context(), reclaim.workspace.ID, unchanged.ID, false,
+		); err != nil || refusalResult != nil {
+			t.Fatalf("Remove(run clean) = (%#v, %v), want success", refusalResult, err)
+		}
+		if _, stderr, err := reclaim.runner.Run(
+			t.Context(), reclaim.workspace.Root, "show-ref", "--verify", "refs/heads/run/clean",
+		); err == nil {
+			t.Fatalf("unchanged runtime branch survived; stderr=%q", strings.TrimSpace(string(stderr)))
+		}
+
+		changed, err := reclaim.service.Create(t.Context(), reclaim.workspace.ID, CreateOptions{
+			ProfileID:    testWorktreeProfileID,
+			Name:         "Run Changed",
+			Branch:       "run/changed",
+			Origin:       OriginPerRun,
+			RunNamespace: "run/",
+		})
+		if err != nil {
+			t.Fatalf("Create(run changed) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(changed.Path, "changed.txt"), []byte("changed\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(changed) error = %v", err)
+		}
+		reclaim.git(changed.Path, "add", "changed.txt")
+		reclaim.git(changed.Path, "commit", "-m", "advance branch")
+		if refusalResult, err := reclaim.service.Remove(
+			t.Context(), reclaim.workspace.ID, changed.ID, true,
+		); err != nil || refusalResult != nil {
+			t.Fatalf("Remove(run changed force) = (%#v, %v), want success", refusalResult, err)
+		}
+		if got := reclaim.git(reclaim.workspace.Root, "show-ref", "--verify", "refs/heads/run/changed"); got == "" {
+			t.Fatal("advanced runtime branch was deleted")
+		}
+	})
+
+	t.Run("Should record real status corruption and recover truthful reads", func(t *testing.T) {
+		statusFixture := newRealGitFixture(t)
+		item, err := statusFixture.service.Create(
+			t.Context(),
+			statusFixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Status Corrupt"},
+		)
+		if err != nil {
+			t.Fatalf("Create(status corrupt) error = %v", err)
+		}
+		headPath := filepath.Join(item.GitDir, "HEAD")
+		head, err := os.ReadFile(headPath)
+		if err != nil {
+			t.Fatalf("ReadFile(HEAD) error = %v", err)
+		}
+		if err := os.WriteFile(headPath, []byte("invalid head\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(corrupt HEAD) error = %v", err)
+		}
+		status, err := statusFixture.service.Status(t.Context(), statusFixture.workspace.ID, item.ID, true)
+		if err != nil || status.ReadError == "" {
+			t.Fatalf("Status(corrupt) = (%#v, %v), want persisted read_error", status, err)
+		}
+		if err := os.WriteFile(headPath, head, 0o600); err != nil {
+			t.Fatalf("WriteFile(repair HEAD) error = %v", err)
+		}
+		status, err = statusFixture.service.Status(t.Context(), statusFixture.workspace.ID, item.ID, true)
+		if err != nil || status.ReadError != "" || status.HeadSHA == nil {
+			t.Fatalf("Status(repaired) = (%#v, %v), want truthful status", status, err)
+		}
+		statusFixture.git(item.Path, "checkout", "--detach")
+		status, err = statusFixture.service.Status(t.Context(), statusFixture.workspace.ID, item.ID, true)
+		if err != nil || status.Detached == nil || !*status.Detached || status.Branch == nil || *status.Branch != "" {
+			t.Fatalf("Status(detached) = (%#v, %v), want detached truth", status, err)
+		}
+	})
+
+	t.Run("Should report real upstream divergence exactly", func(t *testing.T) {
+		statusFixture := newRealGitFixture(t)
+		bare := filepath.Join(t.TempDir(), "status-origin.git")
+		if err := os.MkdirAll(bare, 0o700); err != nil {
+			t.Fatalf("MkdirAll(status bare) error = %v", err)
+		}
+		statusFixture.git(bare, "init", "--bare")
+		statusFixture.git(statusFixture.workspace.Root, "remote", "add", "origin", bare)
+		statusFixture.git(statusFixture.workspace.Root, "push", "-u", "origin", "main")
+		item, err := statusFixture.service.Create(
+			t.Context(),
+			statusFixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Status Matrix"},
+		)
+		if err != nil {
+			t.Fatalf("Create(status matrix) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(item.Path, "base.txt"), []byte("base\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(status base) error = %v", err)
+		}
+		statusFixture.git(item.Path, "add", "base.txt")
+		statusFixture.git(item.Path, "commit", "-m", "status base")
+		status, err := statusFixture.service.Status(
+			t.Context(), statusFixture.workspace.ID, item.ID, true,
+		)
+		if err != nil || status.HasUpstream == nil || *status.HasUpstream || status.Ahead != nil ||
+			status.Behind != nil || status.AheadOfBase == nil || *status.AheadOfBase != 1 {
+			t.Fatalf("Status(no upstream) = (%#v, %v), want ahead-of-base 1 with unknown remote counts", status, err)
+		}
+		statusFixture.git(item.Path, "push", "-u", "origin", item.Branch)
+
+		cloneParent := t.TempDir()
+		clonePath := filepath.Join(cloneParent, "clone")
+		statusFixture.git(cloneParent, "clone", bare, clonePath)
+		statusFixture.git(clonePath, "config", "user.name", "Remote Integration")
+		statusFixture.git(clonePath, "config", "user.email", "remote@compozy.test")
+		statusFixture.git(clonePath, "checkout", "-b", item.Branch, "origin/"+item.Branch)
+		if err := os.WriteFile(filepath.Join(clonePath, "remote.txt"), []byte("remote\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(remote advance) error = %v", err)
+		}
+		statusFixture.git(clonePath, "add", "remote.txt")
+		statusFixture.git(clonePath, "commit", "-m", "remote advance")
+		statusFixture.git(clonePath, "push", "origin", item.Branch)
+
+		if err := os.WriteFile(filepath.Join(item.Path, "local.txt"), []byte("local\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(local advance) error = %v", err)
+		}
+		statusFixture.git(item.Path, "add", "local.txt")
+		statusFixture.git(item.Path, "commit", "-m", "local advance")
+		statusFixture.git(item.Path, "fetch", "origin")
+		status, err = statusFixture.service.Status(
+			t.Context(), statusFixture.workspace.ID, item.ID, true,
+		)
+		if err != nil || status.Ahead == nil || *status.Ahead != 1 || status.Behind == nil || *status.Behind != 1 ||
+			status.HasUpstream == nil || !*status.HasUpstream {
+			t.Fatalf("Status(diverged) = (%#v, %v), want upstream +1 -1", status, err)
+		}
+	})
+
+	t.Run("Should discover stale worktrees without mutating Git and honor the cache", func(t *testing.T) {
+		discovery := newRealGitFixture(t)
+		discovery.git(discovery.workspace.Root, "branch", "stale-external", "main")
+		stalePath := filepath.Join(t.TempDir(), "stale-external")
+		discovery.git(discovery.workspace.Root, "worktree", "add", stalePath, "stale-external")
+		if err := os.RemoveAll(stalePath); err != nil {
+			t.Fatalf("RemoveAll(stale worktree) error = %v", err)
+		}
+		before, stderr, err := discovery.runner.Run(
+			t.Context(), discovery.workspace.Root, "worktree", "list", "--porcelain", "-z",
+		)
+		if err != nil {
+			t.Fatalf("git worktree list before error = %v; stderr=%q", err, strings.TrimSpace(string(stderr)))
+		}
+		listing, err := discovery.service.List(t.Context(), discovery.workspace.ID, true)
+		if err != nil {
+			t.Fatalf("List(stale) error = %v", err)
+		}
+		if len(listing.Discovered) != 1 || !listing.Discovered[0].Stale || listing.Discovered[0].Selectable {
+			t.Fatalf("List(stale) discovered = %#v, want stale non-selectable", listing.Discovered)
+		}
+		after, stderr, err := discovery.runner.Run(
+			t.Context(), discovery.workspace.Root, "worktree", "list", "--porcelain", "-z",
+		)
+		if err != nil {
+			t.Fatalf("git worktree list after error = %v; stderr=%q", err, strings.TrimSpace(string(stderr)))
+		}
+		if string(after) != string(before) {
+			t.Fatalf("discovery mutated worktree metadata:\nbefore=%q\nafter=%q", before, after)
+		}
+		if _, err := os.Stat(filepath.Join(discovery.workspace.Root, ".git", "FETCH_HEAD")); !errors.Is(
+			err, os.ErrNotExist,
+		) {
+			t.Fatalf("FETCH_HEAD stat error = %v, want discovery to avoid fetch", err)
+		}
+
+		cached := discovery
+		var listCalls atomic.Int64
+		counting := &interceptingGitRunner{
+			inner: cached.runner,
+			intercept: func(_ string, args []string) ([]byte, []byte, error, bool) {
+				if strings.Contains(strings.Join(args, " "), "worktree list --porcelain -z") {
+					listCalls.Add(1)
+				}
+				return nil, nil, nil, false
+			},
+		}
+		service := cached.newService(counting)
+		if _, err := service.List(t.Context(), cached.workspace.ID, false); err != nil {
+			t.Fatalf("List(cache first) error = %v", err)
+		}
+
+		if _, err := service.Create(
+			t.Context(),
+			cached.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Cache Invalidate"},
+		); err != nil {
+			t.Fatalf("Create(cache invalidate) error = %v", err)
+		}
+		beforePostCreate := listCalls.Load()
+		if _, err := service.List(t.Context(), cached.workspace.ID, false); err != nil {
+			t.Fatalf("List(after create) error = %v", err)
+		}
+		if got := listCalls.Load(); got != beforePostCreate+1 {
+			t.Fatalf("post-create worktree list calls = %d, want invalidated cache after %d", got, beforePostCreate)
+		}
+	})
+
+	// Invariant: Git-only checkouts are removable by their listed path without
+	// adoption; live loss still needs force, branches stay, registry rows refuse.
+	// Owner: worktree domain removal; canonical real Git lifecycle integration suite.
+	t.Run("Should remove discovered worktrees by listed path with the same loss refusals", func(t *testing.T) {
+		f := newRealGitFixture(t)
+		discoveredPaths := func() []string {
+			t.Helper()
+			listing, err := f.service.List(t.Context(), f.workspace.ID, true)
+			if err != nil {
+				t.Fatalf("List(refresh) error = %v", err)
+			}
+			paths := make([]string, 0, len(listing.Discovered))
+			for _, entry := range listing.Discovered {
+				paths = append(paths, entry.Path)
+			}
+			return paths
+		}
+		listedPath := func(target string) string {
+			t.Helper()
+			for _, path := range discoveredPaths() {
+				if canonicalComparablePath(path) == canonicalComparablePath(target) || path == target {
+					return path
+				}
+			}
+			t.Fatalf("discovered paths %v do not include %q", discoveredPaths(), target)
+			return ""
+		}
+
+		f.git(f.workspace.Root, "branch", "stale-discovered", "main")
+		stalePath := filepath.Join(t.TempDir(), "stale-discovered")
+		f.git(f.workspace.Root, "worktree", "add", stalePath, "stale-discovered")
+		staleListed := listedPath(stalePath)
+		if err := os.RemoveAll(stalePath); err != nil {
+			t.Fatalf("RemoveAll(stale) error = %v", err)
+		}
+		if refusalResult, err := f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, staleListed, RemoveDiscoveredOptions{},
+		); err != nil || refusalResult != nil {
+			t.Fatalf("RemoveDiscovered(stale) = (%#v, %v), want success", refusalResult, err)
+		}
+		if strings.Contains(f.git(f.workspace.Root, "worktree", "list", "--porcelain"), "stale-discovered") {
+			t.Fatal("stale admin entry survived removal")
+		}
+
+		f.git(f.workspace.Root, "branch", "foreign-owned", "main")
+		foreignPath := filepath.Join(t.TempDir(), "foreign-owned")
+		f.git(f.workspace.Root, "worktree", "add", foreignPath, "foreign-owned")
+		foreignListed := listedPath(foreignPath)
+		if err := f.store.Insert(t.Context(), Worktree{
+			ID: "wt_foreign_owner", ProfileID: testWorktreeProfileID, WorkspaceID: "ws-other-same-repo",
+			Name: "foreign-owned", Branch: "foreign-owned", Path: canonicalComparablePath(foreignPath),
+			State: StateReady, Origin: OriginAdopted, SetupState: SetupNone,
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("Insert(foreign owner) error = %v", err)
+		}
+		if _, err := f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, foreignListed, RemoveDiscoveredOptions{Force: true},
+		); !errors.Is(err, ErrDiscoveredRegistered) {
+			t.Fatalf("RemoveDiscovered(other workspace owner) error = %v, want ErrDiscoveredRegistered", err)
+		}
+		if _, err := os.Stat(foreignPath); err != nil {
+			t.Fatalf("foreign-owned checkout changed: %v", err)
+		}
+
+		// A removed tombstone no longer claims its path: Git's later checkout
+		// there is discovered and removable by path.
+		f.git(f.workspace.Root, "branch", "after-tombstone", "main")
+		tombstonePath := filepath.Join(t.TempDir(), "after-tombstone")
+		f.git(f.workspace.Root, "worktree", "add", tombstonePath, "after-tombstone")
+		if err := f.store.Insert(t.Context(), Worktree{
+			ID: "wt_removed_tombstone", ProfileID: testWorktreeProfileID, WorkspaceID: f.workspace.ID,
+			Name: "after-tombstone", Branch: "after-tombstone", Path: canonicalComparablePath(tombstonePath),
+			State: StateRemoved, Origin: OriginAdopted, SetupState: SetupNone,
+			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatalf("Insert(removed tombstone) error = %v", err)
+		}
+		if refusalResult, err := f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, listedPath(tombstonePath), RemoveDiscoveredOptions{},
+		); err != nil || refusalResult != nil {
+			t.Fatalf("RemoveDiscovered(after tombstone) = (%#v, %v), want success", refusalResult, err)
+		}
+
+		f.git(f.workspace.Root, "branch", "live-discovered", "main")
+		livePath := filepath.Join(t.TempDir(), "live-discovered")
+		f.git(f.workspace.Root, "worktree", "add", livePath, "live-discovered")
+		liveListed := listedPath(livePath)
+		// A confirmation that only clears a stale entry never removes a present
+		// checkout, even with force.
+		if _, err := f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, liveListed, RemoveDiscoveredOptions{Force: true, ExpectStale: true},
+		); !errors.Is(err, ErrDiscoveredChanged) {
+			t.Fatalf("RemoveDiscovered(expect stale, live) error = %v, want ErrDiscoveredChanged", err)
+		}
+		if _, err := os.Stat(livePath); err != nil {
+			t.Fatalf("expect-stale refusal touched the checkout: %v", err)
+		}
+		lostPath := filepath.Join(livePath, "lost.txt")
+		if err := os.WriteFile(lostPath, []byte("lost\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(lost) error = %v", err)
+		}
+		refusalResult, err := f.service.RemoveDiscovered(
+			t.Context(),
+			f.workspace.ID,
+			liveListed,
+			RemoveDiscoveredOptions{},
+		)
+		if !errors.Is(err, ErrDirtyRequiresForce) || refusalResult == nil || refusalResult.Risk.ChangedFiles != 1 {
+			t.Fatalf("RemoveDiscovered(dirty) = (%#v, %v), want one-file refusal", refusalResult, err)
+		}
+		if _, err := os.Stat(lostPath); err != nil {
+			t.Fatalf("refused removal touched the checkout: %v", err)
+		}
+		if refusalResult, err = f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, liveListed, RemoveDiscoveredOptions{Force: true},
+		); err != nil || refusalResult != nil {
+			t.Fatalf("RemoveDiscovered(force) = (%#v, %v), want success", refusalResult, err)
+		}
+		if _, err := os.Stat(livePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Stat(live after force) error = %v, want not-exist", err)
+		}
+		f.git(f.workspace.Root, "rev-parse", "--verify", "refs/heads/live-discovered")
+
+		detachedPath := filepath.Join(t.TempDir(), "detached-discovered")
+		f.git(f.workspace.Root, "worktree", "add", "--detach", detachedPath, "main")
+		if err := os.WriteFile(filepath.Join(detachedPath, "unique.txt"), []byte("unique\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(unique) error = %v", err)
+		}
+		f.git(detachedPath, "add", "unique.txt")
+		f.git(detachedPath, "commit", "-m", "unique detached")
+		refusalResult, err = f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, listedPath(detachedPath), RemoveDiscoveredOptions{},
+		)
+		if !errors.Is(err, ErrUnpushedRequiresForce) || refusalResult == nil ||
+			refusalResult.Risk.UnpushedCommits != 1 {
+			t.Fatalf("RemoveDiscovered(detached unique) = (%#v, %v), want one-commit refusal", refusalResult, err)
+		}
+
+		// Twins differing by a trailing space are distinct checkouts: the safety
+		// checks must inspect the one Git would remove, not its trimmed sibling.
+		twinRoot := t.TempDir()
+		cleanTwin := filepath.Join(twinRoot, "twin")
+		spacedTwin := cleanTwin + " "
+		f.git(f.workspace.Root, "worktree", "add", "--detach", cleanTwin, "main")
+		f.git(f.workspace.Root, "worktree", "add", "--detach", spacedTwin, "main")
+		if err := os.WriteFile(filepath.Join(spacedTwin, "unique.txt"), []byte("unique\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(spaced twin) error = %v", err)
+		}
+		f.git(spacedTwin, "add", "unique.txt")
+		f.git(spacedTwin, "commit", "-m", "unique spaced twin")
+		refusalResult, err = f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, spacedTwin, RemoveDiscoveredOptions{},
+		)
+		if !errors.Is(err, ErrUnpushedRequiresForce) || refusalResult == nil ||
+			refusalResult.Risk.UnpushedCommits != 1 {
+			t.Fatalf("RemoveDiscovered(spaced twin) = (%#v, %v), want one-commit refusal", refusalResult, err)
+		}
+		if _, err := os.Stat(spacedTwin); err != nil {
+			t.Fatalf("refused removal touched the spaced twin: %v", err)
+		}
+
+		registered, err := f.service.Create(
+			t.Context(), f.workspace.ID, CreateOptions{ProfileID: testWorktreeProfileID, Name: "Registered"},
+		)
+		if err != nil {
+			t.Fatalf("Create(registered) error = %v", err)
+		}
+		if _, err := f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, registered.Path, RemoveDiscoveredOptions{Force: true},
+		); !errors.Is(err, ErrDiscoveredRegistered) {
+			t.Fatalf("RemoveDiscovered(registered) error = %v, want ErrDiscoveredRegistered", err)
+		}
+		if _, err := os.Stat(registered.Path); err != nil {
+			t.Fatalf("registered checkout changed: %v", err)
+		}
+		if _, err := f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, f.workspace.Root, RemoveDiscoveredOptions{Force: true},
+		); !errors.Is(err, ErrAdoptionMainCheckout) {
+			t.Fatalf("RemoveDiscovered(main) error = %v, want ErrAdoptionMainCheckout", err)
+		}
+		if _, err := f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, filepath.Join(t.TempDir(), "unlisted"), RemoveDiscoveredOptions{Force: true},
+		); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("RemoveDiscovered(unlisted) error = %v, want ErrNotFound", err)
+		}
+	})
+
+	// Invariant: a checkout whose .git link is gone while Git still registers it
+	// (an interrupted removal) is refused with an inventory instead of failing,
+	// and force deletes the leftover directory and clears only its Git entry.
+	t.Run("Should refuse orphaned checkouts with an inventory and force-remove them", func(t *testing.T) {
+		f := newRealGitFixture(t)
+		orphan := func(path string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(path, "leftover.txt"), []byte("left\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile(leftover) error = %v", err)
+			}
+			if err := os.Remove(filepath.Join(path, ".git")); err != nil {
+				t.Fatalf("Remove(.git) error = %v", err)
+			}
+		}
+		listed := func(path string) bool {
+			t.Helper()
+			for entry := range strings.SplitSeq(f.git(f.workspace.Root, "worktree", "list", "--porcelain"), "\n") {
+				if listedPath, ok := strings.CutPrefix(entry, "worktree "); ok &&
+					canonicalComparablePath(listedPath) == canonicalComparablePath(path) {
+					return true
+				}
+			}
+			return false
+		}
+
+		registered, err := f.service.Create(
+			t.Context(), f.workspace.ID, CreateOptions{ProfileID: testWorktreeProfileID, Name: "Orphaned"},
+		)
+		if err != nil {
+			t.Fatalf("Create(orphaned) error = %v", err)
+		}
+		orphan(registered.Path)
+		refusalResult, err := f.service.Remove(t.Context(), f.workspace.ID, registered.ID, false)
+		if !errors.Is(err, ErrCheckoutOrphaned) || refusalResult == nil ||
+			refusalResult.Code != ErrCheckoutOrphaned.Error() || refusalResult.Risk.LeftoverFiles == 0 {
+			t.Fatalf("Remove(orphaned) = (%#v, %v), want orphaned refusal with leftover files", refusalResult, err)
+		}
+		if got := f.item(registered.ID).State; got != StateReady {
+			t.Fatalf("refused orphan state = %q, want ready", got)
+		}
+		if err := f.store.SetState(
+			t.Context(), f.workspace.ID, registered.ID, StateRemoving, registered.UpdatedAt,
+		); err != nil {
+			t.Fatalf("seed interrupted removal: %v", err)
+		}
+		if err := f.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatalf("RecoverCreations(orphaned removal) error = %v, want startup to continue", err)
+		}
+		if got := f.item(registered.ID).State; got != StateReady {
+			t.Fatalf("recovered orphan state = %q, want ready for confirmation", got)
+		}
+		// An unreadable leftover cannot be inventoried; startup still continues.
+		locked := filepath.Join(registered.Path, "locked")
+		if err := os.Mkdir(locked, 0o700); err != nil {
+			t.Fatalf("Mkdir(locked) error = %v", err)
+		}
+		if err := os.Chmod(locked, 0o000); err != nil {
+			t.Fatalf("Chmod(locked) error = %v", err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(locked, 0o700); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("restore leftover permissions: %v", err)
+			}
+		})
+		if err := f.store.SetState(
+			t.Context(), f.workspace.ID, registered.ID, StateRemoving, registered.UpdatedAt,
+		); err != nil {
+			t.Fatalf("seed unreadable interrupted removal: %v", err)
+		}
+		if err := f.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatalf("RecoverCreations(unreadable orphan) error = %v, want startup to continue", err)
+		}
+		if got := f.item(registered.ID).State; got != StateReady {
+			t.Fatalf("unreadable orphan state = %q, want ready", got)
+		}
+		if err := os.Chmod(locked, 0o700); err != nil {
+			t.Fatalf("Chmod(unlock) error = %v", err)
+		}
+		if refusalResult, err = f.service.Remove(
+			t.Context(), f.workspace.ID, registered.ID, true,
+		); err != nil || refusalResult != nil {
+			t.Fatalf("Remove(force orphaned) = (%#v, %v), want success", refusalResult, err)
+		}
+		if _, err := os.Lstat(registered.Path); !errors.Is(err, os.ErrNotExist) || listed(registered.Path) {
+			t.Fatalf("orphaned checkout after force: stat=%v listed=%t, want both gone", err, listed(registered.Path))
+		}
+		if got := f.item(registered.ID).State; got != StateRemoved {
+			t.Fatalf("force-removed orphan state = %q, want removed", got)
+		}
+
+		detachedPath := filepath.Join(t.TempDir(), "orphaned-detached")
+		f.git(f.workspace.Root, "worktree", "add", "--detach", detachedPath, "main")
+		if err := os.WriteFile(filepath.Join(detachedPath, "unique.txt"), []byte("unique\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(unique) error = %v", err)
+		}
+		f.git(detachedPath, "add", "unique.txt")
+		f.git(detachedPath, "commit", "-m", "detached unique")
+		orphan(detachedPath)
+		var detachedListed string
+		listing, err := f.service.List(t.Context(), f.workspace.ID, true)
+		if err != nil {
+			t.Fatalf("List(refresh) error = %v", err)
+		}
+		for _, entry := range listing.Discovered {
+			if canonicalComparablePath(entry.Path) == canonicalComparablePath(detachedPath) {
+				detachedListed = entry.Path
+			}
+		}
+		if detachedListed == "" {
+			t.Fatalf("discovered = %#v, want the orphaned detached checkout", listing.Discovered)
+		}
+		refusalResult, err = f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, detachedListed, RemoveDiscoveredOptions{ExpectStale: true},
+		)
+		if !errors.Is(err, ErrCheckoutOrphaned) || refusalResult == nil ||
+			refusalResult.Risk.UnpushedCommits != 1 || refusalResult.Risk.LeftoverFiles == 0 {
+			t.Fatalf(
+				"RemoveDiscovered(orphaned) = (%#v, %v), want detached commit and files at risk",
+				refusalResult,
+				err,
+			)
+		}
+		if _, err := os.Lstat(filepath.Join(detachedPath, "unique.txt")); err != nil {
+			t.Fatalf("refused orphan lost files: %v", err)
+		}
+		if refusalResult, err = f.service.RemoveDiscovered(
+			t.Context(), f.workspace.ID, detachedListed, RemoveDiscoveredOptions{Force: true, ExpectStale: true},
+		); err != nil || refusalResult != nil {
+			t.Fatalf("RemoveDiscovered(force orphaned) = (%#v, %v), want success", refusalResult, err)
+		}
+		if _, err := os.Lstat(detachedPath); !errors.Is(err, os.ErrNotExist) || listed(detachedPath) {
+			t.Fatalf("discovered orphan after force: stat=%v listed=%t, want both gone", err, listed(detachedPath))
+		}
+	})
+
+	for _, registered := range []bool{false, true} {
+		t.Run(
+			fmt.Sprintf("Should require force for a locked empty orphan registered=%t", registered),
+			func(t *testing.T) {
+				t.Parallel()
+				f := newRealGitFixture(t)
+				path := filepath.Join(t.TempDir(), "locked-orphan")
+				f.git(f.workspace.Root, "worktree", "add", "-b", "locked-orphan", path, "main")
+				var id string
+				if registered {
+					item, err := f.service.Adopt(t.Context(), testWorktreeProfileID, f.workspace.ID, path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					id = item.ID
+				}
+				admin := f.git(path, "rev-parse", "--absolute-git-dir")
+				f.git(f.workspace.Root, "worktree", "lock", path)
+				entries, err := os.ReadDir(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					if err := os.RemoveAll(filepath.Join(path, entry.Name())); err != nil {
+						t.Fatal(err)
+					}
+				}
+				remove := func(force bool) error {
+					t.Helper()
+					if registered {
+						_, err := f.service.Remove(t.Context(), f.workspace.ID, id, force)
+						return err
+					}
+					_, err := f.service.RemoveDiscovered(
+						t.Context(),
+						f.workspace.ID,
+						path,
+						RemoveDiscoveredOptions{Force: force},
+					)
+					return err
+				}
+				if err := remove(false); !errors.Is(err, ErrRemovalFailed) {
+					t.Fatalf("unforced locked removal = %v, want refusal", err)
+				}
+				for _, preserved := range []string{path, filepath.Join(admin, "locked")} {
+					if _, err := os.Stat(preserved); err != nil {
+						t.Fatalf("unforced removal changed %s: %v", preserved, err)
+					}
+				}
+				if err := remove(true); err != nil {
+					t.Fatalf("forced locked removal = %v", err)
+				}
+				for _, removed := range []string{path, admin} {
+					if _, err := os.Lstat(removed); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("forced removal retained %s: %v", removed, err)
+					}
+				}
+			},
+		)
+	}
+
+	for _, recovery := range []bool{false, true} {
+		t.Run(
+			fmt.Sprintf("Should finish orphan admin cleanup before tombstoning recovery=%t", recovery),
+			func(t *testing.T) {
+				t.Parallel()
+				f := newRealGitFixture(t)
+				item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+					ProfileID: testWorktreeProfileID, Name: "Interrupted Orphan",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bystander := filepath.Join(t.TempDir(), "stale-bystander")
+				f.git(f.workspace.Root, "worktree", "add", "--detach", bystander, "main")
+				bystanderAdmin := f.git(bystander, "rev-parse", "--absolute-git-dir")
+				if err := os.RemoveAll(bystander); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Remove(filepath.Join(item.Path, ".git")); err != nil {
+					t.Fatal(err)
+				}
+				f.service.runner = &interceptingGitRunner{inner: f.runner,
+					intercept: func(_ string, args []string) ([]byte, []byte, error, bool) {
+						if len(args) >= 5 && args[2] == "worktree" && args[3] == "remove" {
+							return nil, []byte("injected admin cleanup failure"), errors.New("exit 1"), true
+						}
+						return nil, nil, nil, false
+					},
+				}
+				if _, err := f.service.Remove(
+					t.Context(),
+					f.workspace.ID,
+					item.ID,
+					true,
+				); !errors.Is(
+					err,
+					ErrRemovalFailed,
+				) {
+					t.Fatalf("interrupted removal = %v, want cleanup failure", err)
+				}
+				if _, err := os.Lstat(item.Path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("interruption did not reach admin cleanup: %v", err)
+				}
+				if f.item(item.ID).State != StateReady || f.events.count(EventRemoved) != 0 {
+					t.Fatal("failed cleanup completed the removal record")
+				}
+				if _, err := f.service.Remove(
+					t.Context(),
+					f.workspace.ID,
+					item.ID,
+					true,
+				); !errors.Is(
+					err,
+					ErrRemovalFailed,
+				) {
+					t.Fatalf("retry during cleanup failure = %v, want failure", err)
+				}
+				if f.item(item.ID).State != StateReady || f.events.count(EventRemoved) != 0 {
+					t.Fatal("failed retry completed the removal record")
+				}
+				f.service = f.newService(f.runner)
+				if recovery {
+					if err := f.store.SetState(
+						t.Context(),
+						f.workspace.ID,
+						item.ID,
+						StateRemoving,
+						item.UpdatedAt,
+					); err != nil {
+						t.Fatal(err)
+					}
+					err = f.service.RecoverCreations(t.Context())
+				} else {
+					_, err = f.service.Remove(t.Context(), f.workspace.ID, item.ID, true)
+				}
+				if err != nil || f.item(item.ID).State != StateRemoved || f.events.count(EventRemoved) != 1 {
+					t.Fatalf(
+						"retry = %v, state=%s, events=%d",
+						err,
+						f.item(item.ID).State,
+						f.events.count(EventRemoved),
+					)
+				}
+				if _, err := os.Lstat(item.GitDir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("completed removal retained Git registration: %v", err)
+				}
+				if _, err := os.Stat(bystanderAdmin); err != nil {
+					t.Fatalf("cleanup touched unrelated stale registration: %v", err)
+				}
+			},
+		)
+	}
+
+	t.Run("Should preserve an absent checkout registration whose backlink changed", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(t.Context(), f.workspace.ID, CreateOptions{
+			ProfileID: testWorktreeProfileID, Name: "Changed Backlink",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bystander := filepath.Join(t.TempDir(), "live-bystander")
+		f.git(f.workspace.Root, "worktree", "add", "--detach", bystander, "main")
+		backlink := filepath.Join(item.GitDir, "gitdir")
+		changed := filepath.Join(bystander, ".git") + "\n"
+		if err := os.WriteFile(backlink, []byte(changed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(item.Path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.service.Remove(t.Context(), f.workspace.ID, item.ID, true); !errors.Is(err, ErrRemovalFailed) {
+			t.Fatalf("changed identity removal = %v, want refusal", err)
+		}
+		if f.item(item.ID).State != StateReady || f.events.count(EventRemoved) != 0 {
+			t.Fatal("changed identity was tombstoned")
+		}
+		assertFileContent(t, backlink, changed)
+		assertFileContent(t, filepath.Join(bystander, "README.md"), "initial\n")
+	})
+
+	// Invariant: opt-in branch deletion runs only after cleanup, keeps protected
+	// and unmerged branches, and releases only the cleaned record's stale entry.
+	t.Run("Should delete local branches after cleanup only when Git safety allows it", func(t *testing.T) {
+		fixture := newRealGitFixture(t)
+		root := fixture.workspace.Root
+		create := func(name, existingBranch string) Worktree {
+			t.Helper()
+			item, err := fixture.service.Create(t.Context(), fixture.workspace.ID, CreateOptions{
+				ProfileID: testWorktreeProfileID, Name: name, ExistingBranch: existingBranch,
+			})
+			if err != nil {
+				t.Fatalf("Create(%s) error = %v", name, err)
+			}
+			return *item
+		}
+		remove := func(item Worktree, force bool) {
+			t.Helper()
+			if refusalResult, err := fixture.service.Remove(
+				t.Context(), fixture.workspace.ID, item.ID, force,
+			); err != nil || refusalResult != nil {
+				t.Fatalf("Remove(%s) = (%#v, %v), want success", item.Name, refusalResult, err)
+			}
+		}
+		deleteBranch := func(item Worktree, force bool) BranchOutcome {
+			t.Helper()
+			outcome, err := fixture.service.DeleteLocalBranch(t.Context(), fixture.workspace.ID, item.ID, force)
+			if err != nil {
+				t.Fatalf("DeleteLocalBranch(%s) error = %v", item.Name, err)
+			}
+			if outcome.Name != item.Branch {
+				t.Fatalf("DeleteLocalBranch(%s) branch = %q, want %q", item.Name, outcome.Name, item.Branch)
+			}
+			return outcome
+		}
+		branchExists := func(branch string) bool {
+			_, _, err := fixture.runner.Run(t.Context(), root, "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+			return err == nil
+		}
+
+		merged := create("Branch Merged", "")
+		if _, err := fixture.service.DeleteLocalBranch(
+			t.Context(), fixture.workspace.ID, merged.ID, false,
+		); !errors.Is(err, ErrNotReady) {
+			t.Fatalf("DeleteLocalBranch(ready) error = %v, want ErrNotReady", err)
+		}
+		remove(merged, false)
+		if outcome := deleteBranch(merged, false); !outcome.Deleted || branchExists(merged.Branch) {
+			t.Fatalf("merged outcome = %#v, want deleted branch", outcome)
+		}
+		if outcome := deleteBranch(merged, false); outcome.Deleted || outcome.Reason != BranchKeptAbsent {
+			t.Fatalf("repeated outcome = %#v, want branch_absent", outcome)
+		}
+
+		unmerged := create("Branch Unmerged", "")
+		if err := os.WriteFile(filepath.Join(unmerged.Path, "work.txt"), []byte("work\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(unmerged) error = %v", err)
+		}
+		fixture.git(unmerged.Path, "add", "work.txt")
+		fixture.git(unmerged.Path, "commit", "-m", "unmerged work")
+		remove(unmerged, true)
+		if outcome := deleteBranch(unmerged, false); outcome.Deleted || outcome.Reason != BranchKeptNotFullyMerged ||
+			!branchExists(unmerged.Branch) {
+			t.Fatalf("unmerged outcome = %#v, want kept not_fully_merged", outcome)
+		}
+		if outcome := deleteBranch(unmerged, true); !outcome.Deleted || branchExists(unmerged.Branch) {
+			t.Fatalf("forced outcome = %#v, want deleted branch", outcome)
+		}
+
+		missing := create("Branch Missing", "")
+		bystander := create("Branch Bystander", "")
+		for _, item := range []Worktree{missing, bystander} {
+			if err := os.RemoveAll(item.Path); err != nil {
+				t.Fatalf("RemoveAll(%s) error = %v", item.Name, err)
+			}
+		}
+		if _, err := fixture.service.List(t.Context(), fixture.workspace.ID, true); err != nil {
+			t.Fatalf("List(missing) error = %v", err)
+		}
+		if err := fixture.service.Dismiss(t.Context(), fixture.workspace.ID, missing.ID); err != nil {
+			t.Fatalf("Dismiss(missing) error = %v", err)
+		}
+		if outcome := deleteBranch(missing, false); !outcome.Deleted || branchExists(missing.Branch) {
+			t.Fatalf("missing outcome = %#v, want deleted after releasing the stale registration", outcome)
+		}
+		registrations := fixture.git(root, "worktree", "list", "--porcelain")
+		if strings.Contains(registrations, filepath.Base(missing.Path)+"\n") ||
+			!strings.Contains(registrations, filepath.Base(bystander.Path)) {
+			t.Fatalf("registrations = %s, want only the dismissed record released", registrations)
+		}
+
+		if err := os.MkdirAll(bystander.Path, 0o700); err != nil {
+			t.Fatalf("MkdirAll(reappeared) error = %v", err)
+		}
+		if err := fixture.service.Dismiss(t.Context(), fixture.workspace.ID, bystander.ID); err != nil {
+			t.Fatalf("Dismiss(reappeared) error = %v", err)
+		}
+		if outcome := deleteBranch(bystander, true); outcome.Deleted || outcome.Reason != BranchKeptCheckoutPresent ||
+			!branchExists(bystander.Branch) {
+			t.Fatalf("reappeared outcome = %#v, want kept checkout_present", outcome)
+		}
+
+		replaced := create("Branch Replaced", "")
+		if err := os.RemoveAll(replaced.Path); err != nil {
+			t.Fatalf("RemoveAll(replaced) error = %v", err)
+		}
+		if _, err := fixture.service.List(t.Context(), fixture.workspace.ID, true); err != nil {
+			t.Fatalf("List(replaced) error = %v", err)
+		}
+		if err := fixture.service.Dismiss(t.Context(), fixture.workspace.ID, replaced.ID); err != nil {
+			t.Fatalf("Dismiss(replaced) error = %v", err)
+		}
+		fixture.git(root, "worktree", "remove", replaced.Path)
+		fixture.git(root, "worktree", "add", "-b", "replacement-branch", replaced.Path, "main")
+		if err := os.RemoveAll(replaced.Path); err != nil {
+			t.Fatalf("RemoveAll(replacement) error = %v", err)
+		}
+		beforeReplacement := fixture.git(root, "worktree", "list", "--porcelain")
+		if outcome := deleteBranch(
+			replaced,
+			true,
+		); outcome.Deleted ||
+			outcome.Reason != BranchKeptRegistrationPresent ||
+			!branchExists(replaced.Branch) {
+			t.Fatalf("replacement outcome = %#v, want preserved branch and registration", outcome)
+		}
+		if after := fixture.git(root, "worktree", "list", "--porcelain"); after != beforeReplacement {
+			t.Fatalf("replacement registration changed: before=%s after=%s", beforeReplacement, after)
+		}
+
+		readFailure := create("Branch Read Failure", "")
+		remove(readFailure, false)
+		for _, failure := range []error{context.Canceled, context.DeadlineExceeded, errors.New("Git read failed")} {
+			fixture.service.runner = &interceptingGitRunner{inner: fixture.runner,
+				intercept: func(_ string, args []string) ([]byte, []byte, error, bool) {
+					if len(args) > 0 && args[0] == "show-ref" {
+						return nil, nil, failure, true
+					}
+					return nil, nil, nil, false
+				},
+			}
+			outcome, err := fixture.service.DeleteLocalBranch(t.Context(), fixture.workspace.ID, readFailure.ID, true)
+			if !errors.Is(err, failure) || outcome.Reason == BranchKeptAbsent || !branchExists(readFailure.Branch) {
+				t.Fatalf("failed branch read = %#v, %v; want the original failure and preserved branch", outcome, err)
+			}
+		}
+		fixture.service.runner = fixture.runner
+		if outcome := deleteBranch(readFailure, false); !outcome.Deleted {
+			t.Fatalf("retry after read failure = %#v, want deletion with released locks", outcome)
+		}
+
+		rooted := create("Branch Rooted", "")
+		remove(rooted, false)
+		fixture.git(root, "checkout", "--quiet", rooted.Branch)
+		if outcome := deleteBranch(rooted, true); outcome.Deleted || outcome.Reason != BranchKeptRootCheckout {
+			t.Fatalf("root HEAD outcome = %#v, want kept root_checkout_branch", outcome)
+		}
+		fixture.git(root, "checkout", "--quiet", "main")
+
+		fixture.git(root, "branch", "trunk")
+		trunk := create("Branch Trunk", "trunk")
+		remove(trunk, false)
+		fixture.git(root, "remote", "add", "origin", "https://example.invalid/repo.git")
+		unknown, err := fixture.service.DeleteLocalBranch(t.Context(), fixture.workspace.ID, trunk.ID, true)
+		if err == nil || !strings.Contains(err.Error(), "remote default branch is unknown") || unknown.Deleted ||
+			!branchExists("trunk") {
+			t.Fatalf("unknown remote default = %#v, %v; want preserved trunk", unknown, err)
+		}
+		fixture.git(root, "update-ref", "refs/remotes/origin/trunk", "HEAD")
+		fixture.git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+		if outcome := deleteBranch(trunk, true); outcome.Deleted || outcome.Reason != BranchKeptDefaultBranch ||
+			!branchExists("trunk") {
+			t.Fatalf("default branch outcome = %#v, want kept default_branch", outcome)
+		}
+	})
+
+	t.Run("Should restore dismiss and preserve unrelated replacements for missing rows", func(t *testing.T) {
+		reconcile := newRealGitFixture(t)
+		item, err := reconcile.service.Create(
+			t.Context(),
+			reconcile.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Missing Restore"},
+		)
+		if err != nil {
+			t.Fatalf("Create(missing restore) error = %v", err)
+		}
+		if err := os.RemoveAll(item.Path); err != nil {
+			t.Fatalf("RemoveAll(missing checkout) error = %v", err)
+		}
+		listing, err := reconcile.service.List(t.Context(), reconcile.workspace.ID, true)
+		if err != nil || len(listing.Worktrees) != 1 || listing.Worktrees[0].State != StateMissing {
+			t.Fatalf("List(out-of-band removal) = (%#v, %v), want missing", listing, err)
+		}
+		reconcile.git(reconcile.workspace.Root, "worktree", "prune")
+		reconcile.git(reconcile.workspace.Root, "worktree", "add", item.Path, item.Branch)
+		if err := reconcile.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatalf("RecoverCreations(restored) error = %v", err)
+		}
+		if got := reconcile.item(item.ID).State; got != StateReady {
+			t.Fatalf("restored state = %q, want ready", got)
+		}
+		reconcile.git(reconcile.workspace.Root, "worktree", "remove", "--force", item.Path)
+		if _, err := reconcile.service.List(t.Context(), reconcile.workspace.ID, true); err != nil {
+			t.Fatalf("List(second missing) error = %v", err)
+		}
+		if err := reconcile.service.Dismiss(t.Context(), reconcile.workspace.ID, item.ID); err != nil {
+			t.Fatalf("Dismiss(missing) error = %v", err)
+		}
+		if got := reconcile.item(item.ID).State; got != StateDismissed {
+			t.Fatalf("dismissed state = %q, want dismissed", got)
+		}
+
+		unrelated, err := reconcile.service.Create(
+			t.Context(),
+			reconcile.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Unrelated Replacement"},
+		)
+		if err != nil {
+			t.Fatalf("Create(unrelated replacement) error = %v", err)
+		}
+		reconcile.git(reconcile.workspace.Root, "worktree", "remove", "--force", unrelated.Path)
+		if _, err := reconcile.service.List(t.Context(), reconcile.workspace.ID, true); err != nil {
+			t.Fatalf("List(unrelated missing) error = %v", err)
+		}
+		if err := os.MkdirAll(unrelated.Path, 0o700); err != nil {
+			t.Fatalf("MkdirAll(unrelated path) error = %v", err)
+		}
+		reconcile.git(unrelated.Path, "init", "-b", "main")
+		if err := reconcile.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatalf("RecoverCreations(unrelated) error = %v", err)
+		}
+		if got := reconcile.item(unrelated.ID).State; got != StateMissing {
+			t.Fatalf("unrelated replacement state = %q, want missing", got)
+		}
+		before := reconcile.git(unrelated.Path, "rev-parse", "--git-dir")
+		for range 2 {
+			if err := reconcile.service.Dismiss(t.Context(), reconcile.workspace.ID, unrelated.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if after := reconcile.git(unrelated.Path, "rev-parse", "--git-dir"); after != before {
+			t.Fatal("replacement repository changed")
+		}
+		if err := reconcile.service.RecoverCreations(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		listing, err = reconcile.service.List(t.Context(), reconcile.workspace.ID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range listing.Worktrees {
+			if row.ID == unrelated.ID || row.ID == item.ID {
+				t.Fatal("dismissed record returned to catalog")
+			}
+		}
+
+	})
+
+	t.Run("Should clean only a Git-identity-matching forced leftover", func(t *testing.T) {
+		leftover := newRealGitFixture(t)
+		item, err := leftover.service.Create(
+			t.Context(),
+			leftover.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Matching Leftover"},
+		)
+		if err != nil {
+			t.Fatalf("Create(matching leftover) error = %v", err)
+		}
+		failingRunner := &interceptingGitRunner{
+			inner: leftover.runner,
+			intercept: func(_ string, args []string) ([]byte, []byte, error, bool) {
+				if strings.Contains(strings.Join(args, " "), "worktree remove --force") {
+					return nil, []byte("resource busy"), errors.New("resource busy"), true
+				}
+				return nil, nil, nil, false
+			},
+		}
+		service := leftover.newService(failingRunner)
+		if refusalResult, err := service.Remove(
+			t.Context(), leftover.workspace.ID, item.ID, true,
+		); !errors.Is(err, ErrRemovalFailed) || refusalResult != nil {
+			t.Fatalf("Remove(matching leftover) = (%#v, %v), want ErrRemovalFailed", refusalResult, err)
+		}
+		if _, err := os.Stat(item.Path); err != nil {
+			t.Fatalf("Stat(matching leftover) error = %v, want preserved", err)
+		}
+
+		foreign := newRealGitFixture(t)
+		foreignItem, err := foreign.service.Create(
+			t.Context(),
+			foreign.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Foreign Leftover"},
+		)
+		if err != nil {
+			t.Fatalf("Create(foreign leftover) error = %v", err)
+		}
+		foreignAdmin := t.TempDir()
+		if err := os.WriteFile(
+			filepath.Join(foreignItem.Path, ".git"), []byte("gitdir: "+foreignAdmin+"\n"), 0o600,
+		); err != nil {
+			t.Fatalf("WriteFile(foreign pointer) error = %v", err)
+		}
+		if _, err := foreign.service.Remove(
+			t.Context(), foreign.workspace.ID, foreignItem.ID, true,
+		); !errors.Is(err, ErrRemovalFailed) {
+			t.Fatalf("Remove(foreign leftover) error = %v, want ErrRemovalFailed", err)
+		}
+		if _, err := os.Stat(foreignItem.Path); err != nil {
+			t.Fatalf("Stat(foreign leftover) error = %v, want preserved", err)
+		}
+	})
+
+	t.Run("Should keep a timed-out setup visible as a usable failed setup", func(t *testing.T) {
+		settings := config.DefaultWorktreesConfig()
+		settings.SetupCommand = "sleep 5"
+		settings.SetupTimeout = 50 * time.Millisecond
+		fixture.service.Reconfigure(settings, fixture.worktreesRoot)
+		item, err := fixture.service.Create(
+			t.Context(),
+			fixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Timeout Setup"},
+		)
+		if err != nil {
+			t.Fatalf("Create(timeout setup) error = %v", err)
+		}
+		if item.State != StateReady || item.SetupState != SetupFailed ||
+			!strings.Contains(item.SetupError, "deadline") {
+			t.Fatalf("timeout item = %#v, want ready with readable setup failure", item)
+		}
+		if refusalResult, err := fixture.service.Remove(
+			t.Context(), fixture.workspace.ID, item.ID, false,
+		); err != nil || refusalResult != nil {
+			t.Fatalf("Remove(timeout setup) = (%#v, %v), want success", refusalResult, err)
+		}
+	})
+
+	t.Run("Should serialize eight mixed operations and isolate repository contention", func(t *testing.T) {
+		concurrent := newRealGitFixture(t)
+		first, err := concurrent.service.Create(
+			t.Context(),
+			concurrent.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Mixed Remove One"},
+		)
+		if err != nil {
+			t.Fatalf("Create(first removal target) error = %v", err)
+		}
+		second, err := concurrent.service.Create(
+			t.Context(),
+			concurrent.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Mixed Remove Two"},
+		)
+		if err != nil {
+			t.Fatalf("Create(second removal target) error = %v", err)
+		}
+		start := make(chan struct{})
+		results := make(chan error, 8)
+		var group sync.WaitGroup
+		operations := []func() error{
+			func() error {
+				_, createErr := concurrent.service.Create(
+					t.Context(),
+					concurrent.workspace.ID,
+					CreateOptions{ProfileID: testWorktreeProfileID, Name: "Mixed Create A"},
+				)
+				return createErr
+			},
+			func() error {
+				_, createErr := concurrent.service.Create(
+					t.Context(),
+					concurrent.workspace.ID,
+					CreateOptions{ProfileID: testWorktreeProfileID, Name: "Mixed Create B"},
+				)
+				return createErr
+			},
+			func() error {
+				_, createErr := concurrent.service.Create(
+					t.Context(),
+					concurrent.workspace.ID,
+					CreateOptions{ProfileID: testWorktreeProfileID, Name: "Mixed Create C"},
+				)
+				return createErr
+			},
+			func() error {
+				_, removeErr := concurrent.service.Remove(
+					t.Context(),
+					concurrent.workspace.ID,
+					first.ID,
+					false,
+				)
+				return removeErr
+			},
+			func() error {
+				_, removeErr := concurrent.service.Remove(
+					t.Context(),
+					concurrent.workspace.ID,
+					second.ID,
+					false,
+				)
+				return removeErr
+			},
+			func() error {
+				_, statusErr := concurrent.service.Status(t.Context(), concurrent.workspace.ID, first.ID, true)
+				return statusErr
+			},
+			func() error {
+				_, statusErr := concurrent.service.Status(
+					t.Context(),
+					concurrent.workspace.ID,
+					second.ID,
+					true,
+				)
+				return statusErr
+			},
+			func() error {
+				_, statusErr := concurrent.service.Status(t.Context(), concurrent.workspace.ID, first.ID, true)
+				return statusErr
+			},
+		}
+		for _, operation := range operations {
+			group.Go(func() {
+				<-start
+				results <- operation()
+			})
+		}
+		close(start)
+		group.Wait()
+		close(results)
+		for operationErr := range results {
+			if operationErr != nil {
+				if strings.Contains(strings.ToLower(operationErr.Error()), "index.lock") {
+					t.Fatalf("mixed operation leaked Git lock failure: %v", operationErr)
+				}
+				t.Fatalf("mixed operation error = %v", operationErr)
+			}
+		}
+
+		holder := newRealGitFixture(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		signalEntered := sync.OnceFunc(func() { close(entered) })
+		blockingRunner := &interceptingGitRunner{
+			inner: holder.runner,
+			intercept: func(_ string, args []string) ([]byte, []byte, error, bool) {
+				if strings.HasPrefix(strings.Join(args, " "), "branch lock-holder ") {
+					signalEntered()
+					<-release
+				}
+				return nil, nil, nil, false
+			},
+		}
+		holderService := holder.newService(blockingRunner)
+		holderService.locks = NewRepositoryLocks(0)
+		holderDone := make(chan error, 1)
+		go func() {
+			_, createErr := holderService.Create(
+				t.Context(),
+				holder.workspace.ID,
+				CreateOptions{ProfileID: testWorktreeProfileID, Name: "Lock Holder"},
+			)
+			holderDone <- createErr
+		}()
+		<-entered
+		if _, err := holderService.Create(
+			t.Context(),
+			holder.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Overflow"},
+		); !errors.Is(err, ErrOperationInProgress) {
+			t.Fatalf("Create(queue overflow) error = %v, want ErrOperationInProgress", err)
+		}
+		otherRepo := newRealGitFixture(t)
+		otherDone := make(chan error, 1)
+		go func() {
+			_, createErr := otherRepo.service.Create(
+				t.Context(),
+				otherRepo.workspace.ID,
+				CreateOptions{ProfileID: testWorktreeProfileID, Name: "Independent Repo"},
+			)
+			otherDone <- createErr
+		}()
+		select {
+		case otherErr := <-otherDone:
+			if otherErr != nil {
+				t.Fatalf("Create(second repository) error = %v", otherErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("second repository was blocked by unrelated repository contention")
+		}
+		close(release)
+		if err := <-holderDone; err != nil {
+			t.Fatalf("Create(lock holder) error = %v", err)
+		}
+	})
+
+	t.Run("Should make racing removal and same-branch creation deterministic", func(t *testing.T) {
+		racing := newRealGitFixture(t)
+		item, err := racing.service.Create(
+			t.Context(),
+			racing.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Racing Removal"},
+		)
+		if err != nil {
+			t.Fatalf("Create(racing removal) error = %v", err)
+		}
+		entered, release := make(chan struct{}), make(chan struct{})
+		signalEntered := sync.OnceFunc(func() { close(entered) })
+		blockingRunner := &interceptingGitRunner{
+			inner: racing.runner,
+			intercept: func(_ string, args []string) ([]byte, []byte, error, bool) {
+				if strings.Contains(strings.Join(args, " "), "worktree remove ") {
+					signalEntered()
+					<-release
+				}
+				return nil, nil, nil, false
+			},
+		}
+		service := racing.newService(blockingRunner)
+		winner := make(chan error, 1)
+		go func() {
+			_, removeErr := service.Remove(t.Context(), racing.workspace.ID, item.ID, false)
+			winner <- removeErr
+		}()
+		<-entered
+		if _, err := service.Remove(
+			t.Context(), racing.workspace.ID, item.ID, false,
+		); !errors.Is(err, ErrNotReady) {
+			t.Fatalf("Remove(racing loser) error = %v, want ErrNotReady", err)
+		}
+		if _, err := service.Create(t.Context(), racing.workspace.ID, CreateOptions{
+			ProfileID: testWorktreeProfileID, Name: "Same Branch Race", ExistingBranch: item.Branch,
+		}); !errors.Is(err, ErrBranchHeld) {
+			t.Fatalf("Create(same branch while removing) error = %v, want ErrBranchHeld", err)
+		}
+		close(release)
+		if err := <-winner; err != nil {
+			t.Fatalf("Remove(racing winner) error = %v", err)
+		}
+		if result, err := service.Remove(
+			t.Context(), racing.workspace.ID, item.ID, false,
+		); err != nil || result != nil {
+			t.Fatalf("Remove(after racing winner) = (%#v, %v), want deterministic removed tombstone", result, err)
+		}
+		if got := racing.item(item.ID).State; got != StateRemoved {
+			t.Fatalf("racing removal state = %q, want removed", got)
+		}
+	})
+
+	t.Run("Should re-read real Git evidence after an external commit during removal", func(t *testing.T) {
+		racing := newRealGitFixture(t)
+		item, err := racing.service.Create(
+			t.Context(),
+			racing.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "External Commit Race"},
+		)
+		if err != nil {
+			t.Fatalf("Create(external commit race) error = %v", err)
+		}
+		service := racing.newService(racing.runner)
+		service.hooks = removalHookDispatcher{dispatch: func(request HookRequest) (HookVerdict, error) {
+			if request.Event != EventPreRemove {
+				return HookVerdict{}, nil
+			}
+			path := filepath.Join(item.Path, "race.txt")
+			if err := os.WriteFile(path, []byte("committed\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile(commit race) error = %v", err)
+			}
+			racing.git(item.Path, "add", "race.txt")
+			racing.git(item.Path, "commit", "-m", "external racing commit")
+			if err := os.WriteFile(path, []byte("dirty after commit\n"), 0o600); err != nil {
+				t.Fatalf("WriteFile(post-commit dirty) error = %v", err)
+			}
+			return HookVerdict{}, nil
+		}}
+		refusalResult, err := service.Remove(t.Context(), racing.workspace.ID, item.ID, false)
+		if !errors.Is(err, ErrDirtyRequiresForce) || refusalResult == nil || refusalResult.Risk.ChangedFiles == 0 {
+			t.Fatalf("Remove(external commit race) = (%#v, %v), want fresh dirty refusal", refusalResult, err)
+		}
+		if got := racing.item(item.ID).State; got != StateReady {
+			t.Fatalf("external commit refusal state = %q, want ready", got)
+		}
+	})
+
+	t.Run("Should deny manual and per-run creation before any real Git mutation", func(t *testing.T) {
+		denied := newRealGitFixture(t)
+		var calls atomic.Int64
+		denied.service.hooks = removalHookDispatcher{dispatch: func(request HookRequest) (HookVerdict, error) {
+			if request.Event != EventPreCreate {
+				return HookVerdict{}, nil
+			}
+			payload, ok := request.Payload.(HookWorktree)
+			if !ok {
+				t.Fatalf("pre-create payload = %#v, want HookWorktree", request.Payload)
+			}
+			call := calls.Add(1)
+			switch call {
+			case 1:
+				if payload.Origin != OriginManual || payload.RunID != "" {
+					t.Fatalf("manual pre-create payload = %#v, want manual origin without run", payload)
+				}
+			case 2:
+				if payload.Origin != OriginPerRun || payload.RunID != "run-denied" {
+					t.Fatalf("per-run pre-create payload = %#v, want run attribution", payload)
+				}
+			default:
+				t.Fatalf("unexpected pre-create call %d", call)
+			}
+			return HookVerdict{Denied: true, HookName: "deny-worktrees", Reason: "maintenance window"}, nil
+		}}
+
+		if _, err := denied.service.Create(
+			t.Context(),
+			denied.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Denied Manual"},
+		); !errors.Is(err, ErrDeniedByHook) {
+			t.Fatalf("Create(denied) error = %v, want ErrDeniedByHook", err)
+		}
+		if _, err := denied.service.MaterializeForRun(
+			t.Context(), denied.workspace.ID,
+			RunWorktreeRequest{
+				ProfileID: testWorktreeProfileID, TaskSlug: "Denied Task", RunID: "run-denied",
+			},
+		); !errors.Is(err, ErrDeniedByHook) || errors.Is(err, ErrPerRunMaterialization) {
+			t.Fatalf("MaterializeForRun(denied) error = %v, want only ErrDeniedByHook", err)
+		}
+
+		rows, err := denied.store.List(t.Context(), denied.workspace.ID)
+		if err != nil || len(rows) != 0 {
+			t.Fatalf("registry after denials = %#v, %v, want empty", rows, err)
+		}
+		if branches := denied.git(denied.workspace.Root, "branch", "--format=%(refname:short)"); branches != "main" {
+			t.Fatalf("branches after denials = %q, want only main", branches)
+		}
+		worktreeList := denied.git(denied.workspace.Root, "worktree", "list", "--porcelain")
+		if strings.Contains(worktreeList, denied.worktreesRoot) {
+			t.Fatalf("worktree list after denials = %q, want no linked checkout", worktreeList)
+		}
+		if got := denied.events.count(EventCreated); got != 0 {
+			t.Fatalf("created events after denials = %d, want zero", got)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("pre-create calls = %d, want two", got)
+		}
+	})
+
+	t.Run("Should emit every core lifecycle event with canonical correlation", func(t *testing.T) {
+		eventFixture := newRealGitFixture(t)
+		created, err := eventFixture.service.Create(
+			t.Context(),
+			eventFixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Event Created"},
+		)
+		if err != nil {
+			t.Fatalf("Create(event matrix) error = %v", err)
+		}
+		if _, err := eventFixture.service.Status(
+			t.Context(), eventFixture.workspace.ID, created.ID, true,
+		); err != nil {
+			t.Fatalf("Status(event matrix) error = %v", err)
+		}
+
+		eventFixture.git(eventFixture.workspace.Root, "branch", "event-adopted", "main")
+		adoptPath := filepath.Join(t.TempDir(), "event-adopted")
+		eventFixture.git(eventFixture.workspace.Root, "worktree", "add", adoptPath, "event-adopted")
+		if _, err := eventFixture.service.Adopt(
+			t.Context(), testWorktreeProfileID, eventFixture.workspace.ID, adoptPath,
+		); err != nil {
+			t.Fatalf("Adopt(event matrix) error = %v", err)
+		}
+
+		missing, err := eventFixture.service.Create(
+			t.Context(),
+			eventFixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Event Missing"},
+		)
+		if err != nil {
+			t.Fatalf("Create(missing event) error = %v", err)
+		}
+		eventFixture.git(eventFixture.workspace.Root, "worktree", "remove", "--force", missing.Path)
+		if _, err := eventFixture.service.List(t.Context(), eventFixture.workspace.ID, true); err != nil {
+			t.Fatalf("List(missing event) error = %v", err)
+		}
+		if err := eventFixture.service.Dismiss(
+			t.Context(), eventFixture.workspace.ID, missing.ID,
+		); err != nil {
+			t.Fatalf("Dismiss(event matrix) error = %v", err)
+		}
+
+		now := time.Date(2026, 8, 12, 23, 0, 0, 0, time.UTC)
+		pending := Worktree{
+			ID: "wt-event-cancel", WorkspaceID: eventFixture.workspace.ID, Name: "event-cancel",
+			Branch: "event-cancel", Path: filepath.Join(eventFixture.worktreesRoot, "event-cancel"),
+			State: StatePending, Origin: OriginManual, SetupState: SetupNone, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := eventFixture.store.Insert(t.Context(), pending); err != nil {
+			t.Fatalf("seed cancel event: %v", err)
+		}
+		if err := eventFixture.service.CancelCreate(
+			t.Context(), eventFixture.workspace.ID, pending.ID,
+		); err != nil {
+			t.Fatalf("CancelCreate(event matrix) error = %v", err)
+		}
+
+		failedSettings := eventFixture.settings
+		failedSettings.SetupCommand = "exit 9"
+		eventFixture.service.Reconfigure(failedSettings, eventFixture.worktreesRoot)
+		if _, err := eventFixture.service.Create(
+			t.Context(),
+			eventFixture.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "Event Setup Failed"},
+		); err != nil {
+			t.Fatalf("Create(setup-failed event) error = %v", err)
+		}
+		eventFixture.service.Reconfigure(eventFixture.settings, eventFixture.worktreesRoot)
+
+		runItem, err := eventFixture.service.MaterializeForRun(
+			t.Context(), eventFixture.workspace.ID,
+			RunWorktreeRequest{
+				ProfileID: testWorktreeProfileID, TaskSlug: "Event Reclaim", RunID: "run-event-reclaim",
+			},
+		)
+		if err != nil {
+			t.Fatalf("MaterializeForRun(event matrix) error = %v", err)
+		}
+		if _, err := eventFixture.service.Remove(
+			t.Context(), eventFixture.workspace.ID, runItem.ID, false,
+		); err != nil {
+			t.Fatalf("Remove(event matrix) error = %v", err)
+		}
+
+		required := map[string]bool{
+			EventCreated: false, EventAdopted: false, EventRemoved: false,
+			EventMissing: false, EventDismissed: false, EventCreationCanceled: false,
+			EventSetupFailed: false, EventStatusRefreshed: false, EventBranchReclaimed: false,
+		}
+		eventFixture.events.mu.Lock()
+		captured := append([]LifecycleEvent(nil), eventFixture.events.events...)
+		eventFixture.events.mu.Unlock()
+		for _, event := range captured {
+			if _, tracked := required[event.Name]; !tracked {
+				continue
+			}
+			required[event.Name] = true
+			if event.WorkspaceID != eventFixture.workspace.ID || event.WorktreeID == "" {
+				t.Fatalf("event correlation = %#v, want owning workspace/worktree", event)
+			}
+			var payload HookWorktree
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatalf("decode %s payload: %v", event.Name, err)
+			}
+			if payload.WorkspaceID != event.WorkspaceID || payload.WorktreeID != event.WorktreeID {
+				t.Fatalf("event %s payload correlation = %#v, envelope=%#v", event.Name, payload, event)
+			}
+			if event.WorktreeID == runItem.ID && (event.RunID != runItem.RunID || payload.RunID != runItem.RunID) {
+				t.Fatalf(
+					"event %s run correlation = payload:%#v envelope:%#v, want %q",
+					event.Name,
+					payload,
+					event,
+					runItem.RunID,
+				)
+			}
+		}
+		for name, observed := range required {
+			if !observed {
+				t.Fatalf("core lifecycle event %q was not emitted; captured=%#v", name, captured)
+			}
+		}
+	})
+}
+
+type realGitFixture struct {
+	t              *testing.T
+	runner         *RealGitRunner
+	store          *memoryWorktreeStore
+	service        *Service
+	events         *recordingEventSink
+	workspace      Workspace
+	worktreesRoot  string
+	settings       config.WorktreesConfig
+	identifierSeed atomic.Int64
+}
+
+type createIntegrationResult struct {
+	item *Worktree
+	err  error
+}
+
+type removalStateErrorStore struct {
+	Store
+	err error
+}
+
+func (s *removalStateErrorStore) SetState(
+	ctx context.Context, workspaceID, id string, state State, updatedAt time.Time,
+) error {
+	if state == StateRemoved {
+		return s.err
+	}
+	return s.Store.SetState(ctx, workspaceID, id, state, updatedAt)
+}
+
+type interceptingGitRunner struct {
+	inner     GitRunner
+	intercept func(string, []string) ([]byte, []byte, error, bool)
+}
+
+func (r *interceptingGitRunner) Run(
+	ctx context.Context,
+	dir string,
+	args ...string,
+) ([]byte, []byte, error) {
+	if r.intercept != nil {
+		stdout, stderr, err, handled := r.intercept(dir, append([]string(nil), args...))
+		if handled {
+			return stdout, stderr, err
+		}
+	}
+	return r.inner.Run(ctx, dir, args...)
+}
+
+func (r *interceptingGitRunner) RunWithInput(
+	ctx context.Context,
+	dir, input string,
+	args ...string,
+) ([]byte, []byte, error) {
+	return r.inner.(GitInputRunner).RunWithInput(ctx, dir, input, args...)
+}
+
+func (r *interceptingGitRunner) RunWithIndex(
+	ctx context.Context, dir, index string, args ...string,
+) ([]byte, []byte, error) {
+	return r.inner.(GitIndexRunner).RunWithIndex(ctx, dir, index, args...)
+}
+
+func newRealGitFixture(t *testing.T) *realGitFixture {
+	return newRealGitFixtureWithCommit(t, true)
+}
+
+func newRealGitFixtureWithCommit(t *testing.T, withCommit bool) *realGitFixture {
+	t.Helper()
+	runner, err := NewRealGitRunner(10 * time.Second)
+	if err != nil {
+		t.Fatalf("NewRealGitRunner() error = %v", err)
+	}
+	repo := filepath.Join(t.TempDir(), "repository")
+	if err := os.MkdirAll(repo, 0o700); err != nil {
+		t.Fatalf("MkdirAll(repository) error = %v", err)
+	}
+	fixture := &realGitFixture{
+		t: t, runner: runner, store: newMemoryWorktreeStore(), events: &recordingEventSink{},
+		workspace:     Workspace{ID: "ws-real", Name: "Real Workspace", Root: repo},
+		worktreesRoot: filepath.Join(t.TempDir(), "worktrees"),
+	}
+	fixture.git(repo, "init", "-b", "main")
+	fixture.git(repo, "config", "user.name", "Compozy Integration")
+	fixture.git(repo, "config", "user.email", "integration@compozy.test")
+	if withCommit {
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("initial\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(README.md) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte(".env\n.setup-marker\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(.gitignore) error = %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".env"), []byte("local=true\n"), 0o600); err != nil {
+			t.Fatalf("WriteFile(.env) error = %v", err)
+		}
+		fixture.git(repo, "add", "README.md", ".gitignore")
+		fixture.git(repo, "commit", "-m", "initial")
+	}
+	settings := config.DefaultWorktreesConfig()
+	settings.CopyList = []string{".env"}
+	settings.SetupCommand = `printf '%s\n' "$COMPOZY_WORKTREE_ID" > .setup-marker`
+	settings.SetupTimeout = 2 * time.Second
+	fixture.settings = settings
+	fixture.service = fixture.newService(runner)
+	return fixture
+}
+
+// The lifecycle suite owns removal, recovery and clean rollback through configured root aliases.
+func (f *realGitFixture) useSymlinkedWorktreesRoot(rootName string) {
+	f.t.Helper()
+	if err := os.MkdirAll(f.worktreesRoot, 0o700); err != nil {
+		f.t.Fatal(err)
+	}
+	alias := filepath.Join(f.t.TempDir(), rootName)
+	if err := os.Symlink(f.worktreesRoot, alias); err != nil {
+		f.t.Skipf("worktrees root symlink unavailable: %v", err)
+	}
+	f.worktreesRoot = alias
+	f.service = f.newService(f.runner)
+}
+
+func (f *realGitFixture) newService(runner GitRunner) *Service {
+	return NewService(
+		f.store,
+		runner,
+		WithWorkspaceResolver(staticWorkspaceResolver{workspaces: map[string]Workspace{
+			f.workspace.ID: f.workspace,
+		}}),
+		WithConfig(f.settings, f.worktreesRoot),
+		WithEvents(f.events),
+		WithIDGenerator(func(string) (string, error) {
+			return "wt-real-" + time.Unix(f.identifierSeed.Add(1), 0).UTC().Format("150405"), nil
+		}),
+	)
+}
+
+func (f *realGitFixture) git(dir string, args ...string) string {
+	f.t.Helper()
+	stdout, stderr, err := f.runner.Run(f.t.Context(), dir, args...)
+	if err != nil {
+		f.t.Fatalf("git %s error = %v; stderr=%q", strings.Join(args, " "), err, strings.TrimSpace(string(stderr)))
+	}
+	return strings.TrimSpace(string(stdout))
+}
+
+func (f *realGitFixture) item(ref string) Worktree {
+	f.t.Helper()
+	item, err := f.store.Get(f.t.Context(), f.workspace.ID, ref)
+	if err != nil || item == nil {
+		f.t.Fatalf("store.Get(%q) = (%#v, %v)", ref, item, err)
+	}
+	return *item
+}
+
+func assertFileContent(t *testing.T, path, want string) {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile(%q) error = %v", path, err)
+	}
+	if got := string(contents); got != want {
+		t.Fatalf("ReadFile(%q) = %q, want %q", path, got, want)
+	}
+}
+
+// Canonical service integration: asynchronous admission, local Git publication,
+// and forge HTTP I/O. Session identity/fencing is owned by the manager suite.
+func TestWorktreeManagedDeliveryIntegration(t *testing.T) {
+	t.Parallel()
+	t.Run("Should reject identical-tree HEAD replacement during no-op delivery", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		item, err := f.service.Create(t.Context(), f.workspace.ID,
+			CreateOptions{ProfileID: testWorktreeProfileID, Name: "No-op Head Race"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := f.git(item.Path, "rev-parse", "HEAD")
+		tree := f.git(item.Path, "rev-parse", "HEAD^{tree}")
+		reads := 0
+		f.service.runner = &interceptingGitRunner{inner: f.runner,
+			intercept: func(dir string, args []string) ([]byte, []byte, error, bool) {
+				if len(args) == 2 && args[0] == "rev-parse" && args[1] == "HEAD" {
+					reads++
+					if reads == 2 {
+						replacement := f.git(dir, "commit-tree", tree, "-p", original, "-m", "External no-op history")
+						f.git(dir, "update-ref", "HEAD", replacement, original)
+					}
+				}
+				return nil, nil, nil, false
+			}}
+		journal := &managedDeliveryJournal{Version: 1, Item: *item, OriginalHead: original,
+			Snapshot: tree, Phase: "prepared", Request: ExitActionRequest{DeliveryID: "noop-head-race"}}
+		err = f.service.commitManagedDelivery(t.Context(),
+			filepath.Join(f.worktreesRoot, ".delivery", "noop-race.json"), journal, ExitOperation{ID: "noop-race"})
+		if !errors.Is(err, ErrSafetyCheckFailed) || journal.Phase == "committed" {
+			t.Fatalf("no-op changed HEAD admitted: err=%v journal=%#v", err, journal)
+		}
+	})
+	for _, phase := range []string{
+		"submit", "active-recovery", "head-race", "restaged", "restaged-recovery", "staged-recovery", "staged-restaged", "legacy-staged",
+		"ambiguous", "prepared", "committing", "pushing", "pr", "completed", "canceled"} {
+		t.Run("Should reconcile managed delivery phase "+phase, func(t *testing.T) {
+			t.Parallel()
+			f := newRealGitFixture(t)
+			remote := filepath.Join(t.TempDir(), "remote.git")
+			f.git(f.workspace.Root, "init", "--bare", remote)
+			f.git(f.workspace.Root, "remote", "add", "origin", remote)
+			f.git(f.workspace.Root, "push", "origin", "main")
+			item, err := f.service.Create(
+				t.Context(),
+				f.workspace.ID,
+				CreateOptions{ProfileID: testWorktreeProfileID, Name: "Managed " + phase},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range map[string]string{"selected.txt": "reviewed\n", "private.txt": "private\n"} {
+				if err := os.WriteFile(filepath.Join(item.Path, name), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.git(item.Path, "add", "private.txt")
+			privateIndex := f.git(item.Path, "show", ":private.txt")
+			caller := &integrationDeliveryCaller{
+				active:      true,
+				sessionID:   "managed-caller",
+				workspaceID: f.workspace.ID,
+				worktreeID:  item.ID,
+			}
+			// Invariant: selected index changes cannot overwrite the reviewed staged version.
+			// Owner: worktree delivery; canonical real Git managed delivery suite.
+			if phase == "restaged" {
+				caller.beforeStop = func() {
+					if err := os.WriteFile(
+						filepath.Join(item.Path, "selected.txt"), []byte("new staged version\n"), 0o600,
+					); err != nil {
+						t.Error(err)
+						return
+					}
+					f.git(item.Path, "add", "selected.txt")
+					if err := os.WriteFile(
+						filepath.Join(item.Path, "selected.txt"),
+						[]byte("reviewed\n"),
+						0o600,
+					); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			// Invariant: deferred recovery cannot terminalize a live delivery's receipt.
+			// Owner: worktree admission/recovery; canonical real Git managed delivery suite.
+			var stopEntered <-chan struct{}
+			var resumeStop func()
+			if phase == "active-recovery" {
+				entered, resume := make(chan struct{}), make(chan struct{})
+				stopEntered = entered
+				resumeStop = sync.OnceFunc(func() { close(resume) })
+				t.Cleanup(resumeStop)
+				caller.beforeStop = func() { close(entered); <-resume }
+			}
+			forge := newIntegrationHTTPForge(t)
+			WithSessionGuard(caller)(f.service)
+			WithManagedDeliverySessions(caller)(f.service)
+			WithForge(forge)(f.service)
+			plan, err := f.service.ExitPlanForPaths(
+				t.Context(),
+				f.workspace.ID,
+				item.ID,
+				[]string{"selected.txt"},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := f.git(item.Path, "rev-parse", "HEAD")
+			request := ExitActionRequest{
+				Action:        ExitActionDeliver,
+				DeliveryID:    "stable-intent",
+				ExpectedHead:  original,
+				Base:          " main ",
+				Message:       "Reviewed managed delivery",
+				Title:         "Managed delivery",
+				Body:          "Reviewed",
+				Draft:         true,
+				IncludePaths:  []string{"selected.txt"},
+				ExpectedScope: plan.CommitScope.Fingerprint,
+			}
+			// Invariant: fresh delivery rejects identical-tree HEAD replacement before publication.
+			// Owner: worktree delivery; canonical real Git managed Submit/Recover suite.
+			if phase == "head-race" {
+				f.service.runner = &interceptingGitRunner{
+					inner: f.runner,
+					intercept: func(dir string, args []string) ([]byte, []byte, error, bool) {
+						if len(args) > 1 && args[0] == gitLiteralPathspecs && args[1] == "commit" {
+							tree := f.git(dir, "rev-parse", "HEAD^{tree}")
+							replacement := f.git(dir, "commit-tree", tree, "-p", original, "-m", "External history")
+							f.git(dir, "update-ref", "HEAD", replacement, original)
+						}
+						return nil, nil, nil, false
+					},
+				}
+			}
+			var opID string
+			if phase == "submit" || phase == "active-recovery" || phase == "head-race" ||
+				phase == "restaged" || phase == "ambiguous" {
+				if phase == "ambiguous" {
+					forge.failNext.Store(true)
+				}
+				opID, err = f.service.SubmitManagedDelivery(
+					t.Context(),
+					f.workspace.ID,
+					item.ID,
+					caller.sessionID,
+					request,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if phase == "active-recovery" {
+					select {
+					case <-stopEntered:
+					case <-time.After(30 * time.Second):
+						t.Fatal("live delivery did not reach its runtime boundary")
+					}
+					recoveryDone := make(chan error, 1)
+					go func() { recoveryDone <- f.service.RecoverManagedDeliveries(t.Context()) }()
+					select {
+					case err := <-recoveryDone:
+						if err != nil {
+							t.Fatal(err)
+						}
+					case <-time.After(5 * time.Second):
+						resumeStop()
+						t.Fatal("recovery blocked on a live delivery's session fence")
+					}
+					running, err := f.store.ListRunningExitOperations(t.Context())
+					if err != nil || len(running) != 1 || running[0].ID != opID {
+						t.Fatalf("recovery changed live receipt: %#v error=%v", running, err)
+					}
+					resumeStop()
+				}
+			} else {
+				tree, err := f.service.deliveryExpectedTree(t.Context(), *item, request.IncludePaths)
+				if err != nil {
+					t.Fatal(err)
+				}
+				storedRequest := request
+				storedRequest.Base = "main"
+				journal := &managedDeliveryJournal{
+					Version:       1,
+					OperationID:   "interrupted-op",
+					SessionID:     caller.sessionID,
+					Item:          *item,
+					Request:       storedRequest,
+					OriginalHead:  original,
+					BaseHead:      original,
+					Snapshot:      tree,
+					ReviewedScope: plan.CommitScope,
+					RemoteURLs:    []string{remote},
+					Phase:         "prepared",
+					Result:        ExitActionResult{OperationID: "interrupted-op", Action: ExitActionDeliver},
+				}
+				path, err := f.service.deliveryJournalPath(f.workspace.ID, item.ID, request.DeliveryID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				operation := ExitOperation{
+					ID:          "interrupted-op",
+					ProfileID:   item.ProfileID,
+					WorkspaceID: f.workspace.ID,
+					WorktreeID:  item.ID,
+					Action:      string(ExitActionDeliver),
+					State:       "running",
+					StartedAt:   time.Now(),
+				}
+				if err := f.store.InsertExitOperation(t.Context(), operation); err != nil {
+					t.Fatal(err)
+				}
+				if phase == "restaged-recovery" || phase == "legacy-staged" ||
+					phase == "staged-recovery" || phase == "staged-restaged" {
+					f.git(item.Path, "add", "selected.txt")
+					if phase != "restaged-recovery" {
+						journal.Phase = deliveryPhaseCommitting
+						journal.Tree = tree
+					}
+					if phase == "staged-recovery" || phase == "staged-restaged" {
+						scope, err := f.service.selectedCommitScope(t.Context(), item.Path, request.IncludePaths)
+						if err != nil {
+							t.Fatal(err)
+						}
+						journal.StagedScope = scope.Fingerprint
+						if phase == "staged-restaged" {
+							if err := os.WriteFile(
+								filepath.Join(item.Path, "selected.txt"), []byte("new staged version\n"), 0o600,
+							); err != nil {
+								t.Fatal(err)
+							}
+							f.git(item.Path, "add", "selected.txt")
+							if err := os.WriteFile(
+								filepath.Join(item.Path, "selected.txt"),
+								[]byte("reviewed\n"),
+								0o600,
+							); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				} else if phase == "committing" {
+					journal.Phase = "committing"
+					journal.Tree = tree
+					f.git(item.Path, "add", "selected.txt")
+					f.git(
+						item.Path,
+						"commit",
+						"--only",
+						"-m",
+						request.Message+"\n\nCompozy-Delivery: "+request.DeliveryID,
+						"--",
+						"selected.txt",
+					)
+				} else if phase == "pushing" || phase == "pr" || phase == "completed" {
+					if err := f.service.commitManagedDelivery(
+						t.Context(),
+						path,
+						journal,
+						operation,
+					); err != nil {
+						t.Fatal(err)
+					}
+					journal.Phase = phase
+					if phase == "pr" || phase == "completed" {
+						if _, err := f.service.pushManagedDelivery(t.Context(), journal); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := forge.CreatePR(
+							t.Context(),
+							ForgePRRequest{Head: item.Branch, Base: "main", HeadSHA: journal.Head, Draft: true},
+						); err != nil {
+							t.Fatal(err)
+						}
+					}
+				} else if phase == "canceled" {
+					journal.Phase = "canceled"
+				}
+				if err := saveDeliveryJournal(path, journal); err != nil {
+					t.Fatal(err)
+				}
+				recovered := f.newService(f.runner)
+				WithSessionGuard(caller)(recovered)
+				WithManagedDeliverySessions(caller)(recovered)
+				WithForge(forge)(recovered)
+				if err := recovered.RecoverManagedDeliveries(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				f.service = recovered
+				current, err := readDeliveryJournal(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				opID = current.OperationID
+			}
+			if phase == "ambiguous" {
+				waitForExitOperation(t, f.store, opID, "failed", 30*time.Second)
+				f.service.exitMu.Lock()
+				control := f.service.exits[opID]
+				f.service.exitMu.Unlock()
+				if control != nil {
+					select {
+					case <-control.done:
+					case <-time.After(30 * time.Second):
+						t.Fatal("failed delivery did not release its fence")
+					}
+				}
+				if err := f.service.RecoverManagedDeliveries(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				path, err := f.service.deliveryJournalPath(f.workspace.ID, item.ID, request.DeliveryID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				current, err := readDeliveryJournal(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				opID = current.OperationID
+			}
+			terminal := "completed"
+			if phase == "head-race" || phase == "restaged" || phase == "restaged-recovery" ||
+				phase == "legacy-staged" || phase == "staged-restaged" {
+				terminal = "failed"
+			}
+			if phase == "canceled" {
+				terminal = "canceled"
+			}
+			waitForExitOperation(t, f.store, opID, terminal, 30*time.Second)
+			if terminal == "failed" {
+				if phase != "head-race" && f.git(item.Path, "rev-parse", "HEAD") != original {
+					t.Fatal("changed selected index was committed")
+				}
+				if phase == "restaged" || phase == "staged-restaged" {
+					if got := f.git(item.Path, "show", ":selected.txt"); got != "new staged version" {
+						t.Fatalf("unreviewed selected staged version overwritten: %q", got)
+					}
+				}
+				if got := f.git(item.Path, "ls-remote", "--heads", "origin", "refs/heads/"+item.Branch); got != "" {
+					t.Fatalf("unexpected history published: %q", got)
+				}
+				if forge.creates.Load() != 0 {
+					t.Fatal("unexpected history created PR")
+				}
+				path, err := f.service.deliveryJournalPath(f.workspace.ID, item.ID, request.DeliveryID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				journal, err := readDeliveryJournal(path)
+				if err != nil || journal.Phase != exitStepFailed {
+					t.Fatalf("non-retryable failure journal=%#v error=%v", journal, err)
+				}
+				f.service.exitMu.Lock()
+				control := f.service.exits[opID]
+				f.service.exitMu.Unlock()
+				if control != nil {
+					select {
+					case <-control.done:
+					case <-time.After(30 * time.Second):
+						t.Fatal("delivery cleanup did not complete")
+					}
+				}
+				stops := caller.stops.Load()
+				caller.mu.Lock()
+				caller.active = true
+				caller.mu.Unlock()
+				if err := f.service.RecoverManagedDeliveries(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.service.SubmitManagedDelivery(t.Context(), f.workspace.ID,
+					item.ID, caller.sessionID, request); !errors.Is(err, ErrExitActionInvalid) {
+					t.Fatalf("failed intent replay error=%v", err)
+				}
+				if caller.stops.Load() != stops {
+					t.Fatal("terminal failure stopped resumed caller")
+				}
+				return
+			}
+			if phase == "canceled" {
+				if got := f.git(item.Path, "rev-parse", "HEAD"); got != original {
+					t.Fatal("canceled delivery committed")
+				}
+				if forge.creates.Load() != 0 {
+					t.Fatal("canceled delivery created PR")
+				}
+				return
+			}
+			head := f.git(item.Path, "rev-parse", "HEAD")
+			if got := f.git(item.Path, "rev-list", "--count", original+"..HEAD"); got != "1" {
+				t.Fatalf("delivery commits=%q", got)
+			}
+			if got := f.git(
+				item.Path,
+				"ls-remote",
+				"--heads",
+				"origin",
+				"refs/heads/"+item.Branch,
+			); got != head+"\trefs/heads/"+item.Branch {
+				t.Fatalf("published branch=%q", got)
+			}
+			if got := f.git(
+				item.Path,
+				"diff-tree",
+				"--no-commit-id",
+				"--name-only",
+				"-r",
+				"HEAD",
+			); got != "selected.txt" {
+				t.Fatalf("published paths=%q", got)
+			}
+			if got := f.git(item.Path, "show", ":private.txt"); got != privateIndex {
+				t.Fatal("outsider staging changed")
+			}
+			if forge.creates.Load() != 1 {
+				t.Fatalf("PR create count=%d", forge.creates.Load())
+			}
+			if phase == "submit" {
+				if caller.stops.Load() != 1 {
+					t.Fatalf("caller stops=%d", caller.stops.Load())
+				}
+				// Normalization and completed receipt retries perform no effects.
+				repeated, err := f.service.SubmitManagedDelivery(
+					t.Context(),
+					f.workspace.ID,
+					item.ID,
+					caller.sessionID,
+					request,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if repeated != opID || forge.creates.Load() != 1 || caller.stops.Load() != 1 {
+					t.Fatal("completed retry repeated effects")
+				}
+			}
+		})
+	}
+}
+
+type integrationDeliveryCaller struct {
+	mu                                 sync.Mutex
+	active, fenced                     bool
+	sessionID, workspaceID, worktreeID string
+	stops                              atomic.Int64
+	beforeStop                         func()
+}
+
+func (c *integrationDeliveryCaller) HasActiveSession(context.Context, string, string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.active, nil
+}
+
+func (c *integrationDeliveryCaller) AcquireDeliveryFence(
+	_ context.Context,
+	workspace, worktree, caller string,
+) (func(), error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fenced || caller != c.sessionID || workspace != c.workspaceID || worktree != c.worktreeID {
+		return nil, ErrSessionActive
+	}
+	c.fenced = true
+	return sync.OnceFunc(func() { c.mu.Lock(); c.fenced = false; c.mu.Unlock() }), nil
+}
+func (c *integrationDeliveryCaller) StopDeliverySession(_ context.Context, caller string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if caller != c.sessionID {
+		return ErrSessionActive
+	}
+	if c.active {
+		if c.beforeStop != nil {
+			c.beforeStop()
+		}
+		c.stops.Add(1)
+	}
+	c.active = false
+	return nil
+}
+
+type integrationHTTPForge struct {
+	url      string
+	creates  atomic.Int64
+	failNext atomic.Bool
+}
+
+func newIntegrationHTTPForge(t *testing.T) *integrationHTTPForge {
+	t.Helper()
+	fixture := &integrationHTTPForge{}
+	var mu sync.Mutex
+	status := ForgeStatus{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			var request ForgePRRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			fixture.creates.Add(1)
+			number := 42
+			draft := request.Draft
+			state := "open"
+			status = ForgeStatus{
+				Head:     request.Head,
+				Base:     request.Base,
+				HeadSHA:  request.HeadSHA,
+				Draft:    &draft,
+				PRNumber: &number,
+				PRState:  &state,
+				PRURL:    "https://github.com/acme/repo/pull/42",
+				Provider: "github",
+			}
+			if fixture.failNext.Swap(false) {
+				http.Error(w, "ambiguous provider response", http.StatusBadGateway)
+				return
+			}
+			if err := json.NewEncoder(w).
+				Encode(ForgePRResult{Status: "created", Number: number, URL: status.PRURL}); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		if err := json.NewEncoder(w).Encode(status); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	fixture.url = server.URL
+	return fixture
+}
+func (f *integrationHTTPForge) Capabilities(context.Context, []string) (*ForgeCapabilities, error) {
+	return &ForgeCapabilities{Provider: "github", SupportsDraft: true, DefaultBranch: "main"}, nil
+}
+func (f *integrationHTTPForge) Status(ctx context.Context, request ForgeStatusRequest) (*ForgeStatus, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.url, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	var status ForgeStatus
+	err = json.NewDecoder(response.Body).Decode(&status)
+	return &status, err
+}
+func (f *integrationHTTPForge) CreatePR(ctx context.Context, request ForgePRRequest) (*ForgePRResult, error) {
+	data, err := json.Marshal(request)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.url, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	response, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("forge HTTP status %d", response.StatusCode)
+	}
+	var created ForgePRResult
+	err = json.NewDecoder(response.Body).Decode(&created)
+	return &created, err
+}
+
+// Invariant: isolated runs start from a pinned commit and count work against that commit.
+// Owner: worktree service; canonical real Git suite (UT-050, UT-051, UT-039).
+func TestIsolatedRunBaseIntegration(t *testing.T) {
+	t.Parallel()
+	t.Run("Should pin the requested base and preserve ahead count when the ref moves", func(t *testing.T) {
+		t.Parallel()
+		f := newRealGitFixture(t)
+		base := f.git(f.workspace.Root, "rev-parse", "HEAD")
+		f.git(f.workspace.Root, "commit", "--allow-empty", "-m", "second")
+		f.git(f.workspace.Root, "commit", "--allow-empty", "-m", "third")
+		wt, err := f.service.MaterializeForRun(
+			t.Context(),
+			f.workspace.ID,
+			RunWorktreeRequest{
+				ProfileID: testWorktreeProfileID,
+				TaskSlug:  "Isolated",
+				RunID:     "sub-isolated",
+				BaseRef:   base,
+			},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.git(wt.Path, "rev-parse", "HEAD"); got != base || wt.CreatedHead != base {
+			t.Fatalf("head=%s created=%s base=%s", got, wt.CreatedHead, base)
+		}
+		f.git(wt.Path, "commit", "--allow-empty", "-m", "child one")
+		f.git(wt.Path, "commit", "--allow-empty", "-m", "child two")
+		f.git(f.workspace.Root, "commit", "--allow-empty", "-m", "moving base")
+		ahead, err := f.service.CommitsAheadOf(t.Context(), f.workspace.ID, wt.ID, base)
+		if err != nil || ahead != 2 {
+			t.Fatalf("ahead=%d err=%v", ahead, err)
+		}
+		if _, err := f.service.CommitsAheadOf(t.Context(), f.workspace.ID, wt.ID, "missing-ref"); err == nil {
+			t.Fatal("unreadable base was treated as zero commits")
+		}
+	})
+}

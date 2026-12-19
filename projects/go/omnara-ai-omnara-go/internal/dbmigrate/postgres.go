@@ -1,0 +1,234 @@
+package dbmigrate
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io/fs"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
+)
+
+const (
+	postgresMigrationLockID int64 = 0x4f4d4e415241
+	minimumPostgresVersion  int   = 180000
+
+	defaultLockTimeout       = "30s"
+	transactionalLockTimeout = "3s"
+	defaultStatementTimeout  = "15min"
+	migrationUnlockTimeout   = 5 * time.Second
+)
+
+// RunPostgres applies migrations over a direct connection; transaction poolers
+// are unsupported because the advisory lock is session-scoped.
+func RunPostgres(
+	ctx context.Context,
+	databaseURL string,
+	migrations fs.FS,
+	timeout time.Duration,
+	goMigrations ...*goose.Migration,
+) error {
+	if timeout <= 0 {
+		return fmt.Errorf("migration timeout must be positive")
+	}
+	migrationCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	db, err := OpenPostgres(migrationCtx, databaseURL)
+	if err != nil {
+		return fmt.Errorf("open PostgreSQL migration database with %s timeout: %w", timeout, err)
+	}
+	defer func() { _ = db.Close() }()
+
+	if err := ApplyPostgres(migrationCtx, db, migrations, goMigrations...); err != nil {
+		return fmt.Errorf("run PostgreSQL migrations with %s timeout: %w", timeout, err)
+	}
+	return nil
+}
+
+func OpenPostgres(ctx context.Context, databaseURL string) (*sql.DB, error) {
+	config, useLocalTimeout, err := parsePostgresConfig(databaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse database url: %w", err)
+	}
+	db := sql.OpenDB(migrationConnector{Connector: stdlib.GetConnector(*config), useLocalTimeout: useLocalTimeout})
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping database: %w", err)
+	}
+	return db, nil
+}
+
+func parsePostgresConfig(databaseURL string) (*pgx.ConnConfig, bool, error) {
+	// pgxpool strips pool_* settings before ConnConfig is passed to database/sql.
+	config, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		return nil, false, err
+	}
+	if config.ConnConfig.Config.RuntimeParams == nil {
+		config.ConnConfig.Config.RuntimeParams = make(map[string]string)
+	}
+	params := config.ConnConfig.RuntimeParams
+	useLocalTimeout := setDefaultRuntimeParam(params, "lock_timeout", defaultLockTimeout)
+	setDefaultRuntimeParam(params, "application_name", "omnara-migrate")
+	setDefaultRuntimeParam(params, "statement_timeout", defaultStatementTimeout)
+	return config.ConnConfig, useLocalTimeout, nil
+}
+
+func ApplyPostgres(
+	ctx context.Context,
+	db *sql.DB,
+	migrations fs.FS,
+	goMigrations ...*goose.Migration,
+) error {
+	if err := requirePostgresCapabilities(ctx, db); err != nil {
+		return err
+	}
+	locker, err := lock.NewPostgresSessionLocker(
+		lock.WithLockID(postgresMigrationLockID),
+		lock.WithUnlockTimeout(1, 5),
+	)
+	if err != nil {
+		return fmt.Errorf("create migration lock: %w", err)
+	}
+	boundedLocker := deadlineSessionLocker{
+		delegate: locker,
+		timeout:  migrationUnlockTimeout,
+	}
+	provider, err := goose.NewProvider(
+		goose.DialectPostgres,
+		db,
+		migrations,
+		goose.WithSessionLocker(&boundedLocker),
+		goose.WithDisableGlobalRegistry(true),
+		goose.WithGoMigrations(goMigrations...),
+	)
+	if err != nil {
+		return fmt.Errorf("create PostgreSQL migration provider: %w", err)
+	}
+	current, target, err := provider.GetVersions(ctx)
+	if err != nil {
+		return fmt.Errorf("read PostgreSQL migration versions before apply: %w", err)
+	}
+	if current > target {
+		return newerDatabaseVersionError(current, target)
+	}
+	if err := applyWithLockRetry(ctx, provider, &boundedLocker); err != nil {
+		return fmt.Errorf("apply PostgreSQL migrations: %w", err)
+	}
+	current, target, err = provider.GetVersions(ctx)
+	if err != nil {
+		return fmt.Errorf("read PostgreSQL migration versions after apply: %w", err)
+	}
+	if current > target {
+		return newerDatabaseVersionError(current, target)
+	}
+	if current != target {
+		return fmt.Errorf(
+			"postgresql migration version %d did not reach binary target %d",
+			current,
+			target,
+		)
+	}
+	return nil
+}
+
+// Goose removes cancellation before SessionUnlock; restore a deadline so cleanup cannot hang.
+// See https://github.com/pressly/goose/blob/v3.27.3/provider_run.go#L300-L306.
+type deadlineSessionLocker struct {
+	delegate   lock.SessionLocker
+	timeout    time.Duration
+	rolledBack atomic.Bool
+}
+
+func (locker *deadlineSessionLocker) SessionLock(ctx context.Context, conn *sql.Conn) error {
+	if err := conn.Raw(func(raw any) error {
+		if c, ok := raw.(*migrationConn); ok {
+			c.locker = locker
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return locker.delegate.SessionLock(ctx, conn)
+}
+
+func (locker *deadlineSessionLocker) SessionUnlock(ctx context.Context, conn *sql.Conn) error {
+	unlockCtx, cancel := context.WithTimeout(ctx, locker.timeout)
+	defer cancel()
+	err := locker.delegate.SessionUnlock(unlockCtx, conn)
+	if err != nil {
+		locker.rolledBack.Store(false)
+	}
+	return err
+}
+
+func requirePostgresCapabilities(ctx context.Context, db *sql.DB) error {
+	var version int
+	var encoding string
+	if err := db.QueryRowContext(
+		ctx,
+		`SELECT
+			current_setting('server_version_num')::integer,
+			current_setting('server_encoding')`,
+	).Scan(&version, &encoding); err != nil {
+		return fmt.Errorf("read PostgreSQL capabilities: %w", err)
+	}
+	if err := validatePostgresVersion(version); err != nil {
+		return err
+	}
+	return validatePostgresEncoding(encoding)
+}
+
+func validatePostgresVersion(version int) error {
+	if version < minimumPostgresVersion {
+		return fmt.Errorf(
+			"PostgreSQL 18 or newer is required (server_version_num=%d)",
+			version,
+		)
+	}
+	return nil
+}
+
+func validatePostgresEncoding(encoding string) error {
+	if encoding != "UTF8" {
+		return fmt.Errorf(
+			"PostgreSQL UTF8 database encoding is required (server_encoding=%q)",
+			encoding,
+		)
+	}
+	return nil
+}
+
+func newerDatabaseVersionError(current, target int64) error {
+	return fmt.Errorf(
+		"postgresql migration version %d is newer than binary target %d",
+		current,
+		target,
+	)
+}
+
+var startupOption = regexp.MustCompile(`(?:^|\s)(?:-c\s*|--)([\w-]+)=`)
+
+func setDefaultRuntimeParam(params map[string]string, name, value string) bool {
+	for key := range params {
+		if strings.EqualFold(key, name) {
+			return false
+		}
+	}
+	for _, option := range startupOption.FindAllStringSubmatch(params["options"], -1) {
+		if strings.EqualFold(strings.ReplaceAll(option[1], "-", "_"), name) {
+			return false
+		}
+	}
+	params[name] = value
+	return true
+}

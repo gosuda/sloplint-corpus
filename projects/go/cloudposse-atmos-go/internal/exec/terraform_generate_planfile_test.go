@@ -1,0 +1,313 @@
+package exec
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	errUtils "github.com/cloudposse/atmos/errors"
+	"github.com/cloudposse/atmos/pkg/schema"
+	"github.com/cloudposse/atmos/tests"
+)
+
+// setupPlanfileFixture keeps Terraform state and generated plans private to each
+// test. The Windows runner executes this package alongside the CLI tests, which
+// also use the repository's mock component.
+func setupPlanfileFixture(t *testing.T) string {
+	t.Helper()
+	fixtureRoot := t.TempDir()
+	stacksPath := filepath.Join(fixtureRoot, "scenarios", "terraform-generate-planfile")
+	componentPath := filepath.Join(fixtureRoot, "components", "terraform", "mock")
+	// Copy only immutable inputs: another test process may be writing generated
+	// state or plans into the shared component while this fixture is prepared.
+	for _, relative := range []string{
+		"scenarios/terraform-generate-planfile/atmos.yaml",
+		"scenarios/terraform-generate-planfile/stacks/deploy/nonprod.yaml",
+		"components/terraform/mock/main.tf",
+	} {
+		relative = filepath.FromSlash(relative)
+		content, err := os.ReadFile(filepath.Join("..", "..", "tests", "fixtures", relative))
+		require.NoError(t, err)
+		destination := filepath.Join(fixtureRoot, relative)
+		require.NoError(t, os.MkdirAll(filepath.Dir(destination), 0o755))
+		require.NoError(t, os.WriteFile(destination, content, 0o600))
+	}
+	t.Setenv("ATMOS_CLI_CONFIG_PATH", stacksPath)
+	t.Setenv("ATMOS_BASE_PATH", stacksPath)
+	return componentPath
+}
+
+func TestExecuteTerraformGeneratePlanfileOld(t *testing.T) {
+	// Skip if terraform is not installed
+	tests.RequireTerraform(t)
+	componentPath := setupPlanfileFixture(t)
+	component := "component-1"
+	stack := "nonprod"
+
+	// Create test command with global flags registered (including 'profile').
+	cmd := newTestCommandWithGlobalFlags("terraform generate planfile")
+	cmd.Short = "Generate a planfile for a Terraform component"
+	cmd.Long = "This command generates a `planfile` for a specified Atmos Terraform component."
+	cmd.FParseErrWhitelist = cobra.FParseErrWhitelist{UnknownFlags: false}
+	cmd.Run = func(cmd *cobra.Command, args []string) {
+		err := ExecuteTerraformGeneratePlanfileOld(cmd, args)
+		errUtils.CheckErrorPrintAndExit(err, "", "")
+	}
+
+	// Add command-specific flags.
+	cmd.PersistentFlags().StringP("stack", "s", "", "Atmos stack")
+	cmd.PersistentFlags().StringP("file", "f", "", "Planfile name")
+	cmd.PersistentFlags().String("format", "json", "Output format (json or yaml)")
+	cmd.PersistentFlags().Bool("process-templates", true, "Enable/disable Go template processing in Atmos stack manifests when executing the command")
+	cmd.PersistentFlags().Bool("process-functions", true, "Enable/disable YAML functions processing in Atmos stack manifests when executing the command")
+	cmd.PersistentFlags().StringSlice("skip", nil, "Skip executing a YAML function when processing Atmos stack manifests")
+
+	// Execute the command
+	cmd.SetArgs([]string{component, "-s", stack, "--format", "json"})
+	err := cmd.Execute()
+	require.NoError(t, err, "'atmos terraform generate planfile' command should execute without error")
+
+	// Check that the planfile was generated
+	filePath := fmt.Sprintf("%s/%s-%s.planfile.json", componentPath, stack, component)
+	if _, err := os.Stat(filePath); os.IsNotExist(err) {
+		t.Errorf("Generated planfile does not exist: %s", filePath)
+	} else if err != nil {
+		t.Errorf("Error checking file: %v", err)
+	}
+}
+
+func TestExecuteTerraformGeneratePlanfile(t *testing.T) {
+	// Skip if terraform is not installed
+	tests.RequireTerraform(t)
+	componentPath := setupPlanfileFixture(t)
+	component := "component-1"
+	stack := "nonprod"
+	info := schema.ConfigAndStacksInfo{}
+
+	options := PlanfileOptions{
+		Component:            component,
+		Stack:                stack,
+		Format:               "json",
+		File:                 "",
+		ProcessTemplates:     true,
+		ProcessYamlFunctions: true,
+		Skip:                 nil,
+	}
+
+	err := ExecuteTerraformGeneratePlanfile(
+		&options,
+		&info,
+	)
+	require.NoError(t, err)
+
+	filePath := fmt.Sprintf("%s/%s-%s.planfile.json", componentPath, stack, component)
+	if _, statErr := os.Stat(filePath); os.IsNotExist(statErr) {
+		t.Errorf("Generated planfile does not exist: %s", filePath)
+	} else if statErr != nil {
+		t.Errorf("Error checking file: %v", statErr)
+	}
+
+	options.Format = "yaml"
+	err = ExecuteTerraformGeneratePlanfile(
+		&options,
+		&info,
+	)
+	require.NoError(t, err)
+
+	filePath = fmt.Sprintf("%s/%s-%s.planfile.yaml", componentPath, stack, component)
+	if _, statErr := os.Stat(filePath); os.IsNotExist(statErr) {
+		t.Errorf("Generated planfile does not exist: %s", filePath)
+	} else if statErr != nil {
+		t.Errorf("Error checking file: %v", statErr)
+	}
+
+	options.Format = "json"
+	options.File = "new-planfile.json"
+	err = ExecuteTerraformGeneratePlanfile(
+		&options,
+		&info,
+	)
+	require.NoError(t, err)
+
+	filePath = fmt.Sprintf("%s/new-planfile.json", componentPath)
+	if _, err = os.Stat(filePath); os.IsNotExist(err) {
+		t.Errorf("Generated planfile does not exist: %s", filePath)
+	} else if err != nil {
+		t.Errorf("Error checking file: %v", err)
+	}
+
+	options.Format = "yaml"
+	options.File = "planfiles/new-planfile.yaml"
+	err = ExecuteTerraformGeneratePlanfile(
+		&options,
+		&info,
+	)
+	require.NoError(t, err)
+
+	filePath = fmt.Sprintf("%s/planfiles/new-planfile.yaml", componentPath)
+	if _, err = os.Stat(filePath); os.IsNotExist(err) {
+		t.Errorf("Generated planfile does not exist: %s", filePath)
+	} else if err != nil {
+		t.Errorf("Error checking file: %v", err)
+	}
+}
+
+func TestExecuteTerraformGeneratePlanfileErrors(t *testing.T) {
+	// Skip if terraform is not installed
+	tests.RequireTerraform(t)
+	setupPlanfileFixture(t)
+	component := "component-1"
+	stack := "nonprod"
+	info := schema.ConfigAndStacksInfo{}
+
+	options := PlanfileOptions{
+		Component:            component,
+		Stack:                stack,
+		Format:               "",
+		File:                 "",
+		ProcessTemplates:     true,
+		ProcessYamlFunctions: true,
+		Skip:                 nil,
+	}
+
+	options.Format = "invalid-format"
+	err := ExecuteTerraformGeneratePlanfile(
+		&options,
+		&info,
+	)
+	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidFormat)
+
+	options.Format = "json"
+	options.Component = "invalid-component"
+	err = ExecuteTerraformGeneratePlanfile(
+		&options,
+		&info,
+	)
+	assert.Error(t, err)
+
+	options.Component = component
+	options.Stack = "invalid-stack"
+	err = ExecuteTerraformGeneratePlanfile(
+		&options,
+		&info,
+	)
+	assert.Error(t, err)
+
+	options.Format = "json"
+	options.Stack = stack
+	options.Component = ""
+	err = ExecuteTerraformGeneratePlanfile(
+		&options,
+		&info,
+	)
+	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrNoComponent)
+}
+
+// TestValidatePlanfileFormat tests the validatePlanfileFormat function.
+func TestValidatePlanfileFormat(t *testing.T) {
+	tests := []struct {
+		name           string
+		format         string
+		expectedFormat string
+		expectError    bool
+	}{
+		{
+			name:           "Empty string defaults to json",
+			format:         "",
+			expectedFormat: "json",
+			expectError:    false,
+		},
+		{
+			name:           "Valid json format",
+			format:         "json",
+			expectedFormat: "json",
+			expectError:    false,
+		},
+		{
+			name:           "Valid yaml format",
+			format:         "yaml",
+			expectedFormat: "yaml",
+			expectError:    false,
+		},
+		{
+			name:        "Invalid format xml",
+			format:      "xml",
+			expectError: true,
+		},
+		{
+			name:        "Invalid format toml",
+			format:      "toml",
+			expectError: true,
+		},
+		{
+			name:        "Invalid format random",
+			format:      "random",
+			expectError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			format := tt.format
+			err := validatePlanfileFormat(&format)
+
+			if tt.expectError {
+				assert.Error(t, err)
+				assert.ErrorIs(t, err, ErrInvalidFormat)
+			} else {
+				assert.NoError(t, err)
+				assert.Equal(t, tt.expectedFormat, format)
+			}
+		})
+	}
+}
+
+// TestPlanfileValidateComponent tests the validateComponent function in terraform_generate_planfile.go.
+func TestPlanfileValidateComponent(t *testing.T) {
+	tests := []struct {
+		name        string
+		component   string
+		expectError bool
+	}{
+		{
+			name:        "Valid component name",
+			component:   "vpc",
+			expectError: false,
+		},
+		{
+			name:        "Valid component with hyphen",
+			component:   "my-component",
+			expectError: false,
+		},
+		{
+			name:        "Valid component with underscore",
+			component:   "my_component",
+			expectError: false,
+		},
+		{
+			name:        "Empty component name",
+			component:   "",
+			expectError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateComponent(tt.component)
+
+			if tt.expectError {
+				assert.Error(t, err)
+				assert.ErrorIs(t, err, ErrNoComponent)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}

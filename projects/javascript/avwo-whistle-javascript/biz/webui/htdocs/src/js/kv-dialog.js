@@ -1,0 +1,253 @@
+require('../css/kv.css');
+var React = require('react');
+var Dialog = require('./dialog');
+var util = require('./util');
+var win = require('./win');
+var Icon = require('./icon');
+var ModalHeader = require('./modal-header');
+var DismissBtn = require('./dismiss-btn');
+
+var isStr = util.isStr;
+
+function wrapValue(value, name, sep) {
+  var list = new Array(12);
+  sep = list.join(sep || '>');
+  sep += ' ' + sep + ' ' + sep;
+  sep += ' ' + name + ' (' + value.length + ' chars) ' + sep;
+  return sep + '\n\n' + value + '\n\n' + sep;
+}
+
+var KVDialog = React.createClass({
+  getInitialState: function () {
+    return { list: [], history: [] };
+  },
+  show: function (data, rulesModal, valuesModal, isValues, selectedHistory) {
+    var self = this;
+    self.isValues = isValues;
+    self.refs.dialog.show();
+    var history = [];
+    var hideDefaultOption = data && data.hideDefaultOption;
+    if (data && util.isArr(data.list) && typeof data.data === 'object') {
+      var count = 0;
+      data.list.forEach(function(name) {
+        if (name && count < 360 && isStr(name) && name.length <= 256) {
+          ++count;
+          history.push(name);
+        }
+      });
+      if (data.selected) {
+        selectedHistory = history.indexOf(data.selected) === -1 ? '' : data.selected;
+      }
+      data = data.data;
+    }
+    var modal = isValues ? valuesModal : rulesModal;
+    self.setState({
+      hideDefaultOption: hideDefaultOption,
+      selectedHistory: history.indexOf(selectedHistory) === -1 ? (hideDefaultOption ? history[0] : '') : selectedHistory,
+      history: history,
+      modal: modal,
+      list: util.parseImportData(
+        data || '',
+        modal,
+        isValues
+      )
+    });
+  },
+  hide: function () {
+    var self = this;
+    self.refs.dialog.hide();
+  },
+  shouldComponentUpdate: util.scuDlg,
+  selectHistory: function(e) {
+    var onHistoryChange = this.props.onHistoryChange;
+    onHistoryChange && onHistoryChange(e.target.value, this.isValues);
+  },
+  viewContent: function (e) {
+    util.openEditor(e.target.title);
+  },
+
+  export: function () {
+    var data = {};
+    var list = [];
+    this.state.list.forEach(function (item) {
+      if (item.checked) {
+        data[item.name] = item.value;
+        list.push(item.name);
+      }
+    });
+    data[''] = list;
+    util.download(data, (this.isValues ? 'values_' : 'rules_') + util.formatDate() + '.txt');
+  },
+  confirm: function () {
+    var data = {};
+    var list = [];
+    var hasConflict;
+    var self = this;
+    self.state.list.forEach(function (item) {
+      if (item.checked) {
+        hasConflict = hasConflict || item.isConflict;
+        data[item.name] = item.value;
+        list.push(item.name);
+      }
+    });
+    data[''] = list;
+    var save = function() {
+      self.hide();
+      return util.trigger(self.isValues ? 'uploadValues' : 'uploadRules', data);
+    };
+    if (!hasConflict) {
+      return save();
+    }
+    win.confirm(
+      'Content conflict detected. Overwrite existing content?',
+      function (sure) {
+        if (sure) {
+          save();
+        }
+      }
+    );
+  },
+  checkAll: function (e) {
+    var list = this.state.list;
+    if (!list || !list.length) {
+      return;
+    }
+    var checked = e.target.checked;
+    list.forEach(function (item) {
+      item.checked = checked;
+    });
+    this.setState({ list: list });
+  },
+  checkItem: function(e, item) {
+    item.checked = e.target.checked;
+    this.setState({});
+  },
+  render: function () {
+    var self = this;
+    var state = self.state;
+    var list = state.list || [];
+    var history = state.history;
+    var len = list.length;
+    var noData = !len;
+    var checkedCount = 0;
+    var modal = state.modal;
+    var checkedAll = !noData && list.every(function (item) {
+      return item.checked;
+    });
+    var title = self.isValues ? 'Values' : 'Rules';
+
+    return (
+      <Dialog ref="dialog" wstyle="w-kv-dialog">
+        <ModalHeader>
+          Select {title}
+        </ModalHeader>
+        <div className="modal-body">
+          {history.length ? <label>
+            History:
+            <select
+              value={state.selectedHistory || ''}
+              onChange={this.selectHistory}
+              className="form-control w-kv-list"
+            >
+              {state.hideDefaultOption ? null : <option value="">
+                Select history
+              </option>}
+              {
+                history.map(function(item, i) {
+                  return (
+                    <option key={i} value={item}>
+                      {item}
+                    </option>
+                  );
+                })
+              }
+            </select>
+          </label> : null}
+          <table className="table">
+            <thead>
+              <th className="w-kv-box"><input type="checkbox" checked={checkedAll} onChange={self.checkAll} disabled={noData} /></th>
+              <th className="w-kv-name">
+                Name
+              </th>
+              <th className="w-kv-op">Content</th>
+            </thead>
+            <tbody className="w-hover-body">
+              {noData ? (
+                <tr>
+                  <td colSpan="3" className="w-empty">
+                    No data
+                  </td>
+                </tr>
+              ) : (
+                list.map(function (item, i) {
+                  var name = item.name;
+                  var isGroup = util.isGroup(name);
+                  var value = isStr(item.value) ? item.value : '';
+                  var exceed = value.length > 128;
+                  if (item.checked) {
+                    ++checkedCount;
+                  }
+                  var curValue;
+                  var showConflict = item.isConflict && !isGroup;
+                  if (showConflict) {
+                    var oldItem = modal && modal.get(name);
+                    curValue = oldItem && oldItem.value;
+                    curValue = curValue && wrapValue(curValue, 'Current') + '\n\n\n' + wrapValue(value, 'Incoming', '<');
+                  }
+
+                  return (
+                    <tr
+                      key={i}
+                      className={item.isConflict ? 'w-kv-conflict' : null}
+                    >
+                      <th className="w-kv-box"><input type="checkbox" checked={item.checked} onChange={function(e) {
+                        self.checkItem(e, item);
+                      }} /></th>
+                      <td title={name} className="w-kv-name">
+                        {isGroup ? <Icon name="triangle-right" className="w-list-group-icon" /> : null}{name}
+                        {showConflict ? <strong onClick={self.viewContent} title={curValue}>[Conflict]</strong> : null}
+                      </td>
+                      <td className="w-kv-op">
+                        <pre>
+                          {value ? (exceed ? value.substring(0, 100) + '...' : value) : <span className="w-empty">No content</span>}
+                        </pre>
+                        {exceed ? <a title={value} onClick={self.viewContent}>
+                            View all
+                          </a> : null }
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+        <div className="modal-footer">
+          <label className="w-kv-check-all">
+            <input type="checkbox" checked={checkedAll} onChange={self.checkAll} disabled={noData} />
+            Select all
+          </label>
+          <DismissBtn />
+          <button
+            type="button"
+            className="btn btn-default"
+            disabled={!checkedCount}
+            onClick={self.export}
+          >
+            Export Selected
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!checkedCount}
+            onClick={self.confirm}
+          >
+            Add to {title} {len ? ' (' + checkedCount + ' / ' + len + ')' : null}
+          </button>
+        </div>
+      </Dialog>
+    );
+  }
+});
+
+module.exports = KVDialog;

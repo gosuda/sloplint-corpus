@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/ariaghora/anvil
+rev: f370b58f1366dccb6f9a6e792dda3992bc7b5cef
+retrieved: 2026-12-19
+spdx: MIT
+subset: anvil/imageops/imageops.odin, anvil/io/csv.odin, anvil/io/image.odin, anvil/io/io.odin, anvil/io/numpy.odin, anvil/libs.odin, anvil/linear_algebra/decompose/cholesky.odin, anvil/linear_algebra/linalg.odin, anvil/matmul_backend/matmul.odin, anvil/matmul_backend/matmul_naive.odin, anvil/models/flux/flux.odin, anvil/models/flux/qwen3.odin, anvil/models/flux/rope.odin, anvil/models/flux/rope_test.odin, anvil/models/flux/sampling.odin, anvil/models/flux/sampling_test.odin, anvil/models/flux/tokenizer.odin, anvil/models/flux/tokenizer_test.odin, anvil/models/flux/transformer.odin, anvil/models/flux/transformer_test.odin, anvil/models/flux/vae.odin, anvil/models/flux/vae_test.odin, anvil/models/models.odin, anvil/models/sam/image_encoder.odin, anvil/models/sam/mask_decoder/mask_decoder.odin, anvil/models/sam/prompt_encoder/prompt_encoder.odin, anvil/models/sam/sam.odin, anvil/models/sam/var_builder/var_builder.odin, anvil/models/sam/vit/vit.odin, anvil/models/yolo/classes.odin, anvil/models/yolo/yolo.odin, anvil/nn/activation.odin, anvil/nn/basic.odin, anvil/nn/conv2d.odin, anvil/nn/conv_transpose2d.odin, anvil/nn/embedding.odin, anvil/nn/norm.odin, anvil/nn/norm_test.odin, anvil/onnx/execution.odin, anvil/onnx/reader.odin, anvil/plot/plot.odin, anvil/safetensors/reader.odin, anvil/safetensors/writer.odin, anvil/simd_backend/simd_backend.odin, anvil/tensor/conv.odin, anvil/tensor/conv_test.odin, anvil/tensor/ops.odin, anvil/tensor/ops_test.odin, anvil/tensor/pool.odin, anvil/tensor/pool_test.odin, anvil/tensor/print_utils.odin, anvil/tensor/reduce_test.odin, anvil/tensor/slice_test.odin, anvil/tensor/tensor.odin, anvil/tensor/tensor_matmul_test.odin, anvil/tensor/tensor_test.odin, anvil/tensor/transpose_test.odin, anvil/tensor/unary_test.odin, anvil/tensor/upsample.odin, anvil/trace/trace.odin
+added_by: sloplint-corpus
+reason: ariaghora/anvil odin source for syntax and diagnostic coverage
+modifications: unmodified subset copy

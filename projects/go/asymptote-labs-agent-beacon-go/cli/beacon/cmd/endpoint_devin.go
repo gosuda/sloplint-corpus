@@ -1,0 +1,209 @@
+package cmd
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/devinsession"
+	endpointintegrations "github.com/asymptote-labs/agent-beacon/cli/beacon/internal/endpoint/integrations"
+	"github.com/asymptote-labs/agent-beacon/cli/beacon/internal/sessionsync"
+	"github.com/spf13/cobra"
+)
+
+// `beacon endpoint devin` complements the live Devin CLI hook integration.
+//
+// Devin CLI also keeps committed session history in ~/.local/share/devin/cli/sessions.db.
+// Reading that store is a local, offline poll path: useful for backfill and for everything the
+// hook payload does not carry -- assistant text, reasoning, per-message token metrics and the
+// per-turn model -- but unable to approve, deny, or delay a tool call. Live hooks remain the
+// real-time path.
+var endpointDevinCmd = &cobra.Command{
+	Use:   "devin",
+	Short: "Collect telemetry from Devin CLI sessions",
+	Long: `Collect endpoint telemetry from Devin CLI's local session database.
+
+Devin hooks remain the real-time integration. This command reads the committed
+SQLite session store at ~/.local/share/devin/cli/sessions.db read-only and converts
+historical or missed rows into endpoint events marked harness.collection_method=poll.
+Sessions the live hooks already cover get only what the hook payload cannot carry:
+assistant text, reasoning, per-message token metrics and the per-turn model.`,
+}
+
+var endpointDevinSyncCmd = &cobra.Command{
+	Use:   "sync",
+	Short: "Read new Devin CLI session rows into the runtime log",
+	Long: `Read new Devin CLI session rows into the runtime log.
+
+The runtime log keeps the live file plus 50 archives, 10 MiB each by default, and Beacon's local
+views (the dashboard, traces, scan, token usage) read the live file and its five newest archives.
+A sweep never rotates its own output out of that view: when writing more would move a log file
+holding the sweep's output past it, it stops, reports how many sessions are still pending, and
+leaves their cursors where they were, so the next sweep picks them up. Later sweeps and live
+telemetry push earlier output out of the view; the older archives still hold it for forwarding
+and the local history. To keep a large history in view, backfill it in one sweep with a larger
+--rotate-bytes.`,
+	SilenceUsage: true,
+	RunE:         runEndpointDevinSync,
+}
+
+var endpointDevinStatusCmd = &cobra.Command{
+	Use:          "status",
+	Short:        "Show Devin CLI sessions on this machine and how much has been collected",
+	SilenceUsage: true,
+	RunE:         runEndpointDevinStatus,
+}
+
+var endpointDevinOpts struct {
+	dbPath string
+	sessionSyncFlags
+}
+
+func init() {
+	endpointCmd.AddCommand(endpointDevinCmd)
+	endpointDevinCmd.AddCommand(endpointDevinSyncCmd)
+	endpointDevinCmd.AddCommand(endpointDevinStatusCmd)
+
+	for _, c := range []*cobra.Command{endpointDevinSyncCmd, endpointDevinStatusCmd} {
+		f := c.Flags()
+		f.StringVar(&endpointDevinOpts.dbPath, "db", "", "Devin CLI session database (default ~/.local/share/devin/cli/sessions.db, %APPDATA%\\devin\\cli\\sessions.db on Windows)")
+	}
+	endpointDevinOpts.register(endpointDevinSyncCmd, endpointDevinStatusCmd, devinsession.CursorFile.StateLocation)
+}
+
+func runEndpointDevinSync(cmd *cobra.Command, args []string) error {
+	// Live coverage comes from the log this sweep writes to, in print and write modes alike: a dry
+	// run should show exactly what a real sweep would emit.
+	base, err := endpointDevinOpts.options(cmd, devinsession.CursorFile.Resolve)
+	if err != nil {
+		return err
+	}
+	return sessionSync[devinsession.CollectOptions, devinsession.Summary]{
+		flags: &endpointDevinOpts.sessionSyncFlags,
+		options: devinsession.CollectOptions{
+			Options:      base,
+			DBPath:       endpointDevinOpts.dbPath,
+			LiveCoverage: endpointDevinLiveCoverage(endpointDevinOpts.runtimeLog(base.UserMode)),
+		},
+		tick: func(opts *devinsession.CollectOptions) {
+			// Coverage is rebuilt every tick: a session the hooks start recording after the watch
+			// began would otherwise be missing from it, and every tick would record it again.
+			opts.LiveCoverage = endpointDevinLiveCoverage(opts.LogPath)
+		},
+		collect: devinsession.CollectOnce,
+		report:  reportEndpointDevinSweep,
+	}.run(cmd)
+}
+
+func reportEndpointDevinSweep(cmd *cobra.Command, summary devinsession.Summary) {
+	if sweepReported(cmd, &endpointDevinOpts.sessionSyncFlags, summary) {
+		return
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "Devin CLI sync: %d sessions, %d changed, %d events, %d suppressed (live hooks), %d errors\n",
+		summary.Sessions, summary.SessionsChanged, summary.EventsEmitted, summary.EventsSuppressedLive, summary.Errors)
+	if summary.RetentionLimited {
+		fmt.Fprintf(cmd.OutOrStdout(), "  stopped before log rotation would move this sweep's own events out of the local view; %d session(s) left pending for the next sweep.\n"+
+			syncRetentionAdvice,
+			summary.SessionsPending)
+	}
+	if summary.EventsRotatedOut > 0 {
+		fmt.Fprintf(cmd.OutOrStdout(), syncRotatedOutReport, summary.EventsRotatedOut)
+	}
+}
+
+// endpointDevinLiveCoverage is the live hook coverage of each Devin session in the retained runtime
+// log, under either platform spelling, for the sync command and the backfill runner alike.
+func endpointDevinLiveCoverage(logPath string) sessionsync.LiveCoverage {
+	return endpointintegrations.HookCoverage(logPath, "devin", "devin-cli", "devin")
+}
+
+type devinSessionStatus struct {
+	SessionID        string `json:"session_id"`
+	Title            string `json:"title,omitempty"`
+	WorkingDirectory string `json:"working_directory,omitempty"`
+	StartedAt        string `json:"started_at,omitempty"`
+	LastActivityAt   string `json:"last_activity_at,omitempty"`
+	Hidden           bool   `json:"hidden,omitempty"`
+	LastRowID        int64  `json:"last_row_id"`
+	CollectedRowID   int64  `json:"collected_row_id"`
+	Collected        bool   `json:"collected"`
+}
+
+type devinStatusReport struct {
+	DBPath    string               `json:"db_path"`
+	Present   bool                 `json:"present"`
+	StatePath string               `json:"state_path,omitempty"`
+	Sessions  []devinSessionStatus `json:"sessions"`
+}
+
+func runEndpointDevinStatus(cmd *cobra.Command, args []string) error {
+	dbPath := endpointDevinOpts.dbPath
+	if dbPath == "" {
+		dbPath = devinsession.DefaultDBPath()
+	}
+	statePath := devinsession.CursorFile.Resolve(endpointDevinOpts.statePath, endpointUserMode())
+	report := devinStatusReport{DBPath: dbPath, StatePath: statePath}
+
+	store, err := devinsession.OpenStore(dbPath)
+	if err != nil {
+		if endpointOpts.jsonOutput {
+			_ = json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+			return nil
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Devin CLI session database not found or unreadable: %s\n", dbPath)
+		return nil
+	}
+	defer store.Close()
+	report.Present = true
+
+	state, err := devinsession.LoadState(statePath)
+	if err != nil {
+		return err
+	}
+	sessions, err := store.ListSessions()
+	if err != nil {
+		return err
+	}
+	for _, session := range sessions {
+		lastID, err := store.LastRowID(session.ID)
+		if err != nil {
+			return err
+		}
+		status := devinSessionStatus{
+			SessionID:        session.ID,
+			Title:            session.Title,
+			WorkingDirectory: session.WorkingDirectory,
+			Hidden:           session.Hidden,
+			LastRowID:        lastID,
+		}
+		if session.CreatedAtMS > 0 {
+			status.StartedAt = time.UnixMilli(session.CreatedAtMS).UTC().Format(time.RFC3339)
+		}
+		if session.LastActivityAtMS > 0 {
+			status.LastActivityAt = time.UnixMilli(session.LastActivityAtMS).UTC().Format(time.RFC3339)
+		}
+		if cursor := state.Sessions[session.ID]; cursor != nil {
+			status.CollectedRowID = cursor.LastRowID
+		}
+		status.Collected = state.Collected(session.ID, lastID)
+		report.Sessions = append(report.Sessions, status)
+	}
+	if endpointOpts.jsonOutput {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "Devin CLI session database: %s\n", report.DBPath)
+	fmt.Fprintf(cmd.OutOrStdout(), "Collector state: %s\n", report.StatePath)
+	if len(report.Sessions) == 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), "No Devin CLI sessions found.")
+		return nil
+	}
+	for _, session := range report.Sessions {
+		mark := "pending"
+		if session.Collected {
+			mark = "collected"
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "- %s [%s] rows %d/%d %s\n",
+			session.SessionID, mark, session.CollectedRowID, session.LastRowID, session.Title)
+	}
+	return nil
+}

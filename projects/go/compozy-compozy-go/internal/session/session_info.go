@@ -1,0 +1,313 @@
+package session
+
+import (
+	"strings"
+
+	"github.com/compozy/compozy/internal/acp"
+	compozyconfig "github.com/compozy/compozy/internal/config"
+	speedpkg "github.com/compozy/compozy/internal/speed"
+	"github.com/compozy/compozy/internal/store"
+)
+
+// Info returns a consistent snapshot of the current session state.
+func (s *Session) Info() *Info {
+	if s == nil {
+		return nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.infoLocked()
+}
+
+// LiveInfo returns a consistent snapshot of an active session, including after idle process release.
+func (s *Session) LiveInfo() (*Info, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.State != StateActive {
+		return nil, false
+	}
+	return s.infoLocked(), true
+}
+
+// infoLocked returns a session snapshot; the caller must hold s.mu for reading or writing.
+func (s *Session) infoLocked() *Info {
+	acpCaps, acpCapsKnown := s.capabilitiesSnapshotLocked()
+	leaderKernelToken, pendingPermission := s.runtimeSignalsLocked()
+	resolution := speedpkg.CloneResolution(s.SpeedResolution)
+	if acpCaps.SpeedResolution != nil {
+		resolution = s.speedResolutionForCapsLocked(acpCaps)
+	}
+
+	return &Info{
+		ActiveTurnID:  s.currentTurnID,
+		Prompting:     s.isPromptingLocked(),
+		InstanceID:    s.InstanceID,
+		InitiatorKind: s.InitiatorKind, InitiatorID: s.InitiatorID,
+		LeaderKernelToken:        leaderKernelToken,
+		runtimeStrategy:          s.runtimeStrategyLocked(),
+		Supervision:              CloneSupervisionState(s.supervisionState),
+		BusyInput:                s.busyInputStateLocked(acpCaps),
+		ID:                       s.ID,
+		ProfileID:                s.ProfileID,
+		Name:                     s.Name,
+		AgentName:                s.AgentName,
+		Provider:                 s.Provider,
+		ProviderHomePolicy:       s.providerHomePolicy,
+		Model:                    s.Model,
+		ReasoningEffort:          s.ReasoningEffort,
+		Speed:                    s.Speed,
+		ACPOptions:               acp.CloneSessionConfigOptionSelections(s.ACPOptions),
+		SpeedResolution:          resolution,
+		VerdictOnly:              s.creationProfile != nil && s.creationProfile.RuntimeMode == RuntimeModeVerdictOnly,
+		RuntimeStatus:            s.RuntimeStatus,
+		RuntimeTransition:        s.RuntimeTransition,
+		RuntimeFailure:           strings.TrimSpace(s.RuntimeFailure),
+		RuntimeGeneration:        s.RuntimeGeneration,
+		RuntimeRecovery:          store.CloneSessionRuntimeRecovery(s.RuntimeRecovery),
+		SelectedRuntime:          cloneRuntimeSelection(s.SelectedRuntime),
+		RuntimeSelectionRevision: s.RuntimeSelectionRevision,
+		EffectiveWorkspaceAccess: s.EffectiveWorkspaceAccess,
+		EffectiveSessionApproval: s.EffectiveSessionApproval,
+		PermissionRules:          append([]store.SessionPermissionRule(nil), s.PermissionRules...),
+		EffectivePermissions:     reportedPermissionMode(s.EffectivePermissions, acpCaps.PermissionModeDegraded),
+		PermissionModeDegraded:   acpCaps.PermissionModeDegraded,
+		WorkspaceID:              s.WorkspaceID,
+		Workspace:                s.Workspace,
+		WorktreeID:               s.WorktreeID,
+		Type:                     normalizeSessionType(s.Type),
+		Lineage:                  store.NormalizeSessionLineage(s.ID, s.Lineage),
+		Derivation:               store.CloneSessionDerivation(s.derivation),
+		State:                    s.State,
+		PendingPermission:        pendingPermission,
+		StopActor:                s.stopActor,
+		StopSeq:                  s.stopSeq,
+		StopReason:               s.stopReason,
+		StopCause:                s.stopCause,
+		StopDetail:               s.stopDetail,
+		StopEscalated:            s.stopEscalated,
+		StopVerificationFailed:   s.stopVerificationFailed,
+		Failure:                  store.CloneSessionFailure(s.failure),
+		ACPSessionID:             s.ACPSessionID,
+		ACPCaps:                  acpCaps,
+		ACPCapsKnown:             acpCapsKnown,
+		AdvertisedCommands:       store.CloneSessionAdvertisedCommands(s.AdvertisedCommands),
+		Liveness:                 store.CloneSessionLivenessMeta(s.Liveness),
+		SoulSnapshotID:           s.SoulSnapshotID,
+		SoulDigest:               s.SoulDigest,
+		ParentSoulDigest:         s.ParentSoulDigest,
+		AttachedTo:               strings.TrimSpace(s.AttachedTo),
+		AttachExpiresAt:          cloneSessionTimePtr(s.AttachExpiresAt),
+		TranscriptEpoch:          s.TranscriptEpoch,
+		PendingPermissionCount:   s.PendingPermissionCount,
+		PendingClarifyCount:      s.PendingClarifyCount,
+		AttentionRevision:        s.AttentionRevision,
+		LastSettledRevision:      s.LastSettledRevision,
+		LastSeenRevision:         s.LastSeenRevision,
+		LastSeenAt:               cloneSessionTimePtr(s.LastSeenAt),
+		AttentionChangedAt:       cloneSessionTimePtr(s.AttentionChangedAt),
+		EndedEarlyTurnID:         s.EndedEarlyTurnID,
+		FailureSeenAt:            cloneSessionTimePtr(s.FailureSeenAt),
+		PendingInteractions:      clonePendingInteractions(s.PendingInteractions),
+		CreatedAt:                s.CreatedAt,
+		UpdatedAt:                s.UpdatedAt,
+	}
+}
+
+// capsPermissionModeDegraded reads only the degradation bit without cloning ConfigOptions.
+func (p *AgentProcess) capsPermissionModeDegraded() (bool, bool) {
+	if p == nil {
+		return false, false
+	}
+	if p.capsSnapshotFn != nil {
+		return p.capsSnapshotFn().PermissionModeDegraded, true
+	}
+	p.capsMu.RLock()
+	degraded := p.caps.PermissionModeDegraded
+	p.capsMu.RUnlock()
+	return degraded, true
+}
+
+// steerCapability reads only the steer capability without cloning full ACPCaps.
+func (p *AgentProcess) steerCapability() compozyconfig.SteerCapability {
+	if p == nil {
+		return ""
+	}
+	if p.capsSnapshotFn != nil {
+		return p.capsSnapshotFn().SteerCapability
+	}
+	p.capsMu.RLock()
+	capVal := p.caps.SteerCapability
+	p.capsMu.RUnlock()
+	return capVal
+}
+
+// infoSummaryLocked returns a session snapshot without cloning heavy ACPCaps or AdvertisedCommands.
+// Catalog scans, facets, and relation lookups use it and hydrate full caps only for returned rows.
+func (s *Session) infoSummaryLocked() *Info {
+	permissionModeDegraded := s.ACPCaps.PermissionModeDegraded
+	if s.process != nil {
+		if degraded, ok := s.process.capsPermissionModeDegraded(); ok {
+			permissionModeDegraded = degraded
+		}
+	}
+	leaderKernelToken, pendingPermission := s.runtimeSignalsLocked()
+
+	return &Info{
+		ActiveTurnID:  s.currentTurnID,
+		Prompting:     s.isPromptingLocked(),
+		InstanceID:    s.InstanceID,
+		InitiatorKind: s.InitiatorKind, InitiatorID: s.InitiatorID,
+		LeaderKernelToken:        leaderKernelToken,
+		runtimeStrategy:          s.runtimeStrategyLocked(),
+		Supervision:              CloneSupervisionState(s.supervisionState),
+		ID:                       s.ID,
+		ProfileID:                s.ProfileID,
+		Name:                     s.Name,
+		AgentName:                s.AgentName,
+		Provider:                 s.Provider,
+		ProviderHomePolicy:       s.providerHomePolicy,
+		Model:                    s.Model,
+		ReasoningEffort:          s.ReasoningEffort,
+		Speed:                    s.Speed,
+		ACPOptions:               acp.CloneSessionConfigOptionSelections(s.ACPOptions),
+		SpeedResolution:          speedpkg.CloneResolution(s.SpeedResolution),
+		VerdictOnly:              s.creationProfile != nil && s.creationProfile.RuntimeMode == RuntimeModeVerdictOnly,
+		RuntimeStatus:            s.RuntimeStatus,
+		RuntimeTransition:        s.RuntimeTransition,
+		RuntimeFailure:           strings.TrimSpace(s.RuntimeFailure),
+		RuntimeGeneration:        s.RuntimeGeneration,
+		RuntimeRecovery:          store.CloneSessionRuntimeRecovery(s.RuntimeRecovery),
+		SelectedRuntime:          cloneRuntimeSelection(s.SelectedRuntime),
+		RuntimeSelectionRevision: s.RuntimeSelectionRevision,
+		EffectiveWorkspaceAccess: s.EffectiveWorkspaceAccess,
+		EffectiveSessionApproval: s.EffectiveSessionApproval,
+		PermissionRules:          append([]store.SessionPermissionRule(nil), s.PermissionRules...),
+		EffectivePermissions:     reportedPermissionMode(s.EffectivePermissions, permissionModeDegraded),
+		PermissionModeDegraded:   permissionModeDegraded,
+		WorkspaceID:              s.WorkspaceID,
+		Workspace:                s.Workspace,
+		WorktreeID:               s.WorktreeID,
+		Type:                     normalizeSessionType(s.Type),
+		Lineage:                  store.NormalizeSessionLineage(s.ID, s.Lineage),
+		Derivation:               store.CloneSessionDerivation(s.derivation),
+		State:                    s.State,
+		PendingPermission:        pendingPermission,
+		StopActor:                s.stopActor,
+		StopSeq:                  s.stopSeq,
+		StopReason:               s.stopReason,
+		StopCause:                s.stopCause,
+		StopDetail:               s.stopDetail,
+		StopEscalated:            s.stopEscalated,
+		StopVerificationFailed:   s.stopVerificationFailed,
+		Failure:                  store.CloneSessionFailure(s.failure),
+		ACPSessionID:             s.ACPSessionID,
+		Liveness:                 store.CloneSessionLivenessMeta(s.Liveness),
+		SoulSnapshotID:           s.SoulSnapshotID,
+		SoulDigest:               s.SoulDigest,
+		ParentSoulDigest:         s.ParentSoulDigest,
+		AttachedTo:               strings.TrimSpace(s.AttachedTo),
+		AttachExpiresAt:          cloneSessionTimePtr(s.AttachExpiresAt),
+		TranscriptEpoch:          s.TranscriptEpoch,
+		PendingPermissionCount:   s.PendingPermissionCount,
+		PendingClarifyCount:      s.PendingClarifyCount,
+		AttentionRevision:        s.AttentionRevision,
+		LastSettledRevision:      s.LastSettledRevision,
+		LastSeenRevision:         s.LastSeenRevision,
+		LastSeenAt:               cloneSessionTimePtr(s.LastSeenAt),
+		AttentionChangedAt:       cloneSessionTimePtr(s.AttentionChangedAt),
+		EndedEarlyTurnID:         s.EndedEarlyTurnID,
+		FailureSeenAt:            cloneSessionTimePtr(s.FailureSeenAt),
+		PendingInteractions:      clonePendingInteractions(s.PendingInteractions),
+		CreatedAt:                s.CreatedAt,
+		UpdatedAt:                s.UpdatedAt,
+	}
+}
+
+// hydrateLiveDetails fills heavy capability, busy-input, and command snapshots onto a summary Info.
+func (s *Session) hydrateLiveDetails(info *Info) {
+	if s == nil || info == nil {
+		return
+	}
+	s.mu.RLock()
+	acpCaps, acpCapsKnown := s.capabilitiesSnapshotLocked()
+	resolution := speedpkg.CloneResolution(s.SpeedResolution)
+	if acpCaps.SpeedResolution != nil {
+		resolution = s.speedResolutionForCapsLocked(acpCaps)
+	}
+	busyInput := s.busyInputStateLocked(acpCaps)
+	effectivePerms := reportedPermissionMode(s.EffectivePermissions, acpCaps.PermissionModeDegraded)
+	commands := store.CloneSessionAdvertisedCommands(s.AdvertisedCommands)
+	s.mu.RUnlock()
+
+	info.ACPCaps = acpCaps
+	info.ACPCapsKnown = acpCapsKnown
+	info.SpeedResolution = resolution
+	info.BusyInput = busyInput
+	info.EffectivePermissions = effectivePerms
+	info.PermissionModeDegraded = acpCaps.PermissionModeDegraded
+	info.AdvertisedCommands = commands
+}
+
+func (s *Session) capabilitiesSnapshotLocked() (acp.Caps, bool) {
+	if s.process != nil {
+		return s.process.CapsSnapshot(), true
+	}
+	return cloneCaps(s.ACPCaps), s.ACPCapsKnown
+}
+
+// RequestedRuntime returns the persisted intent of the current or last binding.
+func (info *Info) RequestedRuntime() RuntimeSelection {
+	if info == nil {
+		return RuntimeSelection{}
+	}
+	return RuntimeSelection{
+		Provider: info.Provider, Model: info.Model, ReasoningEffort: info.ReasoningEffort,
+		Speed: info.Speed, ACPOptions: acp.CloneSessionConfigOptionSelections(info.ACPOptions),
+	}
+}
+
+// EffectiveRuntime projects the latest provider observations while Info retains persisted intent.
+func (info *Info) EffectiveRuntime() RuntimeSelection {
+	if info == nil {
+		return RuntimeSelection{}
+	}
+	runtime := info.RequestedRuntime()
+	strategy := info.runtimeStrategy
+	if strategy == "" {
+		strategy = RuntimeStrategyForProvider(info.Provider)
+	}
+	if strategy != acp.RuntimeApplicationSessionConfig {
+		return runtime
+	}
+	if option, ok := acp.ReasoningConfigOption(info.ACPCaps.ConfigOptions); ok {
+		runtime.ReasoningEffort = strings.TrimSpace(option.CurrentValueID)
+	} else if info.ACPCapsKnown {
+		runtime.ReasoningEffort = ""
+	}
+	if current := acp.CurrentSpeed(info.ACPCaps.ConfigOptions); current != "" {
+		runtime.Speed = current
+	} else if info.SpeedResolution != nil && info.SpeedResolution.Status != speedpkg.ResolutionApplied {
+		runtime.Speed = ""
+	}
+	return runtime
+}
+
+func (s *Session) runtimeStrategyLocked() acp.RuntimeApplicationStrategy {
+	provider := strings.TrimSpace(s.providerRoute.RuntimeProvider)
+	if provider == "" {
+		provider = s.Provider
+	}
+	return RuntimeStrategyForProvider(provider)
+}
+
+// runtimeSignalsLocked reads process-owned UI signals while the session lock is held.
+func (s *Session) runtimeSignalsLocked() (string, bool) {
+	if s.process == nil {
+		return "", false
+	}
+	return s.process.KernelToken, s.process.HasPendingPermission()
+}

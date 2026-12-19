@@ -1,0 +1,1248 @@
+/*
+	(c) Copyright NetFoundry Inc.
+
+	Licensed under the Apache License, Version 2.0 (the "License");
+	you may not use this file except in compliance with the License.
+	You may obtain a copy of the License at
+
+	https://www.apache.org/licenses/LICENSE-2.0
+
+	Unless required by applicable law or agreed to in writing, software
+	distributed under the License is distributed on an "AS IS" BASIS,
+	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+	See the License for the specific language governing permissions and
+	limitations under the License.
+*/
+
+package link
+
+import (
+	"container/heap"
+	"fmt"
+	"math"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/openziti/channel/v5"
+	"github.com/openziti/foundation/v2/goroutines"
+	"github.com/openziti/identity"
+	"github.com/openziti/metrics"
+	"github.com/openziti/sdk-golang/v2/xgress"
+	"github.com/openziti/ziti/v2/common/capabilities"
+	"github.com/openziti/ziti/v2/common/ctrlchan"
+	"github.com/openziti/ziti/v2/common/inspect"
+	"github.com/openziti/ziti/v2/common/pb/ctrl_pb"
+	"github.com/openziti/ziti/v2/common/servermetrics"
+	"github.com/openziti/ziti/v2/controller/idgen"
+	"github.com/openziti/ziti/v2/router/env"
+	"github.com/openziti/ziti/v2/router/xlink"
+	"github.com/pkg/errors"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+)
+
+type testEnv struct {
+	metricsRegistry servermetrics.UsageRegistry
+	closeNotify     chan struct{}
+	ctrls           env.NetworkControllers
+	config          *env.Config
+	dialerPool      goroutines.Pool
+
+	dialersMu sync.Mutex
+	dialers   []xlink.Dialer
+
+	listenerGeneration atomic.Uint64
+}
+
+func (self *testEnv) setDialers(d []xlink.Dialer) {
+	self.dialersMu.Lock()
+	defer self.dialersMu.Unlock()
+	self.dialers = d
+}
+
+func (self *testEnv) GetRouterId() *identity.TokenId {
+	return &identity.TokenId{
+		Token: "test",
+	}
+}
+
+func (self *testEnv) GetRouterCapabilities() *capabilities.RouterCapabilityMask {
+	return capabilities.NewMask[capabilities.RouterCapability]()
+}
+
+func (self *testEnv) GetChannelHeaders() (channel.Headers, error) {
+	return channel.Headers{}, nil
+}
+
+func (self *testEnv) GetConfig() *env.Config {
+	return self.config
+}
+
+func (self *testEnv) GetCtrlChannelBindHandler() channel.BindHandler {
+	return channel.BindHandlerF(func(binding channel.Binding) error {
+		return nil
+	})
+}
+
+func (self *testEnv) NotifyOfReconnect(ch ctrlchan.CtrlChannel) {
+}
+
+func (self *testEnv) GetNetworkControllers() env.NetworkControllers {
+	return self.ctrls
+}
+
+func (self *testEnv) GetXlinkDialers() []xlink.Dialer {
+	self.dialersMu.Lock()
+	defer self.dialersMu.Unlock()
+	out := make([]xlink.Dialer, len(self.dialers))
+	copy(out, self.dialers)
+	return out
+}
+
+func (self *testEnv) GetXlinkListenerSnapshot() (uint64, []xlink.Listener) {
+	return self.listenerGeneration.Load(), nil
+}
+
+func (self *testEnv) GetCloseNotify() <-chan struct{} {
+	return self.closeNotify
+}
+
+func (self *testEnv) GetLinkDialerPool() goroutines.Pool {
+	return self.dialerPool
+}
+
+func (self *testEnv) GetRateLimiterPool() goroutines.Pool {
+	return self.dialerPool
+}
+
+func (self *testEnv) GetHeartbeatSettings() xlink.HeartbeatSettings {
+	return xlink.HeartbeatSettings{
+		Generation:               1,
+		SendInterval:             10 * time.Second,
+		CheckInterval:            time.Second,
+		CloseUnresponsiveTimeout: time.Minute,
+	}
+}
+
+func (self *testEnv) GetMetricsRegistry() servermetrics.UsageRegistry {
+	return self.metricsRegistry
+}
+
+type testLink struct {
+	id       string
+	key      string
+	destId   string
+	hbLock   sync.Mutex
+	hbPushed []xlink.HeartbeatSettings
+}
+
+func (self *testLink) GetDestinationType() string {
+	return "link"
+}
+
+func (self *testLink) Id() string {
+	return self.id
+}
+
+func (self *testLink) SendPayload(payload *xgress.Payload, timeout time.Duration, payloadType xgress.PayloadType) error {
+	panic("implement me")
+}
+
+func (self *testLink) SendAcknowledgement(acknowledgement *xgress.Acknowledgement) error {
+	panic("implement me")
+}
+
+func (self *testLink) SendControl(control *xgress.Control) error {
+	panic("implement me")
+}
+
+func (self *testLink) InspectCircuit(circuitDetail *xgress.CircuitInspectDetail) {
+	panic("implement me")
+}
+
+func (self *testLink) Key() string {
+	return self.key
+}
+
+func (self *testLink) Init(metrics.Registry) error {
+	panic("implement me")
+}
+
+func (self *testLink) Close() error {
+	panic("implement me")
+}
+
+func (self *testLink) CloseNotified() error {
+	panic("implement me")
+}
+
+func (self *testLink) DestinationId() string {
+	return self.destId
+}
+
+func (self *testLink) SetHeartbeatControl(channel.HeartbeatControl, xlink.HeartbeatSettings) {}
+func (self *testLink) HeartbeatSettings() xlink.HeartbeatSettings {
+	self.hbLock.Lock()
+	defer self.hbLock.Unlock()
+	if len(self.hbPushed) == 0 {
+		return xlink.HeartbeatSettings{}
+	}
+	return self.hbPushed[len(self.hbPushed)-1]
+}
+
+func (self *testLink) heartbeatPushes() []xlink.HeartbeatSettings {
+	self.hbLock.Lock()
+	defer self.hbLock.Unlock()
+	return append([]xlink.HeartbeatSettings(nil), self.hbPushed...)
+}
+
+func (self *testLink) UpdateHeartbeat(settings xlink.HeartbeatSettings) {
+	self.hbLock.Lock()
+	defer self.hbLock.Unlock()
+	self.hbPushed = append(self.hbPushed, settings)
+}
+
+func (self *testLink) DestVersion() string {
+	panic("implement me")
+}
+
+func (self *testLink) LinkProtocol() string {
+	return "tls"
+}
+
+func (self *testLink) DialAddress() string {
+	panic("implement me")
+}
+
+func (self *testLink) LinkKey() xlink.LinkKey {
+	return xlink.LinkKey{}
+}
+
+func (self *testLink) CloseOnce(func()) {
+	panic("implement me")
+}
+
+func (self *testLink) IsClosed() bool {
+	return false
+}
+
+func (self *testLink) InspectLink() *inspect.LinkInspectDetail {
+	panic("implement me")
+}
+
+func (self *testLink) GetLinkConnState() *ctrl_pb.LinkConnState {
+	panic("implement me")
+}
+
+func (self *testLink) IsDialed() bool {
+	return false
+}
+
+func (self *testLink) Iteration() uint32 {
+	return 0
+}
+
+func (self *testLink) AreFaultsSent() bool {
+	panic("implement me")
+}
+
+func (self *testLink) DuplicatesRejected() uint32 {
+	panic("implement me")
+}
+
+func newTestLink(reg *linkRegistryImpl) *testLink {
+	linkId := idgen.MustNewUUIDString()
+	destId := idgen.MustNewUUIDString()
+	linkKey := reg.GetLinkKey("", "tls", destId, "")
+	return &testLink{
+		id:     linkId,
+		key:    linkKey,
+		destId: destId,
+	}
+}
+
+func newTestEnv() *testEnv {
+	closeNotify := make(chan struct{})
+
+	registryConfig := servermetrics.DefaultUsageRegistryConfig("test", closeNotify)
+	metricsRegistry := servermetrics.NewUsageRegistry(registryConfig)
+
+	testEnv := &testEnv{
+		metricsRegistry: metricsRegistry,
+		closeNotify:     closeNotify,
+		config:          &env.Config{},
+	}
+
+	testEnv.config.Ctrl.DefaultRequestTimeout = time.Second
+	testEnv.ctrls = env.NewNetworkControllers(testEnv, env.NewDefaultHeartbeatOptions())
+
+	pool, err := goroutines.NewPool(goroutines.PoolConfig{
+		QueueSize:      32,
+		MinWorkers:     0,
+		MaxWorkers:     2,
+		IdleTime:       10 * time.Second,
+		CloseNotify:    closeNotify,
+		PanicHandler:   func(err interface{}) {},
+		WorkerFunction: func(_ uint32, f func()) { f() },
+	})
+	if err != nil {
+		panic(err)
+	}
+	testEnv.dialerPool = pool
+	return testEnv
+}
+
+func Test_gcLinkMetrics(t *testing.T) {
+	routerEnv := newTestEnv()
+	defer close(routerEnv.closeNotify)
+
+	reg := NewLinkRegistry(routerEnv).(*linkRegistryImpl)
+	orphaned := reg.getOrphanedLinkMetrics()
+
+	req := require.New(t)
+	req.Equal(0, len(orphaned))
+
+	linkId := idgen.MustNewUUIDString()
+	registry := routerEnv.metricsRegistry
+
+	linkMetric := func(linkId, name string) string {
+		return "link." + linkId + "." + name
+	}
+
+	addLinkMetrics := func(linkId string) map[string]metrics.Metric {
+		result := map[string]metrics.Metric{}
+		addHist := func(name string) {
+			result[linkMetric(linkId, name)] = registry.Histogram(linkMetric(linkId, name))
+		}
+
+		addMeter := func(name string) {
+			result[linkMetric(linkId, name)] = registry.Meter(linkMetric(linkId, name))
+		}
+
+		addHist("latency")
+		addHist("queue_time")
+		addMeter("tx.bytesrate")
+		addMeter("tx.msgrate")
+		addHist("tx.msgsize")
+		addMeter("rx.bytesrate")
+		addMeter("rx.msgrate")
+		addHist("rx.msgsize")
+
+		metricId := "link.dropped_msgs:" + linkId
+		result[metricId] = registry.Meter(metricId)
+
+		return result
+	}
+
+	checkLinkMetrics := func(linkId string, m map[string]metrics.Metric, contains bool) {
+		checkMetric := func(name string) {
+			metricId := linkMetric(linkId, name)
+			if contains {
+				req.True(m[metricId] != nil, "missing metric %s", metricId)
+			} else {
+				req.False(m[metricId] != nil, "should not have metric %s", metricId)
+			}
+		}
+		checkPostFixMetric := func(name string) {
+			metricId := "link." + name + ":" + linkId
+			if contains {
+				req.True(m[metricId] != nil, "missing metric %s", metricId)
+			} else {
+				req.False(m[metricId] != nil, "should not have metric %s", metricId)
+			}
+		}
+		checkMetric("latency")
+		checkMetric("queue_time")
+		checkMetric("tx.bytesrate")
+		checkMetric("tx.msgrate")
+		checkMetric("tx.msgsize")
+		checkMetric("rx.bytesrate")
+		checkMetric("rx.msgrate")
+		checkMetric("rx.msgsize")
+		checkPostFixMetric("dropped_msgs")
+	}
+
+	checkLinkMetricsContains := func(linkId string, m map[string]metrics.Metric) {
+		checkLinkMetrics(linkId, m, true)
+	}
+
+	checkLinkMetricsDoesntHave := func(linkId string, m map[string]metrics.Metric) {
+		checkLinkMetrics(linkId, m, false)
+	}
+
+	getRegistryMetrics := func() map[string]metrics.Metric {
+		result := map[string]metrics.Metric{}
+		registry.EachMetric(func(name string, metric metrics.Metric) {
+			result[name] = metric
+		})
+		return result
+	}
+
+	l := addLinkMetrics(linkId)
+	registry.Histogram("unrelated.to.links.hist")
+	registry.Meter("unrelated.to.links.meter")
+
+	orphaned = reg.getOrphanedLinkMetrics()
+	req.Equal(len(l), len(orphaned))
+	checkLinkMetricsContains(linkId, orphaned)
+
+	orphaned = reg.gcLinkMetrics(nil)
+	req.Equal(len(l), len(orphaned))
+	checkLinkMetricsContains(linkId, orphaned)
+
+	orphaned = reg.gcLinkMetrics(orphaned)
+	req.Equal(0, len(orphaned))
+	checkLinkMetricsDoesntHave(linkId, getRegistryMetrics())
+
+	req.Equal(2, len(getRegistryMetrics()))
+
+	linkId2 := idgen.MustNewUUIDString()
+	link3 := newTestLink(reg)
+	link4 := newTestLink(reg)
+	linkId5 := idgen.MustNewUUIDString()
+
+	reg.linkByIdMap[link3.id] = link3
+	reg.linkMap[link3.Key()] = link4
+
+	dest := newLinkDest(link4.DestinationId())
+	reg.destinations[link4.DestinationId()] = dest
+	dest.linkMap[link4.key] = &linkState{
+		linkKey: link4.key,
+		linkId:  link4.id,
+		status:  StatusPending,
+		dest:    dest,
+	}
+
+	addLinkMetrics(linkId2)
+	addLinkMetrics(link3.id)
+	addLinkMetrics(link4.id)
+	addLinkMetrics(linkId5)
+
+	req.Equal(9*4+2, len(getRegistryMetrics()))
+
+	orphaned = reg.gcLinkMetrics(nil)
+	req.Equal(18, len(orphaned))
+	checkLinkMetricsContains(linkId2, orphaned)
+	checkLinkMetricsContains(linkId5, orphaned)
+	checkLinkMetricsDoesntHave(link3.id, orphaned)
+	checkLinkMetricsDoesntHave(link4.id, orphaned)
+
+	req.Equal(9*4+2, len(getRegistryMetrics()))
+
+	orphaned = reg.gcLinkMetrics(orphaned)
+	req.Equal(0, len(orphaned))
+	req.Equal(9*2+2, len(getRegistryMetrics()))
+
+	checkLinkMetricsContains(link3.id, getRegistryMetrics())
+	checkLinkMetricsContains(link4.id, getRegistryMetrics())
+	checkLinkMetricsDoesntHave(linkId2, getRegistryMetrics())
+	checkLinkMetricsDoesntHave(linkId5, getRegistryMetrics())
+}
+
+// stubDialer is a minimal xlink.Dialer for tests. Only the accessors the
+// link registry consults during match evaluation are needed.
+type stubDialer struct {
+	binding string
+	groups  []string
+}
+
+func (d *stubDialer) Dial(xlink.Dial) (xlink.Xlink, error) {
+	return nil, fmt.Errorf("stubDialer never actually dials")
+}
+func (d *stubDialer) GetGroups() []string { return d.groups }
+func (d *stubDialer) GetBinding() string  { return d.binding }
+
+// Return a non-nil backoff like the real transport dialer does; dialFailed
+// reads the backoff on every failed dial and would nil-panic otherwise.
+func (d *stubDialer) GetHealthyBackoffConfig() xlink.BackoffConfig   { return stubBackoff{} }
+func (d *stubDialer) GetUnhealthyBackoffConfig() xlink.BackoffConfig { return stubBackoff{} }
+func (d *stubDialer) AdoptBinding(xlink.Listener)                    {}
+
+// stubBackoff is a minimal xlink.BackoffConfig for tests, with sane retry
+// values so dialFailed's backoff math has something to work with.
+type stubBackoff struct{}
+
+func (stubBackoff) GetMinRetryInterval() time.Duration { return time.Second }
+func (stubBackoff) GetMaxRetryInterval() time.Duration { return 10 * time.Second }
+func (stubBackoff) GetRetryBackoffFactor() float64     { return 2 }
+
+// destLinkCountProbe is a synchronized event that snapshots the linkMap
+// count of a given destination by piggybacking on the registry's event
+// loop. Avoids races between the test reader and the run() goroutine.
+type destLinkCountProbe struct {
+	destId string
+	out    chan int
+}
+
+func (p destLinkCountProbe) Handle(reg *linkRegistryImpl) {
+	if d, ok := reg.destinations[p.destId]; ok {
+		p.out <- len(d.linkMap)
+		return
+	}
+	p.out <- 0
+}
+
+func destLinkCount(reg *linkRegistryImpl, destId string) int {
+	probe := destLinkCountProbe{destId: destId, out: make(chan int, 1)}
+	reg.queueEvent(probe)
+	select {
+	case n := <-probe.out:
+		return n
+	case <-time.After(2 * time.Second):
+		return -1
+	}
+}
+
+func Test_LinkRegistry_RescanForDialOpportunities(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+
+	// Peer destination advertises a listener in group "a". Local has no
+	// matching dialer yet, so the listener doesn't produce a linkState.
+	destId := "peer-router-1"
+	tenv.setDialers(nil)
+	reg.UpdateLinkDest("ctrl1", destId, "v0", true, []*ctrl_pb.Listener{
+		{Address: "tls:peer:6000", Protocol: "tls", Groups: []string{"a"}},
+	})
+
+	req.Eventually(func() bool {
+		return destLinkCount(reg, destId) == 0
+	}, 2*time.Second, 25*time.Millisecond, "no dialer → no linkState")
+
+	// Add a local dialer that matches group "a". Without the rescan,
+	// nothing notices — the peer's listener already arrived and won't
+	// re-trigger the match. Call RescanForDialOpportunities and assert a
+	// linkState is created.
+	tenv.setDialers([]xlink.Dialer{&stubDialer{binding: "transport", groups: []string{"a"}}})
+	reg.RescanForDialOpportunities()
+
+	req.Eventually(func() bool {
+		return destLinkCount(reg, destId) == 1
+	}, 2*time.Second, 25*time.Millisecond, "rescan should discover the now-possible match")
+}
+
+func Test_LinkRegistry_RescanIsNoopWhenNoMatches(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+
+	// Peer listener in group "a"; local dialer in group "b". Rescan
+	// shouldn't create a state because there's no group intersection.
+	destId := "peer-router-2"
+	tenv.setDialers([]xlink.Dialer{&stubDialer{binding: "transport", groups: []string{"b"}}})
+	reg.UpdateLinkDest("ctrl1", destId, "v0", true, []*ctrl_pb.Listener{
+		{Address: "tls:peer:6000", Protocol: "tls", Groups: []string{"a"}},
+	})
+
+	// Let the initial update settle. destLinkCount goes through the
+	// event-loop probe, so it both serializes the read and waits for
+	// the linkDestUpdate to land.
+	req.Eventually(func() bool {
+		return destLinkCount(reg, destId) >= 0
+	}, time.Second, 25*time.Millisecond)
+
+	reg.RescanForDialOpportunities()
+
+	// Probe again; the rescan probe ordered after the rescan event must
+	// observe no matches (groups didn't intersect).
+	req.Equal(0, destLinkCount(reg, destId), "rescan should not produce matches when groups don't intersect")
+}
+
+// flakySendChannel is a channel.Channel double whose sends fail a set number of times before succeeding. It
+// embeds the interface, so any method these tests do not exercise panics rather than returning a zero value.
+type flakySendChannel struct {
+	channel.Channel
+	failures    atomic.Int32
+	sends       atomic.Int32
+	closed      atomic.Bool
+	closeNotify chan struct{}
+	lastSent    atomic.Pointer[channel.Message]
+}
+
+func newFlakySendChannel(failures int) *flakySendChannel {
+	result := &flakySendChannel{closeNotify: make(chan struct{})}
+	result.failures.Store(int32(failures))
+	return result
+}
+
+func (self *flakySendChannel) Id() string     { return "ctrl1" }
+func (self *flakySendChannel) Label() string  { return "ctrl1" }
+func (self *flakySendChannel) IsClosed() bool { return self.closed.Load() }
+
+func (self *flakySendChannel) CloseNotify() <-chan struct{} { return self.closeNotify }
+
+func (self *flakySendChannel) Send(s channel.Sendable) error {
+	if self.sends.Add(1) <= self.failures.Load() {
+		return errors.New("timeout waiting for space in send queue")
+	}
+	// What the tx loop does once the message is actually written.
+	self.lastSent.Store(s.Msg())
+	s.SendListener().NotifyAfterWrite()
+	return nil
+}
+
+// newReconnectTestRegistry builds a registry with no links and no event loop. An empty link set is a case
+// worth covering rather than avoiding: the reconnect announcement is the only message that prunes, so a
+// router with nothing to report still has to send one to clear stale controller state. Tests drive the
+// loop's passes by hand.
+func newReconnectTestRegistry(t *testing.T) (*linkRegistryImpl, *testEnv) {
+	t.Helper()
+	routerEnv := newTestEnv()
+	t.Cleanup(func() { close(routerEnv.closeNotify) })
+	return &linkRegistryImpl{
+		env:              routerEnv,
+		ctrls:            routerEnv.ctrls,
+		destinations:     map[string]*linkDest{},
+		linkMap:          map[string]xlink.Xlink{},
+		events:           make(chan event, 16),
+		triggerNotifyC:   make(chan struct{}, 1),
+		ctrlSynchronizer: newCtrlSynchronizer(),
+		// Production's pacing is not this test's concern; the timeout has to stay reachable, though, since it
+		// is what distinguishes a discarded message from a delivered one.
+		fullRefreshSendTimeout: 20 * time.Millisecond,
+	}, routerEnv
+}
+
+// testCtrls is an env.NetworkControllers double exposing a fixed controller set.
+type testCtrls struct {
+	env.NetworkControllers
+	all map[string]env.NetworkController
+}
+
+func (self *testCtrls) GetAll() map[string]env.NetworkController { return self.all }
+
+// testCtrl is an env.NetworkController double over a test channel.
+type testCtrl struct {
+	env.NetworkController
+	ch           channel.Channel
+	connected    atomic.Bool
+	sinceContact time.Duration
+}
+
+func (self *testCtrl) IsConnected() bool                   { return self.connected.Load() }
+func (self *testCtrl) Channel() channel.Channel            { return self.ch }
+func (self *testCtrl) TimeSinceLastContact() time.Duration { return self.sinceContact }
+
+// withCtrl points the registry at a single connected controller reached over ch.
+func withCtrl(reg *linkRegistryImpl, ctrlId string, ch channel.Channel) *testCtrl {
+	ctrl := &testCtrl{ch: ch}
+	ctrl.connected.Store(true)
+	reg.ctrls = &testCtrls{all: map[string]env.NetworkController{ctrlId: ctrl}}
+	return ctrl
+}
+
+// tickRefresh runs one loop pass of the refresh sender and waits for the attempt it queued, if any, to finish.
+func tickRefresh(t *testing.T, reg *linkRegistryImpl, ctrlId string) {
+	t.Helper()
+	reg.notifyControllersOfRefresh()
+	require.Eventually(t, func() bool { return !reg.ctrlSynchronizer.isRefreshInFlight(ctrlId) }, time.Second, time.Millisecond)
+}
+
+// markRefreshed records a written refresh for ctrlId without sending one.
+func markRefreshed(t *testing.T, reg *linkRegistryImpl, ctrlId string) {
+	t.Helper()
+	gen, ok := reg.ctrlSynchronizer.beginRefresh(ctrlId)
+	require.True(t, ok)
+	require.True(t, reg.ctrlSynchronizer.markRefreshWritten(ctrlId, gen))
+}
+
+// Test_NotifyOfReconnect_RetriesUntilTheAnnouncementLands covers the retry. A router announces its full link
+// set once per controller reconnect and nothing re-asks, so an announcement lost to send-queue back-pressure
+// leaves that controller unable to route over the router's links, and unable to prune the ones it should have
+// dropped, until the next reconnect. Once written, the controller is synced and owes the listener set.
+func Test_NotifyOfReconnect_RetriesUntilTheAnnouncementLands(t *testing.T) {
+	reg, _ := newReconnectTestRegistry(t)
+	ch := newFlakySendChannel(2)
+	withCtrl(reg, "ctrl1", ch)
+
+	reg.NotifyOfReconnect(ch)
+	require.False(t, reg.ctrlSynchronizer.isSynced("ctrl1"))
+
+	for i := 0; i < 3; i++ {
+		tickRefresh(t, reg, "ctrl1")
+	}
+
+	require.Equal(t, int32(3), ch.sends.Load(), "the announcement should have been retried until it reached the wire")
+	require.True(t, reg.ctrlSynchronizer.isSynced("ctrl1"))
+	require.True(t, reg.ctrlSynchronizer.isListenersSendPending("ctrl1"))
+
+	tickRefresh(t, reg, "ctrl1")
+	require.Equal(t, int32(3), ch.sends.Load(), "a written announcement is not sent again")
+}
+
+// Test_NotifyOfReconnect_KeepsRetryingWhileTheDebtStands: the retry is not bounded by a count. A channel that
+// never drains is retried every pass, with the controller held unsynced, for as long as it is connected.
+func Test_NotifyOfReconnect_KeepsRetryingWhileTheDebtStands(t *testing.T) {
+	reg, _ := newReconnectTestRegistry(t)
+	ch := newFlakySendChannel(math.MaxInt32)
+	ctrl := withCtrl(reg, "ctrl1", ch)
+
+	reg.NotifyOfReconnect(ch)
+	for i := 0; i < 6; i++ {
+		tickRefresh(t, reg, "ctrl1")
+	}
+	require.Equal(t, int32(6), ch.sends.Load(), "the announcement should be retried on every pass")
+	require.False(t, reg.ctrlSynchronizer.isSynced("ctrl1"), "the controller stays unsynced until the announcement lands")
+
+	ctrl.connected.Store(false)
+	tickRefresh(t, reg, "ctrl1")
+	require.Equal(t, int32(6), ch.sends.Load(), "a disconnected controller is left owed rather than retried")
+	require.False(t, reg.ctrlSynchronizer.isSynced("ctrl1"))
+}
+
+// acceptThenDiscardChannel models what a real channel does to a message queued behind a backlog: the send is
+// accepted, and the message is dropped when its deadline expires before the queue drains. Nothing calls back,
+// because a plain send's listener ignores the error.
+type acceptThenDiscardChannel struct {
+	channel.Channel
+	sends       atomic.Int32
+	closeNotify chan struct{}
+}
+
+func (self *acceptThenDiscardChannel) Id() string                   { return "ctrl1" }
+func (self *acceptThenDiscardChannel) Label() string                { return "ctrl1" }
+func (self *acceptThenDiscardChannel) IsClosed() bool               { return false }
+func (self *acceptThenDiscardChannel) CloseNotify() <-chan struct{} { return self.closeNotify }
+func (self *acceptThenDiscardChannel) Send(channel.Sendable) error {
+	self.sends.Add(1)
+	return nil // queued, and never written
+}
+
+// Test_NotifyOfReconnect_TreatsADiscardedAnnouncementAsFailure is the guard on how the announcement is sent.
+// A plain Send returns once the message is queued, and the deadline stays live afterwards, so the tx loop can
+// drop it with nobody told: a plain send's listener ignores the error. Reporting that as success marks the
+// links announced and leaves the controller permanently without them.
+func Test_NotifyOfReconnect_TreatsADiscardedAnnouncementAsFailure(t *testing.T) {
+	reg, _ := newReconnectTestRegistry(t)
+	ch := &acceptThenDiscardChannel{closeNotify: make(chan struct{})}
+	withCtrl(reg, "ctrl1", ch)
+
+	reg.NotifyOfReconnect(ch)
+	for i := 0; i < 3; i++ {
+		tickRefresh(t, reg, "ctrl1")
+	}
+
+	require.Equal(t, int32(3), ch.sends.Load(),
+		"an announcement accepted into the queue but never written must count as a failure and be retried")
+	require.False(t, reg.ctrlSynchronizer.isSynced("ctrl1"))
+}
+
+// Test_NotifyOfReconnect_OneAnnouncementInFlightPerController: a pass does not queue a second announcement
+// for a controller whose previous one has not finished.
+func Test_NotifyOfReconnect_OneAnnouncementInFlightPerController(t *testing.T) {
+	reg, _ := newReconnectTestRegistry(t)
+	ch := newFlakySendChannel(0)
+	withCtrl(reg, "ctrl1", ch)
+
+	reg.NotifyOfReconnect(ch)
+	_, ok := reg.ctrlSynchronizer.beginRefresh("ctrl1") // an announcement is in flight
+	require.True(t, ok)
+
+	reg.notifyControllersOfRefresh()
+	require.Equal(t, int32(0), ch.sends.Load(), "no second announcement while one is in flight")
+
+	reg.ctrlSynchronizer.markRefreshFailed("ctrl1")
+	tickRefresh(t, reg, "ctrl1")
+	require.Equal(t, int32(1), ch.sends.Load())
+	require.True(t, reg.ctrlSynchronizer.isSynced("ctrl1"))
+}
+
+// Test_NotifyOfReconnect_ReconnectDuringAnnouncementLeavesItOwed: an announcement built before a further
+// reconnect describes a channel state since replaced, so landing it does not sync the controller; the next
+// pass announces again.
+func Test_NotifyOfReconnect_ReconnectDuringAnnouncementLeavesItOwed(t *testing.T) {
+	reg, _ := newReconnectTestRegistry(t)
+	ch := newFlakySendChannel(0)
+	withCtrl(reg, "ctrl1", ch)
+
+	reg.NotifyOfReconnect(ch)
+	gen, ok := reg.ctrlSynchronizer.beginRefresh("ctrl1")
+	require.True(t, ok)
+	reg.NotifyOfReconnect(ch) // reconnect while the announcement for gen is in flight
+
+	reg.sendFullRefresh("ctrl1", ch, gen)
+	require.Equal(t, int32(1), ch.sends.Load())
+	require.False(t, reg.ctrlSynchronizer.isSynced("ctrl1"), "the stale announcement does not satisfy the later reconnect")
+
+	tickRefresh(t, reg, "ctrl1")
+	require.Equal(t, int32(2), ch.sends.Load(), "one more announcement follows the later reconnect")
+	require.True(t, reg.ctrlSynchronizer.isSynced("ctrl1"))
+}
+
+// Test_sendNewLinks_HeldUntilTheReconnectAnnouncementIsWritten covers the gate. A new-link report that reaches
+// a controller ahead of the full refresh is pruned by it, and a fault that arrives ahead of it re-adds a link
+// the refresh omitted, so incremental reports to an unsynced controller stay pending rather than being sent
+// or marked done.
+func Test_sendNewLinks_HeldUntilTheReconnectAnnouncementIsWritten(t *testing.T) {
+	reg, _ := newReconnectTestRegistry(t)
+	ch := newFlakySendChannel(0)
+	withCtrl(reg, "ctrl1", ch)
+	link := &reportTestLink{id: "l1", destId: "peer"}
+	report := []stateAndLink{{state: &linkState{linkId: link.Id()}, link: link}}
+
+	reg.ctrlSynchronizer.markReconnected("ctrl1")
+	reg.sendNewLinks(report)
+	require.Equal(t, int32(0), ch.sends.Load(), "reports to an unsynced controller are held")
+	require.Empty(t, reg.events, "a held report is not marked as notified")
+
+	markRefreshed(t, reg, "ctrl1")
+	reg.sendNewLinks(report)
+	require.Equal(t, int32(1), ch.sends.Load(), "reports flow once the announcement is written")
+	require.Len(t, reg.events, 1, "a delivered report is marked as notified")
+}
+
+// Test_sendLinkFaults_HeldUntilTheReconnectAnnouncementIsWritten is the fault half of the gate.
+func Test_sendLinkFaults_HeldUntilTheReconnectAnnouncementIsWritten(t *testing.T) {
+	reg, _ := newReconnectTestRegistry(t)
+	ch := newFlakySendChannel(0)
+	withCtrl(reg, "ctrl1", ch)
+	faults := []stateAndFaults{{state: &linkState{}, faults: []linkFault{{linkId: "l1", iteration: 1}}}}
+
+	reg.ctrlSynchronizer.markReconnected("ctrl1")
+	reg.sendLinkFaults(faults)
+	require.Equal(t, int32(0), ch.sends.Load())
+	require.Empty(t, reg.events)
+
+	markRefreshed(t, reg, "ctrl1")
+	reg.sendLinkFaults(faults)
+	require.Equal(t, int32(1), ch.sends.Load())
+	require.Len(t, reg.events, 1)
+}
+
+// Test_linkReports_DisconnectedUnsyncedController covers a controller that owes a refresh but is not
+// connected. The sync gate applies only to connected controllers, so it keeps the handling it always had:
+// new-link reports skip it, since the refresh on reconnect covers them, and faults are held through a brief
+// outage and retired for it after a long one. Holding either for the whole outage would re-send them to the
+// healthy controllers on every tick.
+func Test_linkReports_DisconnectedUnsyncedController(t *testing.T) {
+	newReg := func(sinceContact time.Duration) (*linkRegistryImpl, *flakySendChannel) {
+		reg, _ := newReconnectTestRegistry(t)
+		ch := newFlakySendChannel(0)
+		ctrl := withCtrl(reg, "ctrl1", ch)
+		ctrl.connected.Store(false)
+		ctrl.sinceContact = sinceContact
+		reg.ctrlSynchronizer.markReconnected("ctrl1")
+		return reg, ch
+	}
+
+	t.Run("new link reports are retired", func(t *testing.T) {
+		reg, ch := newReg(time.Hour)
+		link := &reportTestLink{id: "l1", destId: "peer"}
+		reg.sendNewLinks([]stateAndLink{{state: &linkState{linkId: link.Id()}, link: link}})
+		require.Equal(t, int32(0), ch.sends.Load())
+		require.Len(t, reg.events, 1, "the report is marked notified")
+	})
+
+	t.Run("faults are held through a brief outage", func(t *testing.T) {
+		reg, ch := newReg(time.Second)
+		reg.sendLinkFaults([]stateAndFaults{{state: &linkState{}, faults: []linkFault{{linkId: "l1", iteration: 1}}}})
+		require.Equal(t, int32(0), ch.sends.Load())
+		require.Empty(t, reg.events)
+	})
+
+	t.Run("faults are retired after a long outage", func(t *testing.T) {
+		reg, ch := newReg(time.Hour)
+		reg.sendLinkFaults([]stateAndFaults{{state: &linkState{}, faults: []linkFault{{linkId: "l1", iteration: 1}}}})
+		require.Equal(t, int32(0), ch.sends.Load())
+		require.Len(t, reg.events, 1, "the fault is marked notified")
+	})
+}
+
+// Test_sendLinkListeners covers the listener publish: a controller owes the set after a reconnect and after a
+// change, a written set clears what it owes, a failed write leaves it owed, and a change made while a send is
+// being built is not cleared by that send. The loop pass only sends to synced controllers.
+func Test_sendLinkListeners(t *testing.T) {
+	t.Run("a reconnect leaves the set owed until the refresh is written and the set sent", func(t *testing.T) {
+		reg, _ := newReconnectTestRegistry(t)
+		ch := newFlakySendChannel(0)
+		withCtrl(reg, "ctrl1", ch)
+
+		reg.ctrlSynchronizer.markReconnected("ctrl1")
+		reg.notifyControllersOfLinkListeners()
+		require.Eventually(t, func() bool { return !reg.listenerNotifyInProgress.Load() }, time.Second, time.Millisecond)
+		require.Equal(t, int32(0), ch.sends.Load(), "listeners wait for the refresh")
+
+		markRefreshed(t, reg, "ctrl1")
+		reg.notifyControllersOfLinkListeners()
+		require.Eventually(t, func() bool { return !reg.ctrlSynchronizer.isListenersSendPending("ctrl1") }, time.Second, time.Millisecond)
+		require.Equal(t, int32(1), ch.sends.Load())
+	})
+
+	t.Run("the set is stamped with the config generation it was read with", func(t *testing.T) {
+		reg, routerEnv := newReconnectTestRegistry(t)
+		routerEnv.listenerGeneration.Store(7)
+		ch := newFlakySendChannel(0)
+		ctrl := withCtrl(reg, "ctrl1", ch)
+		reg.ctrlSynchronizer.markReconnected("ctrl1")
+		markRefreshed(t, reg, "ctrl1")
+
+		reg.sendLinkListeners(map[string]env.NetworkController{"ctrl1": ctrl})
+
+		msg := ch.lastSent.Load()
+		require.NotNil(t, msg)
+		sent := &ctrl_pb.Listeners{}
+		require.NoError(t, proto.Unmarshal(msg.Body, sent))
+		require.Equal(t, uint64(7), sent.Generation)
+	})
+
+	t.Run("a change makes the set owed again and a failed write leaves it owed", func(t *testing.T) {
+		reg, _ := newReconnectTestRegistry(t)
+		ch := newFlakySendChannel(1)
+		ctrl := withCtrl(reg, "ctrl1", ch)
+		reg.ctrlSynchronizer.markReconnected("ctrl1")
+		markRefreshed(t, reg, "ctrl1")
+		reg.ctrlSynchronizer.markListenersSent("ctrl1", reg.ctrlSynchronizer.currentListenersGen(), reg.ctrlSynchronizer.reconnectGen("ctrl1"))
+		require.False(t, reg.ctrlSynchronizer.isListenersSendPending("ctrl1"))
+
+		reg.LinkListenersChanged()
+		require.True(t, reg.ctrlSynchronizer.isListenersSendPending("ctrl1"))
+
+		reg.sendLinkListeners(map[string]env.NetworkController{"ctrl1": ctrl})
+		require.True(t, reg.ctrlSynchronizer.isListenersSendPending("ctrl1"), "a failed write leaves the set owed")
+
+		reg.sendLinkListeners(map[string]env.NetworkController{"ctrl1": ctrl})
+		require.False(t, reg.ctrlSynchronizer.isListenersSendPending("ctrl1"))
+	})
+
+	t.Run("a controller that reconnected since it was chosen is not sent to", func(t *testing.T) {
+		reg, _ := newReconnectTestRegistry(t)
+		ch := newFlakySendChannel(0)
+		ctrl := withCtrl(reg, "ctrl1", ch)
+		reg.ctrlSynchronizer.markReconnected("ctrl1")
+		markRefreshed(t, reg, "ctrl1")
+
+		reg.ctrlSynchronizer.markReconnected("ctrl1") // reconnect after the target was chosen
+		reg.sendLinkListeners(map[string]env.NetworkController{"ctrl1": ctrl})
+
+		require.Equal(t, int32(0), ch.sends.Load(), "an unsynced controller waits for its refresh")
+		require.True(t, reg.ctrlSynchronizer.isListenersSendPending("ctrl1"))
+	})
+
+	t.Run("a reconnect during the write leaves the new connection owed", func(t *testing.T) {
+		reg, _ := newReconnectTestRegistry(t)
+		ch := &reconnectOnSendChannel{flakySendChannel: newFlakySendChannel(0), reg: reg}
+		ctrl := withCtrl(reg, "ctrl1", ch)
+		reg.ctrlSynchronizer.markReconnected("ctrl1")
+		markRefreshed(t, reg, "ctrl1")
+
+		reg.sendLinkListeners(map[string]env.NetworkController{"ctrl1": ctrl})
+
+		require.Equal(t, int32(1), ch.sends.Load())
+		require.True(t, reg.ctrlSynchronizer.isListenersSendPending("ctrl1"), "the write reached the previous connection")
+	})
+
+	t.Run("a change during a send is not cleared by that send", func(t *testing.T) {
+		reg, _ := newReconnectTestRegistry(t)
+		gen := reg.ctrlSynchronizer.currentListenersGen()
+		reg.ctrlSynchronizer.markReconnected("ctrl1")
+
+		reg.LinkListenersChanged()
+		reg.ctrlSynchronizer.markListenersSent("ctrl1", gen, reg.ctrlSynchronizer.reconnectGen("ctrl1"))
+
+		require.True(t, reg.ctrlSynchronizer.isListenersSendPending("ctrl1"), "the send built before the change cannot satisfy it")
+	})
+}
+
+func Test_LinkRegistry_RescanDetachesRemovedDialerPairing(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+
+	// A matching dialer + listener produces a linkState.
+	destId := "peer-router-3"
+	tenv.setDialers([]xlink.Dialer{&stubDialer{binding: "transport", groups: []string{"a"}}})
+	reg.UpdateLinkDest("ctrl1", destId, "v0", true, []*ctrl_pb.Listener{
+		{Address: "tls:peer:6000", Protocol: "tls", Groups: []string{"a"}},
+	})
+	req.Eventually(func() bool {
+		return destLinkCount(reg, destId) == 1
+	}, 2*time.Second, 25*time.Millisecond, "matching dialer → one linkState")
+
+	// Removing the dialer and rescanning must detach the now-orphaned pairing so
+	// it can't later redial through the removed dialer.
+	tenv.setDialers(nil)
+	reg.RescanForDialOpportunities()
+
+	req.Equal(0, destLinkCount(reg, destId), "orphaned pairing detached after its dialer is removed")
+}
+
+func Test_ApplyListenerChanges_ClosesOrphansOnlyOnPeerUpdate(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+	// No local dialers, so any existing pairing is orphaned by ApplyListenerChanges.
+	tenv.setDialers(nil)
+
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+
+	newDestWithEstablishedLink := func() (*linkDest, *stubXlink) {
+		dest := newLinkDest("peer")
+		xl := &stubXlink{id: "l1"}
+		dest.linkMap["k"] = &linkState{
+			linkKey:  "k",
+			status:   StatusEstablished,
+			dest:     dest,
+			listener: &ctrl_pb.Listener{Address: "tls:peer:6000", Protocol: "tls", Groups: []string{"a"}},
+			link:     xl,
+		}
+		return dest, xl
+	}
+
+	// Local dialer rescan (closeOrphans=false): detach the orphaned pairing so
+	// it can't redial, but leave the established link open for the stale-link GC.
+	rescanDest, rescanXl := newDestWithEstablishedLink()
+	(&linkDestUpdate{id: "peer", healthy: true}).ApplyListenerChanges(reg, rescanDest, false, false)
+	req.NotContains(rescanDest.linkMap, "k", "orphan detached so it can't redial")
+	req.False(rescanXl.closed, "local rescan must not close the established link")
+
+	// Peer listener update (closeOrphans=true): detach and close, since the peer
+	// no longer advertises the listener.
+	peerDest, peerXl := newDestWithEstablishedLink()
+	(&linkDestUpdate{id: "peer", healthy: true}).ApplyListenerChanges(reg, peerDest, false, true)
+	req.NotContains(peerDest.linkMap, "k", "orphan detached")
+	req.True(peerXl.closed, "peer update closes the vanished listener's link")
+}
+
+// recordingDialer records whether Dial was invoked.
+type recordingDialer struct {
+	stubDialer
+	dialed bool
+}
+
+func (d *recordingDialer) Dial(xlink.Dial) (xlink.Xlink, error) {
+	d.dialed = true
+	return nil, fmt.Errorf("recordingDialer should not be dialed")
+}
+
+// newPassiveRegistry builds a linkRegistryImpl without starting its run loop, so
+// a test can drive queue/event methods directly without racing the loop.
+func newPassiveRegistry(tenv *testEnv) *linkRegistryImpl {
+	return &linkRegistryImpl{
+		linkMap:        map[string]xlink.Xlink{},
+		linkByIdMap:    map[string]xlink.Xlink{},
+		ctrls:          tenv.GetNetworkControllers(),
+		events:         make(chan event, 16),
+		env:            tenv,
+		destinations:   map[string]*linkDest{},
+		linkStateQueue: &linkStateHeap{},
+		triggerNotifyC: make(chan struct{}, 1),
+	}
+}
+
+func Test_evaluateLinkStateQueue_SkipsDetachedState(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := newPassiveRegistry(tenv)
+	dest := newLinkDest("peer")
+	reg.destinations["peer"] = dest
+
+	removed := &recordingDialer{}
+	detached := &linkState{
+		linkKey:      "detached",
+		status:       StatusPending,
+		dest:         dest,
+		dialer:       removed,
+		listener:     &ctrl_pb.Listener{Address: "tls:peer:6000", Protocol: "tls"},
+		nextDial:     time.Now().Add(-time.Second), // due
+		allowedDials: -1,
+	}
+	// Queued but not the live linkMap entry for its key: simulates a state a
+	// rescan detached (deleted) while a retry was still queued.
+	heap.Push(reg.linkStateQueue, detached)
+
+	reg.evaluateLinkStateQueue()
+
+	req.False(removed.dialed, "detached queued state must not dial through its removed dialer")
+	req.Equal(StatusPending, detached.status, "detached queued state should be dropped, not evaluated")
+}
+
+func Test_updateLinkStatusForLink_ReportsFaultWhenStateMissing(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := newPassiveRegistry(tenv)
+	// stubXlink.DestinationId() returns "", so key the dest to match; the link's
+	// key is absent from linkMap, modeling a detached-then-closed preserved link.
+	dest := newLinkDest("")
+	reg.destinations[""] = dest
+
+	link := &stubXlink{id: "l1", dialed: true}
+	handler := &updateLinkStatusForLink{link: link, status: StatusLinkFailed}
+
+	// Must not panic and must not resurrect a state; the fault is reported
+	// directly (best-effort) since no state remains to carry it.
+	req.NotPanics(func() { handler.Handle(reg) })
+	req.Empty(dest.linkMap, "no state should be created for a missing-state link close")
+}
+
+func Test_LinkRegistry_GetDestinationListeners_OmitsUnhealthyDestinations(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+
+	destId := "peer-router-1"
+	reg.UpdateLinkDest("ctrl1", destId, "v0", true, []*ctrl_pb.Listener{
+		{Address: "tls:peer:6000", Protocol: "tls", Groups: []string{"a"}},
+	})
+
+	req.Eventually(func() bool {
+		snapshot, ok := reg.GetDestinationListeners()
+		return ok && len(snapshot[destId]) == 1
+	}, 2*time.Second, 25*time.Millisecond, "healthy destination should be in the snapshot")
+
+	// PeerState_Unhealthy carries no listeners, so the cache empties. It has to
+	// drop out entirely rather than appear with an empty set.
+	reg.UpdateLinkDest("ctrl1", destId, "v0", false, nil)
+
+	req.Eventually(func() bool {
+		snapshot, ok := reg.GetDestinationListeners()
+		if !ok {
+			return false
+		}
+		_, present := snapshot[destId]
+		return !present
+	}, 2*time.Second, 25*time.Millisecond, "unhealthy destination should drop out of the snapshot")
+}
+
+func Test_LinkRegistry_ReconcilesHeartbeatsOnRegistration(t *testing.T) {
+	// A link samples its heartbeat settings while binding and only reaches the
+	// registry afterwards. A change pushed in that window iterates the registry
+	// and cannot see it, so registration has to reconcile or the link runs the
+	// previous generation forever while reading the current timeout.
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+
+	link := &testLink{id: "l1", key: "k1", destId: "dest1"}
+	existing, applied := reg.DialSucceeded(link)
+	req.Nil(existing)
+	req.True(applied)
+
+	pushes := link.heartbeatPushes()
+	req.Len(pushes, 1, "registration must push the current generation")
+	req.Equal(tenv.GetHeartbeatSettings(), pushes[0])
+}
+
+// reportTestLink is an xlink.Xlink double carrying only what a new-link report reads.
+type reportTestLink struct {
+	xlink.Xlink
+	id     string
+	destId string
+}
+
+func (self *reportTestLink) Id() string                               { return self.id }
+func (self *reportTestLink) DestinationId() string                    { return self.destId }
+func (self *reportTestLink) LinkProtocol() string                     { return "tls" }
+func (self *reportTestLink) DialAddress() string                      { return "tls:peer:6000" }
+func (self *reportTestLink) Iteration() uint32                        { return 1 }
+func (self *reportTestLink) IsDialed() bool                           { return true }
+func (self *reportTestLink) GetLinkConnState() *ctrl_pb.LinkConnState { return nil }
+
+// reconnectOnSendChannel records a reconnect of ctrl1 as each write completes, modeling a reconnect that lands
+// between a write and its completion being recorded.
+type reconnectOnSendChannel struct {
+	*flakySendChannel
+	reg *linkRegistryImpl
+}
+
+func (self *reconnectOnSendChannel) Send(s channel.Sendable) error {
+	self.reg.ctrlSynchronizer.markReconnected("ctrl1")
+	return self.flakySendChannel.Send(s)
+}
+
+// Test_LinkRegistry_UnaccountedDialedLinkIsClosed: a dial that completes after its destination has been
+// removed cannot be recorded. Only warning left the link up and unreported, while the far end kept it and
+// used its id to refuse the dialer's later attempts for the same pair.
+func Test_LinkRegistry_UnaccountedDialedLinkIsClosed(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+
+	link := &stubXlink{id: "orphan", dialed: true, destId: "removed-dest"}
+	(&updateLinkStatusForLink{link: link, status: StatusEstablished}).Handle(reg)
+
+	req.True(link.IsClosed(), "a dialed link with no destination to belong to must be closed, not just logged")
+}
+
+// Test_LinkRegistry_UnaccountedAcceptedLinkIsLeftOpen: the listener side keeps no state for a link it
+// accepted, so absence there is normal and says nothing about whether the link is wanted.
+func Test_LinkRegistry_UnaccountedAcceptedLinkIsLeftOpen(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+
+	link := &stubXlink{id: "accepted", dialed: false, destId: "no-state-here"}
+	(&updateLinkStatusForLink{link: link, status: StatusEstablished}).Handle(reg)
+
+	req.False(link.IsClosed(), "an accepted link must not be closed for having no dial state")
+}
+
+// Test_LinkRegistry_RemovedDestIsNotDialed: removing a destination leaves its linkMap intact, so a state
+// still sitting in the dial queue looked live and got dialed anyway. That dial reaches whoever now answers
+// the address, and its result has no state to be recorded against, which is how the orphan above is made.
+func Test_LinkRegistry_RemovedDestIsNotDialed(t *testing.T) {
+	req := require.New(t)
+	tenv := newTestEnv()
+	defer close(tenv.closeNotify)
+
+	tenv.setDialers([]xlink.Dialer{&stubDialer{binding: "transport", groups: []string{"default"}}})
+	reg := NewLinkRegistry(tenv).(*linkRegistryImpl)
+	destId := "doomed-dest"
+
+	reg.UpdateLinkDest("ctrl1", destId, "v0", true, []*ctrl_pb.Listener{
+		{Address: "tls:peer:6000", Protocol: "tls", Groups: []string{"default"}, LocalBinding: "default"},
+	})
+	req.Eventually(func() bool { return destLinkCount(reg, destId) == 1 }, 2*time.Second, 25*time.Millisecond)
+
+	stateC := make(chan *linkState, 1)
+	reg.queueEvent(funcEvent(func(r *linkRegistryImpl) {
+		for _, state := range r.destinations[destId].linkMap {
+			stateC <- state
+			return
+		}
+		stateC <- nil
+	}))
+	state := <-stateC
+	req.NotNil(state)
+
+	reg.RemoveLinkDest(destId)
+
+	// Queue it as the only due entry: scheduled to dial, with its destination removed out from under it.
+	statusC := make(chan linkStatus, 1)
+	reg.queueEvent(funcEvent(func(r *linkRegistryImpl) {
+		state.dialActive.Store(false)
+		state.nextDial = time.Now().Add(-time.Minute)
+		*r.linkStateQueue = linkStateHeap{}
+		heap.Push(r.linkStateQueue, state)
+		r.evaluateLinkStateQueue()
+		statusC <- state.status
+	}))
+
+	req.Equal(StatusDestRemoved, <-statusC, "a removed destination's link state must be left alone, not dialed")
+}
+
+// funcEvent runs an arbitrary function on the registry's event loop, so a test can read or poke registry
+// state without racing the loop.
+type funcEvent func(*linkRegistryImpl)
+
+func (self funcEvent) Handle(registry *linkRegistryImpl) { self(registry) }

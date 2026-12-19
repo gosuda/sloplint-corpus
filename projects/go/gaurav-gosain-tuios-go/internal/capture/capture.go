@@ -1,0 +1,385 @@
+// Package capture is the glue between a screenshot request and the shot
+// renderer: it turns the [screenshot] config section, a theme id and a glyph
+// set id into the concrete palette and frame that shot.Render wants, and it
+// names and writes the file.
+//
+// It sits outside tuios.dev/shot on purpose. shot is a library: it knows cells,
+// colours and geometry and nothing about tuios. This package knows tuios and
+// nothing about rasterisation, so the daemon and the client can both ask for
+// the same picture without either of them re-deriving a default.
+package capture
+
+import (
+	"errors"
+	"fmt"
+	"image/color"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/Gaurav-Gosain/tuios/internal/atomicfile"
+	"github.com/Gaurav-Gosain/tuios/internal/chromekit"
+	"github.com/Gaurav-Gosain/tuios/internal/config"
+	"github.com/Gaurav-Gosain/tuios/internal/errfmt"
+	"github.com/Gaurav-Gosain/tuios/internal/theme"
+	"tuios.dev/shot"
+)
+
+// Settings is one resolved screenshot request: the config section with any
+// per-call overrides already applied, so nothing downstream has to know which
+// value came from where.
+type Settings struct {
+	Format shot.Format
+	// ThemeID is the palette to render in. Empty means no theme is set and
+	// the render falls back to the xterm guess, which Warnings names.
+	ThemeID string
+	// GlyphSetID supplies the window control marks for controls = glyphs.
+	GlyphSetID string
+	// Frame, Background, Controls, Title carry the config spellings straight
+	// through to shot.BuildFrame.
+	Frame      string
+	Background string
+	Controls   string
+	Title      string
+	Padding    int
+	Radius     int
+	Shadow     bool
+	FontFamily string
+	FontFile   string
+	// HostFontFamily and HostBoldFamily are what the terminal answered when
+	// asked which font it draws with. They are PostScript names, they are only
+	// ever set by a client with a host to ask, and they are what makes a
+	// default capture come out with the user's own icons in it.
+	HostFontFamily string
+	HostBoldFamily string
+	// HostCellW and HostCellH are one cell of the host terminal, in pixels, as
+	// the host itself answered. They are the shape the picture has to come out
+	// in: a capture is a picture of a terminal, and a terminal's cell is not
+	// the font's line box. Only a client with a host to ask sets them.
+	HostCellW, HostCellH int
+	Scale                int
+	Cursor               bool
+	// PaneBackground is the background the session paints behind pane
+	// content, after the precedence between appearance.pane_background and
+	// appearance.background (config.ResolveBackground): off, theme, or a
+	// #RRGGBB literal. See WithPaneBackground.
+	PaneBackground string
+	// Directory is where a generated filename lands.
+	Directory string
+}
+
+// SettingsFrom resolves the config section into a request, before overrides.
+func SettingsFrom(c config.ScreenshotConfig, themeID, glyphSetID string) Settings {
+	format, ok := shot.ParseFormat(c.EffectiveFormat())
+	if !ok {
+		format = shot.FormatPNG
+	}
+	return Settings{
+		Format:     format,
+		ThemeID:    themeID,
+		GlyphSetID: glyphSetID,
+		Frame:      orDefault(c.Frame, config.ScreenshotDefaultFrame),
+		Background: orDefault(c.Background, config.ScreenshotDefaultBackground),
+		Controls:   orDefault(c.Controls, config.ScreenshotDefaultControls),
+		Title:      orDefault(c.TitleFormat, config.ScreenshotDefaultTitleFormat),
+		Padding:    c.PaddingPx(),
+		Radius:     c.RadiusPx(),
+		Shadow:     c.ShadowEnabled(),
+		FontFamily: orDefault(c.FontFamily, config.ScreenshotDefaultFontFamily),
+		FontFile:   c.FontFile,
+		Scale:      c.ScaleFactor(),
+		Cursor:     c.Cursor,
+		Directory:  c.ResolveDirectory(),
+	}
+}
+
+func orDefault(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
+// XTermNotice is the one line a render carries when no theme is set. tuios can
+// never read the host terminal's palette, so basic and indexed colours in an
+// unthemed session are a guess; this says which guess, once, instead of
+// letting the picture pass for the host's own colours.
+const XTermNotice = "No theme is set. Basic colors use the xterm defaults."
+
+// Palette resolves the session's theme into concrete colours for the renderer.
+//
+// It takes a theme id rather than reading the process theme because the daemon
+// is a caller: the daemon never selects a tint of its own, so its idea of the
+// "current" theme answers for nobody. warn is empty when a theme resolved and
+// carries XTermNotice when the render fell back to the guess.
+func Palette(themeID string) (p *shot.Palette, warn string) {
+	ansiPalette, fg, bg, _, ok := theme.Colors(themeID)
+	if !ok {
+		return shot.XTermPalette(), XTermNotice
+	}
+	fallback := shot.XTermPalette()
+	out := &shot.Palette{FG: toShot(fg, fallback.FG), BG: toShot(bg, fallback.BG)}
+	for i, c := range ansiPalette {
+		out.ANSI[i] = toShot(c, fallback.ANSI[i])
+	}
+	return out, ""
+}
+
+// WithPaneBackground returns the palette a capture of one pane is drawn in
+// when appearance.pane_background paints a ground behind it, so the picture
+// shows the pane as tuios draws it.
+//
+// A capture already draws a cell with no background of its own in the
+// palette's background, since it has no terminal behind it to show through.
+// For off and for theme that is already right: the palette is the theme's,
+// and with no theme there is no theme background to paint. Only a colour
+// literal changes anything. It becomes the background, and when a theme is set
+// the theme's foreground is lifted until it reads on it, which is the same
+// foreground the live pane gives text left in the default colour.
+//
+// The palette passed in is not modified.
+func WithPaneBackground(p *shot.Palette, setting, themeID string) *shot.Palette {
+	if p == nil || setting == config.BackgroundOff || setting == config.BackgroundTheme {
+		return p
+	}
+	c := theme.ConfigColor(setting)
+	if c == nil || chromekit.IsNoColor(c) {
+		return p
+	}
+	r, g, b, _ := c.RGBA()
+	bg := shot.RGB(uint8(r>>8), uint8(g>>8), uint8(b>>8))
+	out := *p
+	out.BG = bg
+	if themeID != "" {
+		fg := theme.ReadableAt(p.FG, bg, theme.ContrastFloor)
+		out.FG = toShot(fg, p.FG)
+	}
+	return &out
+}
+
+func toShot(c color.Color, def shot.Color) shot.Color {
+	if c == nil {
+		return def
+	}
+	switch c.(type) {
+	case ansi.BasicColor, ansi.IndexedColor:
+		return def
+	}
+	r, g, b, a := c.RGBA()
+	if a == 0 {
+		return def
+	}
+	return shot.RGB(uint8(r>>8), uint8(g>>8), uint8(b>>8))
+}
+
+// Frame builds the resolved dressing for a render of g. plain forces the bare
+// card with no title bar, which is what a region or full-screen capture gets:
+// it is not a window, so a window title bar would be a claim about it that is
+// not true.
+//
+// g is read for the glyphs the resolved font lacks, and Frame adds a fallback
+// face for each one that fontconfig can name. A nil g skips that.
+func Frame(s Settings, p *shot.Palette, g *shot.Grid, plain bool) (*shot.Frame, []string) {
+	var warnings []string
+	spec := shot.FrameSpec{
+		Frame:      s.Frame,
+		Background: s.Background,
+		Padding:    s.Padding,
+		Radius:     s.Radius,
+		Shadow:     s.Shadow,
+		Controls:   s.Controls,
+		Title:      s.Title,
+		FontFamily: s.FontFamily,
+		Scale:      s.Scale,
+	}
+	if plain && spec.Frame == "window" {
+		spec.Frame = "plain"
+	}
+	regular, bold, fontWarn := resolveFontFiles(s)
+	warnings = append(warnings, fontWarn...)
+	spec.Font, spec.BoldFont = regular, bold
+	spec.EmbedFont = s.FontFile != "" && len(regular.Data) > 0
+	in := shot.FrameInputs{Palette: p, Accents: accentsOf(p)}
+	if s.HostCellW > 0 && s.HostCellH > 0 {
+		in.CellAspect = float64(s.HostCellW) / float64(s.HostCellH)
+	}
+	if set := theme.ResolveGlyphSet(s.GlyphSetID); set != nil {
+		in.Close, in.Minimize, in.Maximize = set.Close, set.Minimize, set.Maximize
+	}
+	if spec.Controls == "glyphs" && in.Close == "" && in.Minimize == "" && in.Maximize == "" {
+		warnings = append(warnings, "The glyph set has no window marks. The macOS lights were drawn.")
+		spec.Controls = "auto"
+	}
+	frame := shot.BuildFrame(spec, in)
+	fillFallbacks(g, frame)
+	return frame, warnings
+}
+
+// FontFallbackNotice is the one line a capture carries when it was drawn in the
+// built-in face and the content needed more than that face has. It names the
+// cure rather than the symptom, because "some glyphs are missing" is a thing
+// the user can already see.
+const FontFallbackNotice = "Icons need your terminal font. Set screenshot.font_family."
+
+func resolveFontFiles(s Settings) (regular, bold shot.Font, warnings []string) {
+	if s.FontFile != "" {
+		data, err := readFontFile(s.FontFile)
+		if err == nil {
+			return shot.Font{Data: data}, shot.Font{}, nil
+		}
+		warnings = append(warnings, "The font file could not be read. Another font was used.")
+	}
+	if face, ok := FontByPostScriptName(s.HostFontFamily); ok {
+		if data, err := readFontFile(face.File); err == nil {
+			boldFace, boldOK := FontByPostScriptName(s.HostBoldFamily)
+			if boldOK && (boldFace.File != face.File || boldFace.Index != face.Index) {
+				bold = readFontBytes(boldFace)
+			}
+			return shot.Font{Data: data, Index: face.Index}, bold, warnings
+		}
+	}
+	if face, ok := FontByFamily(s.FontFamily); ok {
+		if data, err := readFontFile(face.File); err == nil {
+			if boldFace, boldOK := BoldFontByFamily(s.FontFamily, face); boldOK {
+				bold = readFontBytes(boldFace)
+			}
+			return shot.Font{Data: data, Index: face.Index}, bold, warnings
+		}
+	}
+	return shot.Font{}, shot.Font{}, warnings
+}
+
+func readFontBytes(face FontFace) shot.Font {
+	data, err := readFontFile(face.File)
+	if err != nil {
+		return shot.Font{}
+	}
+	return shot.Font{Data: data, Index: face.Index}
+}
+
+func accentsOf(p *shot.Palette) []shot.Color {
+	return []shot.Color{p.ANSI[4], p.ANSI[5]}
+}
+
+// FileName is the generated name for a capture: a sortable timestamp plus the
+// format's extension. label is the window or region name, cleaned to something
+// a filesystem accepts, and is left out when it cleans away to nothing.
+func FileName(label string, format shot.Format, now time.Time) string {
+	stamp := now.Format("2006-01-02-150405")
+	label = cleanLabel(label)
+	if label == "" {
+		return "tuios-" + stamp + "." + format.Ext()
+	}
+	return "tuios-" + label + "-" + stamp + "." + format.Ext()
+}
+
+func cleanLabel(s string) string {
+	var b strings.Builder
+	lastDash := true
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+			lastDash = false
+		case r >= 'A' && r <= 'Z':
+			b.WriteRune(r - 'A' + 'a')
+			lastDash = false
+		case !lastDash && b.Len() > 0:
+			b.WriteByte('-')
+			lastDash = true
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// Save writes bytes to path, creating the parent directory. An empty path is
+// an error rather than a guess: every caller resolves one first.
+//
+// The bytes go to a hidden temporary file in the same directory, which is then
+// renamed onto path. A reader (a file manager, a watcher, the preview, a test)
+// that sees path appear therefore sees the whole capture: os.WriteFile creates
+// the file empty and fills it after, and anything that opened it in between
+// read nothing. A capture that fails part way leaves no half-written file.
+func Save(path string, data []byte) error {
+	if path == "" {
+		return errfmt.Errorf("no output path")
+	}
+	defer func() { _ = os.Remove(claimPath(path)) }()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return errfmt.Errorf("could not create %s: %w", dir, err)
+	}
+	if err := atomicfile.Write(path, data, 0o600, false); err != nil {
+		return errfmt.Errorf("could not write %s: %w", path, err)
+	}
+	return nil
+}
+
+// ResolvePath turns an optional explicit path and the configured directory
+// into the file to write. A relative --out is relative to the process's own
+// working directory, which is what a person at a shell means by it; an empty
+// one lands a generated name in the configured directory.
+//
+// A generated name never lands on a file that already exists. The stamp in it
+// has one-second resolution, and a person taking captures to compare them takes
+// them faster than that, so without this the second capture of a second deleted
+// the first with nothing said. An explicit --out is left exactly as given: that
+// path is the caller's instruction, not a suggestion.
+func ResolvePath(out, dir, label string, format shot.Format, now time.Time) (string, error) {
+	if out != "" {
+		abs, err := filepath.Abs(out)
+		if err != nil {
+			return "", errfmt.Errorf("could not resolve %s: %w", out, err)
+		}
+		return abs, nil
+	}
+	if dir == "" {
+		dir = config.ScreenshotConfig{}.ResolveDirectory()
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", errfmt.Errorf("could not create %s: %w", dir, err)
+	}
+	return freeName(dir, FileName(label, format, now)), nil
+}
+
+const freeNameLimit = 1000
+
+func freeName(dir, name string) string {
+	path := filepath.Join(dir, name)
+	if claimName(path) {
+		return path
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for n := 2; n < freeNameLimit; n++ {
+		candidate := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, n, ext))
+		if claimName(candidate) {
+			return candidate
+		}
+	}
+	return path
+}
+
+func claimPath(path string) string {
+	return filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".claim")
+}
+
+func claimName(path string) bool {
+	f, err := os.OpenFile(claimPath(path), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		_ = os.Remove(claimPath(path))
+		return false
+	}
+	return true
+}

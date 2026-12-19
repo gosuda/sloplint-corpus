@@ -1,0 +1,1602 @@
+package proxy_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"weave-os/router/internal/auth"
+	"weave-os/router/internal/credentials"
+	"weave-os/router/internal/dispatch"
+	"weave-os/router/internal/flags"
+	"weave-os/router/internal/providers"
+	"weave-os/router/internal/proxy"
+	"weave-os/router/internal/requestcontext"
+	"weave-os/router/internal/router"
+	"weave-os/router/internal/router/hmm"
+	"weave-os/router/internal/router/policy"
+	"weave-os/router/internal/router/sessionpin"
+	"weave-os/router/internal/translate"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+type fakeRouter struct {
+	decision    router.Decision
+	err         error
+	capturedReq *router.Request
+	routeCalls  int
+}
+
+type fakePreviewRouter struct {
+	previewResult policy.PreviewResult
+	previewReq    *router.Request
+	previewCalls  int
+	routeCalls    int
+}
+
+func (f *fakePreviewRouter) Route(context.Context, router.Request) (router.Decision, error) {
+	f.routeCalls++
+	return router.Decision{}, errors.New("serving route must not run during preview")
+}
+
+func (f *fakePreviewRouter) PreviewRoute(_ context.Context, req router.Request) (policy.PreviewResult, error) {
+	f.previewCalls++
+	f.previewReq = &req
+	return f.previewResult, nil
+}
+
+func (f *fakeRouter) Route(ctx context.Context, req router.Request) (router.Decision, error) {
+	f.capturedReq = &req
+	f.routeCalls++
+	return f.decision, f.err
+}
+
+type fakeProvider struct {
+	proxyBodies    [][]byte
+	proxyEndpoints []providers.Endpoint
+	proxyHeaders   []http.Header
+	proxyResponse  func(w http.ResponseWriter)
+	proxyErr       error
+	// proxyCreds records the resolved credential per dispatch; nil means
+	// deployment-key fallback (no credential set).
+	proxyCreds []*requestcontext.Credentials
+	// passthroughCreds records the resolved credential per Passthrough call.
+	passthroughCreds []*requestcontext.Credentials
+	// passthroughResponse, when set, drives Passthrough's response and error.
+	passthroughResponse func(ctx context.Context, w http.ResponseWriter) error
+	// proxyErrByEndpoint overrides proxyErr for one upstream endpoint, modelling
+	// an endpoint that serves chat/completions but no Responses API.
+	proxyErrByEndpoint map[providers.Endpoint]error
+}
+
+func (*fakeProvider) SupportsSubscriptions() bool { return true }
+
+func (f *fakeProvider) Proxy(ctx context.Context, decision router.Decision, prep providers.PreparedRequest, w http.ResponseWriter, r *http.Request) error {
+	saved := make([]byte, len(prep.Body))
+	copy(saved, prep.Body)
+	f.proxyBodies = append(f.proxyBodies, saved)
+	f.proxyEndpoints = append(f.proxyEndpoints, prep.Endpoint)
+	f.proxyHeaders = append(f.proxyHeaders, prep.Headers.Clone())
+	f.proxyCreds = append(f.proxyCreds, credentials.CredentialsFromContext(ctx))
+	if err, ok := f.proxyErrByEndpoint[prep.Endpoint]; ok {
+		return err
+	}
+	if f.proxyResponse != nil {
+		f.proxyResponse(w)
+	}
+	return f.proxyErr
+}
+
+func TestService_PreviewAnthropicRouteBuildsServingCandidateContextWithoutDispatch(t *testing.T) {
+	anthropicProvider := &fakeProvider{}
+	openAIProvider := &fakeProvider{}
+	previewer := &fakePreviewRouter{previewResult: policy.PreviewResult{
+		SchemaVersion:     policy.SchemaVersionV1,
+		EligibleRosterIDs: []string{"anthropic/claude-opus-4-8", "openai/gpt-5.5"},
+	}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(&fakeRouter{}, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderAnthropic: anthropicProvider,
+		providers.ProviderOpenAI:    openAIProvider,
+	}), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts()).
+		WithPolicyStrategy(policy.StrategySpec{Strategy: router.StrategyHMM, Router: previewer}).
+		WithDeploymentKeyedProviders(map[string]struct{}{
+			providers.ProviderAnthropic: {},
+			providers.ProviderOpenAI:    {},
+		})
+
+	ctx := router.WithStrategy(context.Background(), router.StrategyHMM)
+	ctx = context.WithValue(ctx, requestcontext.ExternalIDContextKey{}, "org-1")
+	ctx = context.WithValue(ctx, requestcontext.InstallationIDContextKey{}, "1791da5d-d0db-494c-8574-859a4cb20d97")
+	ctx = context.WithValue(ctx, requestcontext.InstallationExcludedModelsContextKey{}, []string{"gpt-5.5-mini"})
+	ctx = context.WithValue(ctx, requestcontext.InstallationPreferredModelsContextKey{}, []string{"claude-opus-4-8"})
+	body := []byte(`{"model":"claude-opus-4-8[1m]","messages":[{"role":"user","content":"inspect this repository"}],"max_tokens":4096,"tools":[{"name":"Read","description":"read a file","input_schema":{"type":"object"}}]}`)
+
+	result, err := svc.PreviewAnthropicRoute(ctx, body, http.Header{})
+
+	require.NoError(t, err)
+	assert.Equal(t, previewer.previewResult, result)
+	assert.Equal(t, 1, previewer.previewCalls)
+	assert.Zero(t, previewer.routeCalls)
+	require.NotNil(t, previewer.previewReq)
+	assert.Equal(t, "claude-opus-4-8", previewer.previewReq.RequestedModel)
+	assert.Equal(t, "org-1", previewer.previewReq.OrganizationID)
+	assert.Equal(t, "1791da5d-d0db-494c-8574-859a4cb20d97", previewer.previewReq.InstallationID)
+	assert.True(t, previewer.previewReq.HasTools)
+	assert.Equal(t, []string{"Read"}, previewer.previewReq.AvailableTools)
+	assert.Contains(t, previewer.previewReq.EnabledProviders, providers.ProviderAnthropic)
+	assert.Contains(t, previewer.previewReq.EnabledProviders, providers.ProviderOpenAI)
+	assert.Contains(t, previewer.previewReq.Candidates.ExcludedModels, "gpt-5.5-mini")
+	assert.NotContains(t, previewer.previewReq.Candidates.ExcludedModels, "gpt-5.4-nano",
+		"a normal non-Codex preview must retain infrastructure OpenAI candidates")
+	assert.Equal(t, []string{"claude-opus-4-8"}, previewer.previewReq.PreferredModels)
+	assert.False(t, previewer.previewReq.TrainingAllowed)
+	assert.Empty(t, anthropicProvider.proxyBodies)
+	assert.Empty(t, openAIProvider.proxyBodies)
+}
+
+func TestService_PreviewAnthropicRouteExcludesInfrastructureModelsForOAuthOnlyCodex(t *testing.T) {
+	previewer := &fakePreviewRouter{previewResult: policy.PreviewResult{
+		SchemaVersion: policy.SchemaVersionV1,
+	}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(&fakeRouter{}, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderOpenAI: &fakeProvider{},
+	}), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts()).
+		WithByokOnly(true).
+		WithPolicyStrategy(policy.StrategySpec{Strategy: router.StrategyHMM, Router: previewer})
+
+	ctx := router.WithStrategy(context.Background(), router.StrategyHMM)
+	ctx = context.WithValue(ctx, credentials.OpenAISubscriptionContextKey{}, "eyJhbGciOiJSUzI1NiJ9.codex.sig")
+	ctx = context.WithValue(ctx, credentials.OpenAIAccountIDContextKey{}, "acct-123")
+	body := []byte(`{"model":"claude-opus-4-8","messages":[{"role":"user","content":"preview this turn"}],"max_tokens":1024}`)
+
+	_, err := svc.PreviewAnthropicRoute(ctx, body, http.Header{})
+
+	require.NoError(t, err)
+	require.NotNil(t, previewer.previewReq)
+	assert.Contains(t, previewer.previewReq.EnabledProviders, providers.ProviderOpenAI)
+	assert.Contains(t, previewer.previewReq.Candidates.ExcludedModels, "gpt-5.4-nano",
+		"route and HMM previews must not advertise models that Codex OAuth cannot serve")
+	assert.NotContains(t, previewer.previewReq.Candidates.ExcludedModels, "gpt-5.6-sol")
+}
+
+func TestService_AgentShadowEvaluationForcesEphemerallyWithoutServingRouter(t *testing.T) {
+	telemetry := newCaptureTelemetry()
+	pins := newFakePinStore()
+	pins.hasPin = true
+	pins.pin = sessionpin.Pin{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"}
+	provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_eval","type":"message","role":"assistant","model":"claude-opus-4-8","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":3}}`)
+	}}
+	servingRouter := &fakeRouter{err: errors.New("serving router must not run")}
+	svc := proxy.WithStrategyPorts(proxy.NewService(servingRouter, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderAnthropic: provider,
+	}), nil, pins, false, providers.ProviderAnthropic, "claude-haiku-4-5", telemetry), hmm.ServingPorts()).
+		WithDeploymentKeyedProviders(map[string]struct{}{providers.ProviderAnthropic: {}}).
+		WithAvailableModels(map[string]struct{}{"claude-opus-4-8": {}})
+
+	ctx := context.WithValue(context.Background(), requestcontext.AgentShadowEvalContextKey{}, requestcontext.AgentShadowEvaluation{
+		Model: "CLAUDE-OPUS-4-8", RolloutID: "pilot-1", StateID: "state-1",
+	})
+	ctx = context.WithValue(ctx, requestcontext.InstallationIDContextKey{}, "1791da5d-d0db-494c-8574-859a4cb20d97")
+	messages := make([]map[string]any, 0, 17)
+	for i := range 8 {
+		toolID := fmt.Sprintf("tool_%d", i)
+		assistantContent := []map[string]any{
+			{"type": "tool_use", "id": toolID, "name": "Read", "input": map[string]any{"file_path": "README.md"}},
+		}
+		if i == 0 {
+			assistantContent = append([]map[string]any{
+				{"type": "thinking", "thinking": "historical thought", "signature": "stale-signature"},
+			}, assistantContent...)
+		}
+		messages = append(messages,
+			map[string]any{"role": "assistant", "content": assistantContent},
+			map[string]any{"role": "user", "content": []map[string]any{{"type": "tool_result", "tool_use_id": toolID, "content": fmt.Sprintf("old-result-%d", i)}}},
+		)
+	}
+	messages = append(messages, map[string]any{"role": "user", "content": "make the next edit"})
+	body, err := json.Marshal(map[string]any{
+		"model": "claude-haiku-4-5", "messages": messages, "max_tokens": 512,
+		"thinking": map[string]any{"type": "adaptive"},
+	})
+	require.NoError(t, err)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", nil)
+
+	require.NoError(t, svc.ProxyMessages(ctx, body, rec, req))
+	assert.Zero(t, servingRouter.routeCalls)
+	require.Len(t, provider.proxyBodies, 1)
+	assert.Contains(t, string(provider.proxyBodies[0]), `"model":"claude-opus-4-8"`)
+	assert.Contains(t, string(provider.proxyBodies[0]), "old-result-0")
+	assert.NotContains(t, string(provider.proxyBodies[0]), "stale-signature")
+	assert.Equal(t, "claude-opus-4-8", rec.Header().Get(requestcontext.HeaderRouterModel))
+	// claude-opus-4-8 is CapExtendedContext, so the served context window header
+	// reports the effective 1M window clients should budget against.
+	assert.Equal(t, "1000000", rec.Header().Get(requestcontext.HeaderRouterContextWindow))
+	assertContextHeaders(t, rec.Header())
+	assert.Equal(t, providers.ProviderAnthropic, rec.Header().Get(requestcontext.HeaderRouterProvider))
+	assert.Equal(t, proxy.ReasonAgentShadowEval, rec.Header().Get(requestcontext.HeaderRouterDecision))
+	assert.Never(t, func() bool {
+		telemetry.mu.Lock()
+		defer telemetry.mu.Unlock()
+		return len(telemetry.rows) != 0 || len(telemetry.shadowRows) != 0
+	}, 100*time.Millisecond, 5*time.Millisecond, "eval traffic must not create serving or policy telemetry")
+	pins.mu.Lock()
+	defer pins.mu.Unlock()
+	assert.Zero(t, pins.getCalls, "eval traffic must not read production session pins")
+	assert.Empty(t, pins.upserts, "eval traffic must not write production session pins")
+	assert.Empty(t, pins.usages, "eval traffic must not update production session usage")
+	assert.Zero(t, pins.incrementCalls)
+	assert.Zero(t, pins.resetCalls)
+}
+
+func TestService_AgentShadowEvaluationNeverSubstitutesRequestedBaseline(t *testing.T) {
+	openAIProvider := &fakeProvider{proxyErr: &providers.UpstreamStatusError{Status: http.StatusServiceUnavailable}}
+	anthropicProvider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusOK)
+	}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(&fakeRouter{}, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderAnthropic: anthropicProvider,
+		providers.ProviderOpenAI:    openAIProvider,
+	}), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts()).
+		WithDeploymentKeyedProviders(map[string]struct{}{
+			providers.ProviderAnthropic: {},
+			providers.ProviderOpenAI:    {},
+		}).
+		WithAvailableModels(map[string]struct{}{
+			"claude-opus-4-8": {},
+			"gpt-5.5":         {},
+		})
+
+	ctx := context.WithValue(context.Background(), requestcontext.AgentShadowEvalContextKey{}, requestcontext.AgentShadowEvaluation{
+		Model: "gpt-5.5", RolloutID: "pilot-1", StateID: "state-1",
+	})
+	body := []byte(`{"model":"claude-opus-4-8","messages":[{"role":"user","content":"inspect this repository"}],"max_tokens":512}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", nil)
+
+	_ = svc.ProxyMessages(ctx, body, rec, req)
+
+	assert.NotEmpty(t, openAIProvider.proxyBodies, "the planned candidate must be attempted")
+	assert.Empty(t, anthropicProvider.proxyBodies, "eval forcing must never dispatch the request baseline")
+	assert.Equal(t, "gpt-5.5", rec.Header().Get(requestcontext.HeaderRouterModel))
+	// gpt-5.5 is not CapExtendedContext, so the header carries its catalog window.
+	assert.Equal(t, "1050000", rec.Header().Get(requestcontext.HeaderRouterContextWindow))
+}
+
+func TestService_AgentShadowEvaluationNeverRetriesSubscriptionOnDeploymentKey(t *testing.T) {
+	provider := &fakeProvider{proxyErr: &providers.UpstreamStatusError{Status: http.StatusTooManyRequests}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(&fakeRouter{}, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderAnthropic: provider,
+	}), nil, nil, false, providers.ProviderAnthropic, "claude-opus-4-8", nil), hmm.ServingPorts()).
+		WithDeploymentKeyedProviders(map[string]struct{}{providers.ProviderAnthropic: {}}).
+		WithAvailableModels(map[string]struct{}{"claude-opus-4-8": {}})
+
+	ctx := context.WithValue(context.Background(), requestcontext.AgentShadowEvalContextKey{}, requestcontext.AgentShadowEvaluation{
+		Model: "claude-opus-4-8", RolloutID: "pilot-1", StateID: "state-1",
+	})
+	ctx = context.WithValue(ctx, requestcontext.InstallationIDContextKey{}, "1791da5d-d0db-494c-8574-859a4cb20d97")
+	ctx = context.WithValue(ctx, credentials.AnthropicSubscriptionContextKey{}, "sk-ant-oat01-subscription-token")
+	body := []byte(`{"model":"claude-opus-4-8","messages":[{"role":"user","content":"inspect this repository"}],"max_tokens":512}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", nil)
+
+	_ = svc.ProxyMessages(ctx, body, rec, req)
+
+	require.Len(t, provider.proxyBodies, 1, "eval traffic must not retry on the paid deployment key")
+	require.NotNil(t, provider.proxyCreds[0])
+	assert.True(t, provider.proxyCreds[0].OAuth, "the single attempt must use the supplied subscription")
+}
+
+func TestService_ProxyOpenAIResponses_CustomToolUsesNativeOpenAIFamily(t *testing.T) {
+	provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}`)
+	}}
+	fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderOpenAI, Model: "gpt-5.5", Reason: "test"}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderAnthropic: &fakeProvider{},
+		providers.ProviderOpenAI:    provider,
+	}), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts())
+
+	body := []byte(`{"model":"gpt-5.5","input":"apply a patch","reasoning":{"effort":"high"},"tools":[{"type":"custom","name":"apply_patch"}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+	require.NoError(t, svc.ProxyOpenAIResponses(context.Background(), body, rec, req))
+
+	require.NotNil(t, fr.capturedReq)
+	originalEnvelope, err := translate.ParseOpenAI(body)
+	require.NoError(t, err)
+	assert.Equal(t, originalEnvelope.ReasoningConfigurationSHA256(), fr.capturedReq.ReasoningConfigurationSHA256)
+	assert.Equal(t, originalEnvelope.ToolConfigurationSHA256(), fr.capturedReq.ToolConfigurationSHA256)
+	assert.Equal(t, map[string]struct{}{providers.ProviderOpenAI: {}}, fr.capturedReq.EnabledProviders)
+	require.Len(t, provider.proxyBodies, 1)
+	assert.JSONEq(t, `{"model":"gpt-5.5","input":"apply a patch","reasoning":{"effort":"high"},"tools":[{"type":"custom","name":"apply_patch"}]}`, string(provider.proxyBodies[0]))
+	assert.Equal(t, providers.EndpointResponses, provider.proxyEndpoints[0])
+	assert.JSONEq(t, `{"id":"resp_1","object":"response","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}`, rec.Body.String())
+}
+
+func TestService_ProxyOpenAIResponses_CodexFeedbackSkillIsSynthetic(t *testing.T) {
+	provider := &fakeProvider{}
+	fr := &fakeRouter{}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderOpenAI: provider,
+	}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-terra", nil), hmm.ServingPorts())
+
+	ctx := context.WithValue(context.Background(), proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppCodex})
+	body := []byte(`{"model":"gpt-5.6-terra","input":[{"type":"message","role":"user","content":"$rf +"},{"type":"message","role":"user","content":"<skill>\n<name>rf</name>\nrun the feedback skill\n</skill>"},{"type":"custom_tool_call","call_id":"call_skill","name":"exec","input":"..."},{"type":"custom_tool_call_output","call_id":"call_skill","output":[{"type":"input_text","text":"Script completed\nOutput:\n /router-feedback +\n"}]}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+	require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+	assert.Empty(t, provider.proxyBodies, "a Codex feedback skill must not dispatch a model turn")
+	assert.Zero(t, fr.routeCalls, "a Codex feedback skill must be answered before routing")
+	assert.Contains(t, rec.Body.String(), "Feedback recorded 👍")
+}
+
+// A direct-OpenAI Responses caller dispatches on its original bytes rather
+// than the chat projection, whatever the model or tool shape.
+func TestService_ProxyOpenAIResponses_StaysNativeForDirectOpenAI(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		model        string
+		tools        string
+		wantEndpoint providers.Endpoint
+	}{
+		{
+			name:         "reasoning tool turn",
+			model:        "gpt-5.6-luna",
+			tools:        `,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]`,
+			wantEndpoint: providers.EndpointResponses,
+		},
+		{
+			name:         "toolless turn stays native too",
+			model:        "gpt-5.6-luna",
+			wantEndpoint: providers.EndpointResponses,
+		},
+		{
+			name:         "non-reasoning tool turn stays native too",
+			model:        "gpt-4.1",
+			tools:        `,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]`,
+			wantEndpoint: providers.EndpointResponses,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			}}
+			fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderOpenAI, Model: tc.model, Reason: "test"}}
+			svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+				providers.ProviderOpenAI: provider,
+			}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+			ctx := context.WithValue(context.Background(), proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppOpencode})
+			body := []byte(`{"model":"auto","input":"remove the router","reasoning":{"effort":"medium"}` + tc.tools + `}`)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+			require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+			assertContextHeaders(t, rec.Header())
+			require.Len(t, provider.proxyBodies, 1)
+			assert.Equal(t, tc.wantEndpoint, provider.proxyEndpoints[0])
+			assert.Equal(t, tc.model, gjson.GetBytes(provider.proxyBodies[0], "model").Str)
+			assert.Equal(t, "medium", gjson.GetBytes(provider.proxyBodies[0], "reasoning.effort").Str,
+				"native dispatch keeps the caller's reasoning")
+			assert.Equal(t, "remove the router", gjson.GetBytes(provider.proxyBodies[0], "input").Str)
+		})
+	}
+}
+
+// Killing the broad rollout per org must not take the incident fix: the
+// reasoning+tools turn stays promoted either way.
+func TestService_ProxyOpenAIResponses_BroadRolloutOffKeepsNarrowPromotion(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		tools        string
+		wantEndpoint providers.Endpoint
+	}{
+		{
+			name:         "reasoning tool turn is still promoted",
+			tools:        `,"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]`,
+			wantEndpoint: providers.EndpointResponses,
+		},
+		{name: "toolless turn keeps the chat projection"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			}}
+			fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderOpenAI, Model: "gpt-5.6-luna", Reason: "test"}}
+			svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+				providers.ProviderOpenAI: provider,
+			}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+			ctx := context.WithValue(context.Background(), proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppOpencode})
+			ctx = flags.WithOverrides(ctx, flags.Overrides{
+				Bools: map[flags.Key]bool{flags.KeyOpenAIResponsesBroad: false},
+			})
+			body := []byte(`{"model":"auto","input":"remove the router","reasoning":{"effort":"medium"}` + tc.tools + `}`)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+			require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+			require.Len(t, provider.proxyBodies, 1)
+			assert.Equal(t, tc.wantEndpoint, provider.proxyEndpoints[0])
+		})
+	}
+}
+
+// An OpenAI-compatible endpoint can serve chat/completions but no Responses
+// API; the promoted turn falls back there, and the result is memoized.
+func TestService_ProxyOpenAIResponses_ToolTurnFallsBackWhenEndpointLacksResponses(t *testing.T) {
+	provider := &fakeProvider{
+		proxyErrByEndpoint: map[providers.Endpoint]error{
+			providers.EndpointResponses: &providers.UpstreamErrorResponse{
+				Status: http.StatusNotFound,
+				Body:   []byte(`{"error":{"message":"Unknown path /v1/responses"}}`),
+			},
+		},
+		proxyResponse: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+		},
+	}
+	fr := &fakeRouter{decision: router.Decision{
+		Provider: providers.ProviderOpenAI,
+		Model:    "gpt-5.6-luna",
+		Reason:   "test",
+	}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderOpenAI: provider,
+	}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+	ctx := context.WithValue(
+		context.Background(),
+		proxy.ClientIdentityContextKey{},
+		requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppOpencode},
+	)
+	body := []byte(`{"model":"auto","input":"remove the router","reasoning":{"effort":"medium"},"tools":[{"type":"function","name":"read_file","parameters":{"type":"object"}}]}`)
+
+	for _, want := range [][]providers.Endpoint{
+		{providers.EndpointResponses, providers.EndpointChatCompletions},
+		{providers.EndpointChatCompletions},
+	} {
+		provider.proxyEndpoints = nil
+		provider.proxyBodies = nil
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+		require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+		assert.Equal(t, want, provider.proxyEndpoints)
+		last := provider.proxyBodies[len(provider.proxyBodies)-1]
+		assert.False(t, gjson.GetBytes(last, "input").Exists())
+		assert.Equal(t, "none", gjson.GetBytes(last, "reasoning_effort").Str)
+		assert.Equal(t, http.StatusOK, rec.Code)
+	}
+}
+
+// markerReasonBestPickForTest mirrors proxy's unexported markerReasonBestPick.
+const markerReasonBestPickForTest = "best pick for this turn"
+
+func TestService_ProxyOpenAIResponses_NativeBadgeForTerminalClientsHonorsSuppression(t *testing.T) {
+	const native = "event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"sequence_number\":0,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n" +
+		"event: response.output_item.done\n" +
+		"data: {\"type\":\"response.output_item.done\",\"sequence_number\":1,\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n" +
+		"event: response.completed\n" +
+		"data: {\"type\":\"response.completed\",\"sequence_number\":2,\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-5.6-terra\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n"
+	const priorBadge = "\u2063\u2060\u2063\u2060**Weave Router** — gpt-5.6-sol\n\nold answer\n\n_Weave Router feedback:_ /rf + good experience"
+
+	for _, tc := range []struct {
+		name       string
+		clientApp  string
+		marker     string
+		suggestion bool
+		wantBadge  bool
+		wantStrip  bool
+	}{
+		{name: "Codex", clientApp: requestcontext.ClientAppCodex, wantBadge: true, wantStrip: true},
+		{name: "Codex marker opt-out", clientApp: requestcontext.ClientAppCodex, marker: "off", wantStrip: true},
+		{name: "Codex suggestion mode", clientApp: requestcontext.ClientAppCodex, suggestion: true, wantStrip: true},
+		{name: "OpenCode", clientApp: requestcontext.ClientAppOpencode, wantBadge: true, wantStrip: true},
+		{name: "OpenCode marker opt-out", clientApp: requestcontext.ClientAppOpencode, marker: "off", wantStrip: true},
+		{name: "non-terminal Responses client"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, native)
+			}}
+			fr := &fakeRouter{decision: router.Decision{
+				Provider: providers.ProviderOpenAI,
+				Model:    "gpt-5.6-terra",
+				Reason:   "test",
+			}}
+			svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+				providers.ProviderOpenAI: provider,
+			}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+			ctx := context.WithValue(context.Background(), credentials.OpenAISubscriptionContextKey{}, "eyJhbGciOiJSUzI1NiJ9.codex.sig")
+			ctx = context.WithValue(ctx, credentials.OpenAIAccountIDContextKey{}, "acct-123")
+			ctx = context.WithValue(ctx, proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: tc.clientApp})
+			body := []byte(`{"model":"gpt-5.6-sol","stream":true,"input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"\u2063\u2060\u2063\u2060**Weave Router** — gpt-5.6-sol\n\nold answer\n\n_Weave Router feedback:_ /rf + good experience"}]},{"type":"message","role":"user","content":"continue"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]},{"type":"function_call","call_id":"call_shell","name":"shell","arguments":"{}"}]}`)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+			if tc.marker != "" {
+				req.Header.Set("X-Weave-Routing-Marker", tc.marker)
+			}
+			if tc.suggestion {
+				req.Header.Set("x-weave-suggestion-mode", "true")
+			}
+
+			require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+			require.Len(t, provider.proxyBodies, 1)
+			assert.Equal(t, "gpt-5.6-terra", gjson.GetBytes(provider.proxyBodies[0], "model").Str)
+			upstreamHistory := gjson.GetBytes(provider.proxyBodies[0], "input.0.content.0.text").Str
+			if tc.wantStrip {
+				assert.Equal(t, "old answer", upstreamHistory)
+				nativeInput := gjson.GetBytes(provider.proxyBodies[0], "input").Array()
+				require.Len(t, nativeInput, 3)
+				assert.Equal(t, "function_call", nativeInput[2].Get("type").Str)
+				assert.Equal(t, "call_shell", nativeInput[2].Get("call_id").Str)
+			} else {
+				assert.Equal(t, priorBadge, upstreamHistory)
+				nativeInput := gjson.GetBytes(provider.proxyBodies[0], "input").Array()
+				require.Len(t, nativeInput, 4)
+				assert.Equal(t, "message", nativeInput[2].Get("type").Str)
+			}
+			if tc.wantBadge {
+				assert.Contains(t, rec.Body.String(), "✦ **Weave Router** → gpt-5.6-terra · "+markerReasonBestPickForTest)
+				assert.NotEqual(t, native, rec.Body.String())
+			} else {
+				assert.Equal(t, native, rec.Body.String(), "suppressed and non-terminal clients retain byte identity")
+			}
+		})
+	}
+}
+
+func TestService_ProxyOpenAIResponses_OpenCodeStripsTerminalArtifactsBeforeTranslation(t *testing.T) {
+	provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}}
+	fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderTogether, Model: "z-ai/glm-5.1", Reason: "test"}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderTogether:  provider,
+		providers.ProviderFireworks: provider,
+	}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+	ctx := context.WithValue(context.Background(), proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppOpencode})
+	body := []byte(`{"model":"auto","input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"` + "\u2063\u2060\u2063\u2060" + `**Weave Router** — gpt-5.6-sol\n\nold answer\n\n_Weave Router feedback:_ /rf + good experience"}]},{"type":"message","role":"user","content":"continue"}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+	require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+	require.Len(t, provider.proxyBodies, 1)
+	assert.Equal(t, "old answer", gjson.GetBytes(provider.proxyBodies[0], "messages.0.content").Str)
+}
+
+func TestService_ProxyOpenAIResponses_TranslatedMarkerOptOutPreservesStream(t *testing.T) {
+	const upstream = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n" +
+		"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: [DONE]\n\n"
+	together := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, upstream)
+	}}
+	fr := &fakeRouter{decision: router.Decision{
+		Provider: providers.ProviderTogether,
+		Model:    "z-ai/glm-5.1",
+		Reason:   "test",
+	}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderTogether: together,
+		providers.ProviderFireworks: &fakeProvider{
+			proxyResponse: together.proxyResponse,
+		},
+	}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+	ctx := context.WithValue(context.Background(), proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppCodex})
+	body := []byte(`{"model":"gpt-5.6-luna","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"say hello"}]}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+	req.Header.Set("X-Weave-Routing-Marker", "off")
+
+	require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+	assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
+	assert.Equal(t, []string{"hello"}, responsesTextDeltas(t, rec.Body.Bytes()))
+	assert.NotContains(t, rec.Body.String(), "Weave Router")
+}
+
+func TestService_ProxyOpenAIResponses_NativeMarkerOptOutPreservesContentType(t *testing.T) {
+	terminal := "event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","status":"completed","model":"gpt-5.6-sol","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":120,"output_tokens":8}}}` + "\n\n"
+	openAI := &fakeProvider{proxyResponse: nativeResponsesStream(terminal)}
+	fr := &fakeRouter{decision: router.Decision{
+		Provider: providers.ProviderOpenAI,
+		Model:    "gpt-5.6-sol",
+		Reason:   "test",
+	}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderOpenAI: openAI,
+	}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+	body := []byte(`{"model":"gpt-5.6-sol","stream":true,"input":[{"type":"reasoning","id":"rs_0","encrypted_content":"opaque"},{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+	req.Header.Set("X-Weave-Routing-Marker", "off")
+
+	require.NoError(t, svc.ProxyOpenAIResponses(codexNativeResponsesCtx(), body, rec, req))
+	assert.Equal(t, "text/event-stream", rec.Header().Get("Content-Type"))
+	assert.Contains(t, rec.Body.String(), `"type":"response.completed"`)
+	assert.NotContains(t, rec.Body.String(), "✦ **Weave Router**")
+}
+
+// A first Codex turn must show the marker even when the action is tool-call-only;
+// both cases were previously invisible (debug-gated marker; badge could only
+// ride text deltas).
+func TestService_ProxyOpenAIResponses_EmitsRoutingMarkerForCodex(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		upstream string
+		wantText string
+	}{
+		{
+			name: "text turn",
+			upstream: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n" +
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+				"data: [DONE]\n\n",
+			wantText: "hello",
+		},
+		{
+			name: "tool-call-only turn",
+			upstream: "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n" +
+				"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" +
+				"data: [DONE]\n\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, tc.upstream)
+			}}
+			fr := &fakeRouter{decision: router.Decision{
+				Provider: providers.ProviderOpenRouter,
+				Model:    "deepseek/deepseek-v4-pro",
+				Reason:   "test",
+			}}
+			svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+				providers.ProviderOpenRouter: provider,
+			}), nil, nil, false, providers.ProviderOpenRouter, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+			ctx := context.WithValue(context.Background(), proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppCodex})
+			body := []byte(`{"model":"gpt-5.6-luna","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"do the thing"}]}]}`)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+			require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+
+			marker := "✦ **Weave Router** → deepseek/deepseek-v4-pro · " + markerReasonBestPickForTest
+			deltas := responsesTextDeltas(t, rec.Body.Bytes())
+			require.NotEmpty(t, deltas)
+			assert.Equal(t, codexBadgeSentinelForTest+marker+"\n\n", deltas[0])
+			if tc.wantText != "" {
+				assert.Equal(t, tc.wantText, strings.Join(deltas[1:], ""))
+			} else {
+				assert.Empty(t, deltas[1:], "a tool-call-only turn carries no model text")
+				assert.Contains(t, rec.Body.String(), "response.function_call_arguments.done")
+			}
+		})
+	}
+}
+
+// codexBadgeSentinelForTest mirrors translate's invisible provenance prefix.
+const codexBadgeSentinelForTest = "\u2063\u2060\u2063\u2060"
+
+// responsesTextDeltas collects response.output_text.delta payloads in order.
+func responsesTextDeltas(t *testing.T, raw []byte) []string {
+	t.Helper()
+	var deltas []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		payload := strings.TrimPrefix(line, "data: ")
+		if gjson.Get(payload, "type").Str != "response.output_text.delta" {
+			continue
+		}
+		deltas = append(deltas, gjson.Get(payload, "delta").Str)
+	}
+	return deltas
+}
+
+func TestService_CodexRequestRoutesInfrastructureOpenAIModelWithoutOAuth(t *testing.T) {
+	provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}`)
+	}}
+	fr := &fakeRouter{decision: router.Decision{
+		Provider: providers.ProviderOpenAI,
+		Model:    "gpt-5.4-nano",
+		Reason:   "hmm:test",
+	}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderOpenAI: provider,
+	}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts()).
+		WithDeploymentKeyedProviders(map[string]struct{}{providers.ProviderOpenAI: {}})
+
+	ctx := context.WithValue(context.Background(), credentials.OpenAISubscriptionContextKey{}, "eyJhbGciOiJSUzI1NiJ9.codex.sig")
+	ctx = context.WithValue(ctx, credentials.OpenAIAccountIDContextKey{}, "acct-123")
+	body := []byte(`{"model":"gpt-5.6-sol","input":"route this turn"}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+	require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+	require.Len(t, provider.proxyBodies, 1)
+	assert.Equal(t, providers.EndpointResponses, provider.proxyEndpoints[0])
+	assert.Contains(t, string(provider.proxyBodies[0]), `"model":"gpt-5.4-nano"`)
+	assert.Nil(t, provider.proxyCreds[0],
+		"an HMM-selected infrastructure model must use the OpenAI deployment key, never caller OAuth")
+}
+
+func TestService_CodexForcedModelUsesModelScopedCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		model     string
+		wantOAuth bool
+	}{
+		{name: "native Codex model", model: "gpt-5.6-terra", wantOAuth: true},
+		{name: "infrastructure OpenAI model", model: "gpt-5.4-nano", wantOAuth: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"resp_1","object":"response","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok"}]}]}`)
+			}}
+			store := newFakePinStore()
+			store.hasPin = true
+			store.pin = sessionpin.Pin{
+				Provider:    providers.ProviderOpenAI,
+				Model:       tc.model,
+				Reason:      translate.ReasonUserForceModel,
+				PinnedUntil: time.Now().Add(time.Hour),
+			}
+			fr := &fakeRouter{err: errors.New("forced pin must bypass the scorer")}
+			svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+				providers.ProviderOpenAI: provider,
+			}), nil, store, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts()).
+				WithDeploymentKeyedProviders(map[string]struct{}{providers.ProviderOpenAI: {}})
+
+			ctx := authedCtx("11111111-1111-1111-1111-111111111111")
+			ctx = context.WithValue(ctx, credentials.OpenAISubscriptionContextKey{}, "eyJhbGciOiJSUzI1NiJ9.codex.sig")
+			ctx = context.WithValue(ctx, credentials.OpenAIAccountIDContextKey{}, "acct-123")
+			body := []byte(`{"model":"gpt-5.6-sol","input":"use the forced model"}`)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+			require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+			assert.Zero(t, fr.routeCalls, "the stored user-forced model must bypass automatic routing")
+			require.Len(t, provider.proxyCreds, 1)
+			if tc.wantOAuth {
+				require.NotNil(t, provider.proxyCreds[0])
+				assert.True(t, provider.proxyCreds[0].OAuth)
+				assert.Equal(t, "codex_subscription", provider.proxyCreds[0].Source)
+			} else {
+				assert.Nil(t, provider.proxyCreds[0],
+					"the infrastructure model must fall through to the OpenAI deployment key")
+			}
+			assert.Contains(t, string(provider.proxyBodies[0]), `"model":"`+tc.model+`"`)
+		})
+	}
+}
+
+func TestService_ProxyOpenAIResponses_CodexPassthroughUsesChatForOpenAICompatProvider(t *testing.T) {
+	openRouter := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`)
+	}}
+	fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderOpenRouter, Model: "deepseek/deepseek-chat", Reason: "test"}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderOpenAI:     &fakeProvider{},
+		providers.ProviderOpenRouter: openRouter,
+	}), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts())
+
+	ctx := context.WithValue(context.Background(), credentials.OpenAISubscriptionContextKey{}, "eyJhbGciOiJSUzI1NiJ9.codex.sig")
+	ctx = context.WithValue(ctx, credentials.OpenAIAccountIDContextKey{}, "acct-123")
+	body := []byte(`{"model":"gpt-5.5","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+	require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+
+	require.Len(t, openRouter.proxyBodies, 1)
+	assert.Equal(t, providers.EndpointChatCompletions, openRouter.proxyEndpoints[0])
+	assert.Contains(t, string(openRouter.proxyBodies[0]), `"messages"`)
+	assert.NotContains(t, string(openRouter.proxyBodies[0]), `"input_text"`)
+}
+
+func TestService_ProxyOpenAIResponses_CodexPortableBridgeKeepsHMMProvidersAndRestoresCustomTool(t *testing.T) {
+	fireworks := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w,
+			`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_new","type":"function","function":{"name":"exec","arguments":"{\"input\":\"return tools.apply_patch({});\"}"}}]},"finish_reason":null}]}`+"\n\n"+
+				`data: {"id":"chatcmpl_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`+"\n\n"+
+				"data: [DONE]\n\n")
+	}}
+	fr := &fakeRouter{decision: router.Decision{
+		Provider: providers.ProviderFireworks,
+		Model:    "moonshotai/kimi-k2.7",
+		Reason:   "hmm:test",
+	}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+		providers.ProviderOpenAI:    &fakeProvider{},
+		providers.ProviderAnthropic: &fakeProvider{},
+		providers.ProviderFireworks: fireworks,
+		providers.ProviderGoogle:    &fakeProvider{},
+		providers.ProviderTogether:  &fakeProvider{},
+	}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts()).
+		WithDeploymentKeyedProviders(map[string]struct{}{
+			providers.ProviderOpenAI:    {},
+			providers.ProviderAnthropic: {},
+			providers.ProviderFireworks: {},
+			providers.ProviderGoogle:    {},
+			providers.ProviderTogether:  {},
+		})
+
+	ctx := context.WithValue(context.Background(), credentials.OpenAISubscriptionContextKey{}, "eyJhbGciOiJSUzI1NiJ9.codex.sig")
+	ctx = context.WithValue(ctx, credentials.OpenAIAccountIDContextKey{}, "acct-123")
+	ctx = context.WithValue(ctx, proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppCodex})
+	body := []byte(`{
+			"model":"gpt-5.6-sol",
+			"stream":true,
+			"service_tier":"priority",
+			"prompt_cache_key":"codex-cache-key",
+			"text":{"verbosity":"low"},
+			"input":[
+			{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"},
+			{"type":"custom_tool_call","id":"ctc_old","call_id":"call_old","name":"exec","input":"return tools.read({});"},
+			{"type":"custom_tool_call_output","call_id":"call_old","output":[{"type":"input_text","text":"first"},{"type":"input_text","text":"second"}]},
+			{"type":"function_call","id":"fc_old","call_id":"call_send","namespace":"collaboration","name":"send_message","arguments":"{\"target\":\"/root\"}"},
+			{"type":"function_call_output","call_id":"call_send","output":"ok"},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+		],
+		"tools":[{"type":"namespace","name":"functions","tools":[
+			{"type":"custom","name":"exec","description":"Run code mode","format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}},
+				{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"send_message","parameters":{"type":"object","$defs":{"target":{"type":"string"}},"properties":{"target":{"$ref":"#/$defs/target"}}}}]}
+		]}]
+	}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+	require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+	require.NotNil(t, fr.capturedReq)
+	assert.True(t, fr.capturedReq.HasTools)
+	assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderOpenAI)
+	assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderFireworks,
+		"portable Codex turns must reach the ordinary deployed HMM provider roster")
+	assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderAnthropic)
+	assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderGoogle)
+	assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderTogether)
+	require.Len(t, fireworks.proxyBodies, 1)
+	chatBody := fireworks.proxyBodies[0]
+	assert.Equal(t, "moonshotai/kimi-k2.7", gjson.GetBytes(chatBody, "model").Str)
+	assert.Equal(t, "exec", gjson.GetBytes(chatBody, "tools.0.function.name").Str)
+	assert.Equal(t, "collaboration__send_message", gjson.GetBytes(chatBody, "tools.1.function.name").Str)
+	assert.Equal(t, "string", gjson.GetBytes(chatBody, "tools.1.function.parameters.properties.target.type").Str)
+	assert.False(t, gjson.GetBytes(chatBody, "tools.1.function.parameters.$defs").Exists())
+	assert.NotContains(t, gjson.GetBytes(chatBody, "tools.1.function.parameters").Raw, `"$ref"`)
+	assert.False(t, gjson.GetBytes(chatBody, "service_tier").Exists())
+	assert.False(t, gjson.GetBytes(chatBody, "prompt_cache_key").Exists())
+	assert.Equal(t, "Keep the response concise and focused.", gjson.GetBytes(chatBody, "messages.0.content").Str)
+	assert.Contains(t, string(chatBody), `"tool_call_id":"call_old"`)
+	assert.Contains(t, string(chatBody), "first")
+	assert.Contains(t, string(chatBody), "second")
+	assert.Contains(t, rec.Body.String(), `"type":"custom_tool_call"`)
+	assert.Contains(t, rec.Body.String(), `"name":"exec"`)
+	assert.Contains(t, rec.Body.String(), `"input":"return tools.apply_patch({});"`)
+	assert.NotContains(t, rec.Body.String(), `"type":"function_call","status":"completed","call_id":"call_new"`)
+}
+
+func (f *fakeProvider) Passthrough(ctx context.Context, prep providers.PreparedRequest, w http.ResponseWriter, r *http.Request) error {
+	f.passthroughCreds = append(f.passthroughCreds, credentials.CredentialsFromContext(ctx))
+	if f.passthroughResponse != nil {
+		return f.passthroughResponse(ctx, w)
+	}
+	return nil
+}
+
+func makeProxyService(decision router.Decision, p map[string]providers.Client) *proxy.Service {
+	return proxy.WithStrategyPorts(proxy.NewService(&fakeRouter{decision: decision}, dispatch.NewClients(p), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts()).
+		WithRetrySleep(noRetrySleep)
+}
+
+// TestService_PassthroughToNamedProvider_ResolvesBYOKCredential: passthrough
+// must resolve credential precedence so a BYOK key wins over the deployment key.
+func TestService_PassthroughToNamedProvider_ResolvesBYOKCredential(t *testing.T) {
+	provider := &fakeProvider{}
+	svc := makeProxyService(router.Decision{}, map[string]providers.Client{providers.ProviderAnthropic: provider})
+
+	ctx := context.WithValue(context.Background(), credentials.ExternalAPIKeysContextKey{}, []*auth.ExternalAPIKey{
+		{Provider: providers.ProviderAnthropic, Plaintext: []byte("sk-ant-byok"), BaseURL: "https://byok.example.com"},
+	})
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/v1/models", nil)
+	rec := httptest.NewRecorder()
+
+	err := svc.PassthroughToNamedProvider(ctx, providers.ProviderAnthropic, nil, rec, httpReq)
+
+	require.NoError(t, err)
+	require.Len(t, provider.passthroughCreds, 1)
+	require.NotNil(t, provider.passthroughCreds[0], "BYOK credential must be resolved onto ctx before Passthrough dispatches")
+	assert.Equal(t, []byte("sk-ant-byok"), provider.passthroughCreds[0].APIKey)
+	assert.Equal(t, "https://byok.example.com", provider.passthroughCreds[0].BaseURL)
+}
+
+// TestService_PassthroughToProvider_CountTokensLocalFallback verifies that a
+// gateway-only deployment (no Anthropic credential) answers count_tokens locally.
+func TestService_PassthroughToProvider_CountTokensLocalFallback(t *testing.T) {
+	anthropicProvider := &fakeProvider{}
+	gatewayProvider := &fakeProvider{}
+	svc := makeProxyService(router.Decision{}, map[string]providers.Client{
+		providers.ProviderAnthropic:        anthropicProvider,
+		providers.ProviderAnthropicGateway: gatewayProvider,
+	}).WithDeploymentKeyedProviders(map[string]struct{}{providers.ProviderAnthropicGateway: {}})
+
+	body := []byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello world"}]}`)
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(""))
+	rec := httptest.NewRecorder()
+
+	require.NoError(t, svc.PassthroughToProvider(context.Background(), body, rec, httpReq))
+	assert.Empty(t, anthropicProvider.passthroughCreds, "no upstream dispatch when no Anthropic credential is reachable")
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "application/json", rec.Header().Get("content-type"))
+	tokens := gjson.GetBytes(rec.Body.Bytes(), "input_tokens")
+	require.True(t, tokens.Exists())
+	assert.Positive(t, tokens.Int())
+}
+
+// TestService_PassthroughToProvider_CountTokensForwardsWithCredential verifies
+// that a reachable Anthropic credential keeps count_tokens on the real upstream.
+func TestService_PassthroughToProvider_CountTokensForwardsWithCredential(t *testing.T) {
+	body := []byte(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello"}]}`)
+
+	t.Run("deployment key", func(t *testing.T) {
+		provider := &fakeProvider{}
+		svc := makeProxyService(router.Decision{}, map[string]providers.Client{providers.ProviderAnthropic: provider}).
+			WithDeploymentKeyedProviders(map[string]struct{}{providers.ProviderAnthropic: {}})
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(""))
+		rec := httptest.NewRecorder()
+
+		require.NoError(t, svc.PassthroughToProvider(context.Background(), body, rec, httpReq))
+		assert.Len(t, provider.passthroughCreds, 1, "deployment-keyed Anthropic must forward upstream")
+	})
+
+	t.Run("BYOK key", func(t *testing.T) {
+		provider := &fakeProvider{}
+		svc := makeProxyService(router.Decision{}, map[string]providers.Client{providers.ProviderAnthropic: provider}).
+			WithDeploymentKeyedProviders(map[string]struct{}{})
+		ctx := context.WithValue(context.Background(), credentials.ExternalAPIKeysContextKey{}, []*auth.ExternalAPIKey{
+			{Provider: providers.ProviderAnthropic, Plaintext: []byte("sk-ant-byok")},
+		})
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(""))
+		rec := httptest.NewRecorder()
+
+		require.NoError(t, svc.PassthroughToProvider(ctx, body, rec, httpReq))
+		assert.Len(t, provider.passthroughCreds, 1, "BYOK Anthropic must forward upstream")
+	})
+}
+
+func TestService_ProxyMessages_PropagatesUpstreamStatusError(t *testing.T) {
+	upstreamErr := &providers.UpstreamStatusError{Status: 400}
+	provider := &fakeProvider{proxyErr: upstreamErr}
+	svc := makeProxyService(
+		router.Decision{Provider: "anthropic", Model: "claude-haiku-4-5"},
+		map[string]providers.Client{"anthropic": provider},
+	)
+
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+	body := []byte(`{"model":"claude-opus-4-7","messages":[{"role":"user","content":"hi"}]}`)
+
+	err := svc.ProxyMessages(context.Background(), body, rec, httpReq)
+
+	var got *providers.UpstreamStatusError
+	require.ErrorAs(t, err, &got, "must surface the typed UpstreamStatusError")
+	assert.Equal(t, 400, got.Status)
+}
+
+// TestService_ProxyMessages_CrossFormatUpstreamErrorBodyReachesClient guards a
+// regression: a cross-format upstream non-2xx (e.g. OpenRouter 402) buffered
+// the body inside AnthropicSSETranslator but never flushed it, because
+// Finalize was skipped on any non-nil proxyErr. Both the translated body and
+// the typed UpstreamStatusError must reach the client/handler.
+func TestService_ProxyMessages_CrossFormatUpstreamErrorBodyReachesClient(t *testing.T) {
+	const upstreamBody = `{"error":{"message":"OpenRouter: insufficient credits","code":402,"type":"invalid_request_error"}}`
+	provider := &fakeProvider{
+		proxyResponse: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = io.WriteString(w, upstreamBody)
+		},
+		proxyErr: &providers.UpstreamStatusError{Status: http.StatusPaymentRequired},
+	}
+	svc := makeProxyService(
+		router.Decision{Provider: providers.ProviderOpenRouter, Model: "deepseek/deepseek-chat"},
+		map[string]providers.Client{providers.ProviderOpenRouter: provider},
+	)
+
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+	body := []byte(`{"model":"claude-opus-4-7","messages":[{"role":"user","content":"hi"}]}`)
+
+	err := svc.ProxyMessages(context.Background(), body, rec, httpReq)
+
+	var got *providers.UpstreamStatusError
+	require.ErrorAs(t, err, &got, "UpstreamStatusError must still propagate for telemetry")
+	assert.Equal(t, http.StatusPaymentRequired, got.Status)
+
+	assert.Equal(t, http.StatusPaymentRequired, rec.Code, "upstream status must reach the client")
+	respBody := rec.Body.String()
+	require.NotEmpty(t, respBody, "translated upstream error body must reach the client")
+	assert.Contains(t, respBody, "insufficient credits", "upstream error message must survive translation")
+	assert.Contains(t, respBody, `"type":"error"`, "body must be in Anthropic error envelope shape")
+}
+
+// TestService_ProxyMessages_StripsRoutingMarkerFromInboundHistory guards
+// service.go's hygiene fix: the routing-marker text injected on prior
+// cross-format responses (✦ **Weave Router** → ...) must not survive into the
+// upstream body, or it round-trips and pollutes context on every later turn.
+func TestService_ProxyMessages_StripsRoutingMarkerFromInboundHistory(t *testing.T) {
+	const markerSentinel = "Weave Router"
+	body := []byte(`{
+		"model":"claude-opus-4-7",
+		"messages":[
+			{"role":"user","content":"first prompt"},
+			{"role":"assistant","content":[
+				{"type":"text","text":"✦ **Weave Router** → deepseek/deepseek-v4-pro (openrouter) · reason: top scorer\n\n"},
+				{"type":"text","text":"real assistant reply"}
+			]},
+			{"role":"user","content":[
+				{"type":"text","text":"</summary>\n<result>✦ **Weave Router** → claude-haiku-4-5 (anthropic) · reason: tool-result follow-up\n\n</result>"}
+			]}
+		]
+	}`)
+
+	provider := &fakeProvider{}
+	svc := makeProxyService(
+		router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"},
+		map[string]providers.Client{providers.ProviderAnthropic: provider},
+	)
+
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+	require.NoError(t, svc.ProxyMessages(context.Background(), body, rec, httpReq))
+
+	require.Len(t, provider.proxyBodies, 1)
+	upstream := string(provider.proxyBodies[0])
+	assert.NotContains(t, upstream, markerSentinel, "routing marker must not reach upstream")
+	assert.Contains(t, upstream, "real assistant reply", "non-marker assistant content must survive")
+
+	// The last user message's content is promoted to an array with a cache_control
+	// marker; unmarshal to verify the wrapper text survived.
+	var upstreamJSON map[string]any
+	require.NoError(t, json.Unmarshal(provider.proxyBodies[0], &upstreamJSON))
+	msgs, _ := upstreamJSON["messages"].([]any)
+	lastMsg, _ := msgs[len(msgs)-1].(map[string]any)
+	blocks, _ := lastMsg["content"].([]any)
+	lastBlock, _ := blocks[len(blocks)-1].(map[string]any)
+	assert.Contains(t, lastBlock["text"], "</result>", "wrapper text around an embedded marker must survive")
+}
+
+func TestService_ProxyMessages_RoutesOnUserRoleTextOnly(t *testing.T) {
+	const firstUserPrompt = "Walk every Go file under router/internal/ and produce a one-paragraph summary of each."
+	const secondUserPrompt = "Now narrow it to handlers under internal/api/."
+	// Routing text must keep both user prompts, drop system text,
+	// assistant tool_use, and tool_result blocks.
+	body := []byte(`{
+		"model":"claude-opus-4-7",
+		"system":"You are Claude Code. CLAUDE.md says: do not use emojis...",
+		"messages":[
+			{"role":"user","content":"` + firstUserPrompt + `"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"path":"go.mod"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"module weave-os/router\n\ngo 1.23\n\nrequire (\n\tgithub.com/gin-gonic/gin v1.10.0\n)"}]},
+			{"role":"user","content":"` + secondUserPrompt + `"}
+		]
+	}`)
+
+	t.Run("concatenates user-role text and drops everything else", func(t *testing.T) {
+		fr := &fakeRouter{decision: router.Decision{Provider: "anthropic", Model: "claude-haiku-4-5"}}
+		svc := proxy.WithStrategyPorts(proxy.NewService(fr,
+			dispatch.NewClients(map[string]providers.Client{providers.ProviderAnthropic: &fakeProvider{}}),
+			nil,
+			nil,
+			false,
+			providers.ProviderAnthropic, "claude-haiku-4-5",
+			nil), hmm.ServingPorts())
+
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		require.NoError(t, svc.ProxyMessages(context.Background(), body, rec, httpReq))
+
+		require.NotNil(t, fr.capturedReq)
+		got := fr.capturedReq.PromptText
+		assert.Equal(t, firstUserPrompt+"\n"+secondUserPrompt, got,
+			"routing text is user-role text only (no system, no assistant tool_use, no tool_result)")
+	})
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// TestService_ProxyMessages_NoPinStoreRunsScorerEveryTurn verifies that
+// without a pin store, every turn re-runs the cluster scorer.
+func TestService_ProxyMessages_NoPinStoreRunsScorerEveryTurn(t *testing.T) {
+	body := []byte(`{"model":"claude-opus-4-7","messages":[{"role":"user","content":"hi"}]}`)
+	fr := &fakeRouter{decision: router.Decision{Provider: "anthropic", Model: "claude-haiku-4-5"}}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr,
+		dispatch.NewClients(map[string]providers.Client{providers.ProviderAnthropic: &fakeProvider{}}),
+		nil,
+		nil,
+		false,
+		providers.ProviderAnthropic, "claude-haiku-4-5",
+		nil), hmm.ServingPorts())
+
+	ctx := context.WithValue(context.Background(), requestcontext.APIKeyIDContextKey{}, "key-1")
+	for range 2 {
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		require.NoError(t, svc.ProxyMessages(ctx, body, rec, httpReq))
+	}
+	assert.Equal(t, 2, fr.routeCalls, "without a pin store, both turns must consult the scorer")
+}
+
+func TestService_ProxyOpenAIChatCompletion_AnthropicCrossFormat(t *testing.T) {
+	anthropicResp := `{"id":"msg_abc","type":"message","role":"assistant","content":[{"type":"text","text":"Hello!"}],"model":"claude-opus-4-7","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`
+
+	provider := &fakeProvider{
+		proxyResponse: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(anthropicResp))
+		},
+	}
+	svc := makeProxyService(
+		router.Decision{Provider: "anthropic", Model: "claude-opus-4-7", Reason: "test"},
+		map[string]providers.Client{"anthropic": provider},
+	)
+
+	openAIReq := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"max_tokens":100}`
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", strings.NewReader(openAIReq))
+
+	err := svc.ProxyOpenAIChatCompletion(context.Background(), []byte(openAIReq), rec, httpReq)
+	require.NoError(t, err)
+
+	require.Len(t, provider.proxyBodies, 1)
+	var translated map[string]any
+	require.NoError(t, json.Unmarshal(provider.proxyBodies[0], &translated))
+	assert.InDelta(t, float64(100), translated["max_tokens"], 1e-9, "max_tokens preserved on translated body")
+	msgs, _ := translated["messages"].([]any)
+	require.Len(t, msgs, 1)
+
+	var openAIOut map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &openAIOut))
+	assert.Equal(t, "chat.completion", openAIOut["object"])
+	choices, _ := openAIOut["choices"].([]any)
+	require.Len(t, choices, 1)
+	choice, _ := choices[0].(map[string]any)
+	message, _ := choice["message"].(map[string]any)
+	assert.Equal(t, "Hello!", message["content"])
+	assert.Equal(t, "stop", choice["finish_reason"])
+}
+
+func TestService_ProxyOpenAIChatCompletion_AnthropicProxyError_PropagatesError(t *testing.T) {
+	upstreamErr := errors.New("dial tcp: connection refused")
+	provider := &fakeProvider{
+		proxyErr: upstreamErr,
+	}
+	svc := makeProxyService(
+		router.Decision{Provider: "anthropic", Model: "claude-opus-4-7", Reason: "test"},
+		map[string]providers.Client{"anthropic": provider},
+	)
+
+	body := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+
+	err := svc.ProxyOpenAIChatCompletion(context.Background(), []byte(body), rec, httpReq)
+
+	require.ErrorIs(t, err, upstreamErr, "upstream Proxy error must propagate")
+	assert.NotContains(t, rec.Body.String(), "translation failed",
+		"Proxy error must not be masked by Finalize's translation failure body")
+}
+
+func TestService_ProxyOpenAIChatCompletion_NativeOpenAI(t *testing.T) {
+	provider := &fakeProvider{
+		proxyResponse: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion"}`)
+		},
+	}
+	svc := makeProxyService(
+		router.Decision{Provider: "openai", Model: "gpt-4o", Reason: "test"},
+		map[string]providers.Client{"openai": provider},
+	)
+
+	body := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+
+	// Broad rollout off: this asserts the untranslated same-format path, which
+	// stays reachable as the kill switch's target.
+	ctx := flags.WithOverrides(context.Background(), flags.Overrides{
+		Bools: map[flags.Key]bool{flags.KeyOpenAIResponsesBroad: false},
+	})
+	err := svc.ProxyOpenAIChatCompletion(ctx, []byte(body), rec, httpReq)
+	require.NoError(t, err)
+	assertContextHeaders(t, rec.Header())
+
+	require.Len(t, provider.proxyBodies, 1)
+	assert.Equal(t, providers.EndpointChatCompletions, provider.proxyEndpoints[0])
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(provider.proxyBodies[0], &got))
+	assert.Equal(t, "gpt-4o", got["model"], "envelope rewrites model to decision.Model")
+	msgs, _ := got["messages"].([]any)
+	require.Len(t, msgs, 1)
+	assert.Contains(t, rec.Body.String(), `"chat.completion"`)
+}
+
+// OpenRouter speaks OpenAI Chat Completions natively, so an OpenAI-format
+// inbound landing on an OpenRouter decision must take the no-translation path.
+// Regression: eval harness v0.27 hit "no translation path defined".
+func TestService_ProxyOpenAIChatCompletion_NativeOpenRouter(t *testing.T) {
+	provider := &fakeProvider{
+		proxyResponse: func(w http.ResponseWriter) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion"}`)
+		},
+	}
+	svc := makeProxyService(
+		router.Decision{Provider: providers.ProviderOpenRouter, Model: "qwen/qwen3-coder", Reason: "test"},
+		map[string]providers.Client{providers.ProviderOpenRouter: provider},
+	)
+
+	body := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+
+	err := svc.ProxyOpenAIChatCompletion(context.Background(), []byte(body), rec, httpReq)
+	require.NoError(t, err)
+
+	require.Len(t, provider.proxyBodies, 1)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(provider.proxyBodies[0], &got))
+	assert.Equal(t, "qwen/qwen3-coder", got["model"], "envelope rewrites model to decision.Model")
+	assert.Contains(t, rec.Body.String(), `"chat.completion"`)
+}
+
+// Bedrock, Makora, and Together are direct providers served by the
+// openaicompat client and must route through the OpenAI-emission case, not
+// the default "no translation path" branch. Regression: Makora/Together
+// (DeepSeek-V4 primaries) were missing from the old literal dispatch list and
+// 502'd in prod. Keying dispatch off the translation family fixes all of
+// them.
+func TestService_ProxyMessages_DispatchesBedrockMakoraTogether(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		model    string
+	}{
+		{"bedrock", providers.ProviderBedrock, "moonshotai/kimi-k2.5"},
+		{"makora", providers.ProviderMakora, "deepseek/deepseek-v4-flash"},
+		{"together", providers.ProviderTogether, "deepseek/deepseek-v4-pro"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &fakeProvider{
+				proxyResponse: func(w http.ResponseWriter) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+				},
+			}
+			svc := makeProxyService(
+				router.Decision{Provider: tc.provider, Model: tc.model, Reason: "test"},
+				map[string]providers.Client{tc.provider: p},
+			)
+			// Tools + opus keeps this out of the classifier-hard-pin path,
+			// so the test exercises the widened switch, not the fallback.
+			body := []byte(`{"model":"claude-opus-4-7","max_tokens":16,"tools":[{"name":"calc","description":"add","input_schema":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}}],"messages":[{"role":"user","content":"What is 7+5? Use calc."}]}`)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(string(body)))
+			require.NoError(t, svc.ProxyMessages(context.Background(), body, rec, req))
+			require.Len(t, p.proxyBodies, 1, "%s must reach the upstream", tc.provider)
+		})
+	}
+}
+
+func TestService_ProxyOpenAIChatCompletion_DispatchesBedrockMakoraTogether(t *testing.T) {
+	cases := []struct {
+		name     string
+		provider string
+		model    string
+	}{
+		{"bedrock", providers.ProviderBedrock, "qwen/qwen3-coder-next"},
+		{"makora", providers.ProviderMakora, "deepseek/deepseek-v4-flash"},
+		{"together", providers.ProviderTogether, "deepseek/deepseek-v4-pro"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &fakeProvider{
+				proxyResponse: func(w http.ResponseWriter) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion"}`)
+				},
+			}
+			svc := makeProxyService(
+				router.Decision{Provider: tc.provider, Model: tc.model, Reason: "test"},
+				map[string]providers.Client{tc.provider: p},
+			)
+			body := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			require.NoError(t, svc.ProxyOpenAIChatCompletion(context.Background(), []byte(body), rec, req))
+			require.Len(t, p.proxyBodies, 1, "%s must reach the upstream", tc.provider)
+		})
+	}
+}
+
+// TestService_CodexPassthrough_RoutesFreelyWithBothSubs guards against a
+// Codex (ChatGPT) subscription forcing OpenAI-only routing when a Claude
+// subscription is also present. Both should stay eligible so the scorer can
+// route freely and the sub matching the chosen model pays. (Single-sub
+// callers are unaffected: a lone Codex sub still yields {OpenAI}.)
+func TestService_CodexPassthrough_RoutesFreelyWithBothSubs(t *testing.T) {
+	fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-sonnet-4-6"}}
+	// Anthropic upstream returns a normal Messages response; proxy translates
+	// it to Responses wire format (not the verbatim Codex-backend path).
+	anthropicResp := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`))
+	}
+	providerMap := map[string]providers.Client{
+		providers.ProviderOpenAI:    &fakeProvider{},
+		providers.ProviderAnthropic: &fakeProvider{proxyResponse: anthropicResp},
+	}
+	svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(providerMap), nil, nil, false, providers.ProviderAnthropic, "claude-sonnet-4-6", nil), hmm.ServingPorts()).
+		WithByokOnly(true)
+
+	// Both subscriptions presented on the authenticated request: a Codex sub
+	// (token + account-id) and a Claude sub.
+	ctx := context.WithValue(context.Background(), credentials.OpenAISubscriptionContextKey{}, "eyJhbGciOiJSUzI1NiJ9.codex.sig")
+	ctx = context.WithValue(ctx, credentials.OpenAIAccountIDContextKey{}, "acct-123")
+	ctx = context.WithValue(ctx, credentials.AnthropicSubscriptionContextKey{}, "sk-ant-oat01-subscription-token")
+
+	body := []byte(`{"model":"gpt-5.5","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+	require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+
+	require.NotNil(t, fr.capturedReq)
+	assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderOpenAI,
+		"the Codex subscription must keep OpenAI eligible")
+	assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderAnthropic,
+		"Codex passthrough must NOT force OpenAI-only when a Claude subscription is also present")
+
+	// Response must be in Responses shape, not chat-completions, proving this
+	// didn't go through the verbatim Codex-backend path.
+	out := rec.Body.String()
+	assert.Contains(t, out, `"object":"response"`)
+	assert.Contains(t, out, `"output_text"`)
+	assert.NotContains(t, out, "chat.completion")
+}
+
+// TestService_WithByokOnly_FiltersUnauthedProvidersFromScorer: with BYOK-only,
+// providers without per-request creds must be excluded, or argmax 402s.
+func TestService_WithByokOnly_FiltersUnauthedProvidersFromScorer(t *testing.T) {
+	body := []byte(`{"model":"claude-opus-4-7","messages":[{"role":"user","content":"hi"}]}`)
+	providerMap := map[string]providers.Client{
+		providers.ProviderAnthropic:  &fakeProvider{},
+		providers.ProviderOpenRouter: &fakeProvider{},
+	}
+
+	t.Run("byok-off keeps every registered provider eligible (selfhost baseline)", func(t *testing.T) {
+		fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"}}
+		svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(providerMap), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts())
+
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		require.NoError(t, svc.ProxyMessages(context.Background(), body, rec, httpReq))
+
+		require.NotNil(t, fr.capturedReq)
+		assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderAnthropic)
+		assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderOpenRouter)
+	})
+
+	t.Run("byok-on with no creds yields empty eligible set", func(t *testing.T) {
+		fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"}}
+		anthropic := &fakeProvider{}
+		clients := map[string]providers.Client{
+			providers.ProviderAnthropic:  anthropic,
+			providers.ProviderOpenRouter: &fakeProvider{},
+		}
+		svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(clients), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts()).
+			WithByokOnly(true)
+
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		// The fake router still selects Anthropic despite the empty set.
+		require.ErrorContains(t, svc.ProxyMessages(t.Context(), body, rec, httpReq), "not translation-eligible")
+		assert.Empty(t, anthropic.proxyBodies)
+
+		require.NotNil(t, fr.capturedReq)
+		assert.Empty(t, fr.capturedReq.EnabledProviders, "BYOK-only: registered providers ineligible without creds")
+	})
+
+	t.Run("byok-on Anthropic surface with x-api-key enables Anthropic only", func(t *testing.T) {
+		// A client x-api-key on the Anthropic surface is a legitimate passthrough
+		// credential and enables Anthropic, but must not leak into OpenRouter or
+		// other OpenAI-compat upstreams on a different inbound surface.
+		fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"}}
+		svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(providerMap), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts()).
+			WithByokOnly(true)
+
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		httpReq.Header.Set("x-api-key", "sk-ant-customer-key")
+		_ = svc.ProxyMessages(context.Background(), body, rec, httpReq)
+
+		require.NotNil(t, fr.capturedReq)
+		assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderAnthropic,
+			"client-supplied x-api-key on the Anthropic surface enables Anthropic")
+		assert.NotContains(t, fr.capturedReq.EnabledProviders, providers.ProviderOpenRouter,
+			"client header on the Anthropic surface must not leak credentials into OpenAI-compat upstreams")
+	})
+
+	t.Run("byok-on Anthropic surface with inbound subscription Bearer enables Anthropic only", func(t *testing.T) {
+		// A Claude subscription OAuth bearer is legitimate Anthropic auth and
+		// enables Anthropic, but must never enable OpenRouter or other
+		// OpenAI-compat upstreams — that cross-provider leak was the 2026-05-13
+		// prod incident (argmax picked OpenRouter, 401'd with no OpenRouter key).
+		fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"}}
+		svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(providerMap), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts()).
+			WithByokOnly(true)
+
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		httpReq.Header.Set("Authorization", "Bearer sk-ant-oat01-claude-code-token")
+		_ = svc.ProxyMessages(context.Background(), body, rec, httpReq)
+
+		require.NotNil(t, fr.capturedReq)
+		assert.Contains(t, fr.capturedReq.EnabledProviders, providers.ProviderAnthropic,
+			"a Claude subscription bearer is valid Anthropic auth and enables Anthropic")
+		assert.NotContains(t, fr.capturedReq.EnabledProviders, providers.ProviderOpenRouter,
+			"inbound Bearer on the Anthropic surface must never leak into OpenRouter (2026-05-13 incident)")
+	})
+}
+
+// Model exclusion flows from installation context or env override into
+// the router.Request that the scorer consumes. Env override wins.
+func TestService_ExcludedModelsThroughRequest(t *testing.T) {
+	body := []byte(`{"model":"claude-opus-4-7","messages":[{"role":"user","content":"hi"}]}`)
+	providerMap := map[string]providers.Client{providers.ProviderAnthropic: &fakeProvider{}}
+
+	t.Run("no override and no installation list → nil", func(t *testing.T) {
+		fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"}}
+		svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(providerMap), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts())
+
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		require.NoError(t, svc.ProxyMessages(context.Background(), body, rec, httpReq))
+
+		require.NotNil(t, fr.capturedReq)
+		assert.Nil(t, fr.capturedReq.Candidates.ExcludedModels)
+	})
+
+	t.Run("installation list populates request", func(t *testing.T) {
+		fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"}}
+		svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(providerMap), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts())
+
+		ctx := context.WithValue(context.Background(), requestcontext.InstallationExcludedModelsContextKey{}, []string{"claude-opus-4-7", "gpt-5"})
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		require.NoError(t, svc.ProxyMessages(ctx, body, rec, httpReq))
+
+		require.NotNil(t, fr.capturedReq)
+		assert.Contains(t, fr.capturedReq.Candidates.ExcludedModels, "claude-opus-4-7")
+		assert.Contains(t, fr.capturedReq.Candidates.ExcludedModels, "gpt-5")
+	})
+
+	t.Run("env override replaces installation list", func(t *testing.T) {
+		fr := &fakeRouter{decision: router.Decision{Provider: providers.ProviderAnthropic, Model: "claude-haiku-4-5"}}
+		svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(providerMap), nil, nil, false, providers.ProviderAnthropic, "claude-haiku-4-5", nil), hmm.ServingPorts()).
+			WithExcludedModelsOverride([]string{"gpt-4o"})
+
+		// Installation list says one thing; override says another. Override wins.
+		ctx := context.WithValue(context.Background(), requestcontext.InstallationExcludedModelsContextKey{}, []string{"claude-opus-4-7"})
+		rec := httptest.NewRecorder()
+		httpReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/messages", strings.NewReader(""))
+		require.NoError(t, svc.ProxyMessages(ctx, body, rec, httpReq))
+
+		require.NotNil(t, fr.capturedReq)
+		assert.Contains(t, fr.capturedReq.Candidates.ExcludedModels, "gpt-4o")
+		assert.NotContains(t, fr.capturedReq.Candidates.ExcludedModels, "claude-opus-4-7")
+		assert.True(t, proxy.NewRoutingCatalog(svc).HasExcludedModelsOverride())
+		assert.Equal(t, []string{"gpt-4o"}, proxy.NewRoutingCatalog(svc).ExcludedModelsOverride())
+	})
+}
+
+// The native Responses body is dispatched verbatim, so the arm's level has to
+// be written onto it — otherwise an effort-qualified arm serves at whatever
+// level the caller sent.
+func TestService_ProxyOpenAIResponses_NativeDispatchAppliesArmEffort(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		armEffort  string
+		wantEffort string
+	}{
+		{name: "arm level within the target's menu", armEffort: "low", wantEffort: "low"},
+		{name: "the top level reaches the wire unclamped", armEffort: "xhigh", wantEffort: "xhigh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeProvider{proxyResponse: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			}}
+			fr := &fakeRouter{decision: router.Decision{
+				Provider: providers.ProviderOpenAI,
+				Model:    "gpt-5.6-luna",
+				Effort:   tc.armEffort,
+				Reason:   "test",
+			}}
+			svc := proxy.WithStrategyPorts(proxy.NewService(fr, dispatch.NewClients(map[string]providers.Client{
+				providers.ProviderOpenAI: provider,
+			}), nil, nil, false, providers.ProviderOpenAI, "gpt-5.6-sol", nil), hmm.ServingPorts())
+
+			ctx := context.WithValue(context.Background(), proxy.ClientIdentityContextKey{}, requestcontext.ClientIdentity{ClientApp: requestcontext.ClientAppOpencode})
+			body := []byte(`{"model":"auto","input":"remove the router","reasoning":{"effort":"medium","summary":"auto"}}`)
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/responses", strings.NewReader(""))
+
+			require.NoError(t, svc.ProxyOpenAIResponses(ctx, body, rec, req))
+			require.Len(t, provider.proxyBodies, 1)
+			assert.Equal(t, tc.wantEffort, gjson.GetBytes(provider.proxyBodies[0], "reasoning.effort").Str)
+			assert.Equal(t, "auto", gjson.GetBytes(provider.proxyBodies[0], "reasoning.summary").Str,
+				"unrelated native fields survive")
+			assert.Equal(t, "remove the router", gjson.GetBytes(provider.proxyBodies[0], "input").Str)
+		})
+	}
+}
+
+func assertContextHeaders(t *testing.T, headers http.Header) {
+	t.Helper()
+	require.Equal(t, "1", headers.Get(requestcontext.HeaderRouterContextVersion))
+	require.Equal(t, "approximate", headers.Get(requestcontext.HeaderRouterContextEstimateKind))
+	require.Equal(t, "8000", headers.Get(requestcontext.HeaderRouterContextReserve))
+	require.NotEmpty(t, headers.Get(requestcontext.HeaderRouterContextEstimate))
+	require.NotEqual(t, "0", headers.Get(requestcontext.HeaderRouterContextEstimate))
+}

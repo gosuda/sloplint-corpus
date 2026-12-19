@@ -1,0 +1,633 @@
+package spec
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/compozy/compozy/internal/tools"
+)
+
+// alwaysOnHardeningAdditions lists the response fields the always-on hardening spec adds
+// (`_dx.md`). Each is additive: existing fields, types and required members stay unchanged.
+var alwaysOnHardeningAdditions = []struct {
+	pathPrefix string
+	keys       []string
+}{
+	// Scheduled jobs, read audits, and heartbeat preferences.
+	{"#/components/schemas/AgentInstancePayload", []string{"triage_remediation"}},
+	{"#/components/schemas/AgentInstanceCheckInPayload", []string{
+		"read_evidence",
+		"read_status",
+		"unsatisfied_reads",
+	}},
+	{"#/components/schemas/AgentInstanceCheckRequest", []string{"mode", "instruction", "required_reads"}},
+	{"#/components/schemas/AgentInstanceCheckResponse", []string{"preview", "state"}},
+	{"#/components/schemas/AgentInstanceOccurrenceResponse", []string{
+		"preview",
+		"preview_proposals",
+		"preview_summary",
+		"read_evidence",
+		"read_status",
+		"tool_calls",
+		"unsatisfied_reads",
+	}},
+	{"#/components/schemas/AgentInstanceReportPayload", []string{
+		"dispositions",
+		"read_evidence",
+		"read_status",
+		"summary",
+		"unsatisfied_reads",
+	}},
+	{"#/components/schemas/CheckInProposalSummary", []string{"dispositions"}},
+	{"#/components/schemas/CheckInToolCall", []string{"matched_read_ids"}},
+	{"#/components/schemas/CheckInToolSummary", []string{"errors"}},
+	{"#/components/schemas/HeartbeatPreferencesPayload", []string{"active_days", "timezone"}},
+	{"#/components/schemas/HeartbeatFrontmatterPreferencesPayload", []string{"active_days", "timezone"}},
+	{"#/components/schemas/HeartbeatTimeWindowPayload", []string{"days"}},
+	{"#/components/schemas/ScheduleSpec", []string{"timezone"}},
+	{"#/components/schemas/CreateJobRequest", []string{
+		"delivery_mode",
+		"expires_at",
+		"required_reads",
+		"respect_quiet_window",
+		"target_instance_scope",
+	}},
+	{"#/components/schemas/JobPayload", []string{
+		"delivery_mode",
+		"expires_at",
+		"required_reads",
+		"respect_quiet_window",
+		"target_instance_scope",
+		"last_read_status",
+	}},
+	{"#/components/schemas/UpdateJobRequest", []string{
+		"delivery_mode",
+		"expires_at",
+		"required_reads",
+		"respect_quiet_window",
+		"target_instance_scope",
+		"clear_expires_at",
+	}},
+	// Managed harness controls are optional additions to these exact public contracts.
+	{"#/components/schemas/AgentEffectiveRuntimePayload", []string{"auto_compact_window", "lean_environment"}},
+	{"#/components/schemas/AgentPayload", []string{"auto_compact_window", "lean_environment"}},
+	{"#/components/schemas/CreateAgentPayload", []string{"auto_compact_window", "lean_environment"}},
+	{"#/components/schemas/DuplicateAgentOverrides", []string{"auto_compact_window", "lean_environment"}},
+	{"#/components/schemas/SettingsProviderSettingsPayload", []string{"auto_compact_window"}},
+	{"#/components/schemas/SettingsProviderWritePayload", []string{"auto_compact_window"}},
+	// Check-in sources add only these reviewed fields to the named wire components.
+	{"#/components/schemas/HeartbeatContextProjectionPayload", []string{"sources"}},
+	{"#/components/schemas/AgentInstancePayload", []string{"sources"}},
+	// #1393: only instances expose whether operator acknowledgement can clear attention.
+	{"#/components/schemas/AgentInstancePayload", []string{"attention_dismissible"}},
+	{"#/components/schemas/AgentInstanceCheckResponse", []string{"sources"}},
+	{"#/components/schemas/AgentInstanceCheckDigest", []string{"source"}},
+	{"#/components/schemas/AgentInstanceProposalSource", []string{"source_id", "source_ref", "item_key", "url"}},
+	{"#/components/schemas/AgentInstanceReportSource", []string{"source_id", "source_ref", "item_key", "url"}},
+	// Every session payload: the mode a session runs at, and whether the reviewer fell back.
+	{"#/", []string{"effective_permissions", "permission_mode_degraded"}},
+	// Side chat receipts and catalog wake identities are optional additions to these exact contracts.
+	{"#/components/schemas/SendPromptResultPayload", []string{"side"}},
+	{"#/components/schemas/SessionDeriveErrorPayload", []string{"child_session_id"}},
+	{"#/components/schemas/SessionCatalogEventPayload", []string{"name", "side_session_id"}},
+	// Structured wake classification is optional on durable inputs and their events.
+	{"#/components/schemas/SessionInputPayload", []string{"synthetic_kind"}},
+	{"#/components/schemas/SessionEventPayload", []string{"synthetic_kind"}},
+	// Held diagnostics are optional additions to these three exact contracts.
+	{"#/components/schemas/SendPromptResultPayload", []string{"held_reason", "held_instance_id"}},
+	{"#/components/schemas/SessionInputPayload", []string{"held_reason", "held_instance_id"}},
+	{"#/components/schemas/WorkSignal", []string{"held_reason", "held_instance_id"}},
+	// Queued input rows: input held while an always-on lineage is paused.
+	{"#/", []string{"held"}},
+	// Agent definitions: operator-only approval reach and exceptions.
+	{"#/", []string{"session_approval", "permission_rules"}},
+	// Steer and queue results name the instance main a message reached.
+	{"#/", []string{"target_session_id"}},
+	// Triggers record the scope of the always-on agent they target.
+	{"#/", []string{"target_instance_scope"}},
+	// Agent instances: the spend brake counter, its limit, held wakes and the next wake.
+	{"#/", []string{"unattended_turns", "unattended_turn_limit", "held_wakes", "next_wake"}},
+	// #1849: opt-in instance budgets expose their configured ceilings and daily usage.
+	{"#/components/schemas/AgentInstancePayload", []string{"daily_budget", "daily_budget_usage"}},
+	{"#/components/schemas/AgentInstanceUpdateRequest", []string{"daily_budget"}},
+	// #1293: the operator-only per-instance skill auto-approve toggle, read and changed on its own.
+	{"#/components/schemas/AgentInstancePayload", []string{"skill_auto_approve"}},
+	{"#/components/schemas/AgentInstanceUpdateRequest", []string{"skill_auto_approve"}},
+	// Provider summaries: the reviewer mode the `auto` level selects.
+	{"#/", []string{"reviewer_mode"}},
+	// Agent definitions and reachable peers: the input forms an always-on agent declares.
+	{"#/", []string{"accepts"}},
+	// Extension removal reports whether a built-in was removed permanently and its tombstone time (`_dx.md`).
+	{"#/components/schemas/ManagedExtensionRemovePayload", []string{"permanent", "tombstoned_at"}},
+	// Agent memory add: note (default) or operator rule.
+	{"#/components/schemas/AgentMemoryAddRequest", []string{"kind"}},
+	{"#/paths/~1api~1agents~1{name}~1memory~1entries", []string{"kind"}},
+	// #2126: agent context gains the user clock; settings expose the global zone, the daemon host zone
+	// on General, the schedule zone an unset automation.timezone inherits, and whether it inherits.
+	{"#/paths/~1api~1agent~1context", []string{"clock"}},
+	{"#/components/schemas/AgentContextPayload", []string{"clock"}},
+	{"#/paths/~1api~1settings~1general", []string{
+		"timezone", "host_timezone", "fallback_timezone", "fallback_timezone_source",
+	}},
+	{"#/components/schemas/SettingsGeneralConfigPayload", []string{"timezone"}},
+	{"#/components/schemas/SettingsDaemonRuntimePayload", []string{
+		"host_timezone", "fallback_timezone", "fallback_timezone_source",
+	}},
+	{"#/paths/~1api~1settings~1automation", []string{"inherited_timezone", "timezone_inherited"}},
+	{"#/components/schemas/SettingsAutomationRuntimePayload", []string{"inherited_timezone"}},
+	{"#/components/schemas/SettingsAutomationConfigPayload", []string{"timezone_inherited"}},
+	// Session catalog pages can include an authorized main session summary.
+	{"#/components/schemas/SessionPayload", []string{"instance_summary"}},
+	// #2192: source replacement and profile provider detail are optional additions.
+	{"#/components/schemas/ContinueSessionRequest", []string{"replace_source"}},
+	{"#/components/schemas/SessionDerivationPayload", []string{"replace_source"}},
+	{"#/components/schemas/SessionPayload", []string{"replaced_by_session_id", "supports_source_replacement"}},
+	{"#/components/schemas/WorkspaceDetailPayload", []string{"profile_providers", "profile_providers_unavailable"}},
+	// General settings gain the optional session voice dictation block; omitted keeps the current value.
+	{"#/paths/~1api~1settings~1general", []string{"voice"}},
+	{"#/components/schemas/SettingsGeneralConfigPayload", []string{"voice"}},
+	// Session catalog stream notifications carry the permission request they announce.
+	{"#/paths/~1api~1sessions~1catalog-stream", []string{"action", "kind", "resource"}},
+	// #2141: the attention bell can carry the repair target of an ended MCP OAuth grant.
+	{"#/components/schemas/AttentionNotificationPayload", []string{"mcp_auth"}},
+}
+
+// addAlwaysOnHardeningSchemas copies exactly the approved fields from the current document into
+// the historical baseline, including their required membership, and fails on any other key.
+func addAlwaysOnHardeningSchemas(t *testing.T, baseline map[string]any) {
+	t.Helper()
+	doc := sharedSpecDocument(t)
+	data, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var current map[string]any
+	if err := json.Unmarshal(data, &current); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	// A message to an agent with no instance, or one still starting, now has its own code.
+	for _, code := range []tools.ErrorCode{
+		tools.ErrorCodeAgentInstanceNotFound,
+		tools.ErrorCodeAgentInstanceStarting,
+	} {
+		if addToolErrorCode(baseline, string(code)) == 0 {
+			t.Fatal("approved agent instance tool errors: no historical tool error enums found")
+		}
+	}
+	relaxAutomationCreatePrompt(t, baseline, "/api/automation/triggers")
+	relaxAutomationCreatePrompt(t, baseline, "/api/automation/jobs")
+	addScheduledJobFilters(t, baseline)
+	components := current["components"].(map[string]any)["schemas"].(map[string]any)
+	walker := approvedAdditionWalker{
+		oldComponents: baseline["components"].(map[string]any)["schemas"].(map[string]any),
+		components:    components,
+		seen:          map[string]bool{},
+	}
+	// Align both session streams and the catalog before pairing alternatives by index.
+	addSubagentRemovedStreamEvent(t, baseline, current)
+	addMCPAuthGrantRejectedStreamSchema(t, baseline, walker)
+	walker.copy(baseline["paths"], current["paths"], "#/paths")
+	walker.copy(baseline["components"].(map[string]any)["schemas"], components, "#/components/schemas")
+}
+
+// Add the #2141 event before the walker pairs the stream alternatives by index.
+func addMCPAuthGrantRejectedStreamSchema(t *testing.T, baseline map[string]any, walker approvedAdditionWalker) {
+	t.Helper()
+	const name = "MCPAuthGrantRejectedEventPayload"
+	if walker.components[name] == nil {
+		t.Fatal("approved MCP OAuth grant rejection: current component is missing")
+	}
+	ref := map[string]any{"$ref": "#/components/schemas/" + name}
+	walker.carryComponents(ref)
+	schema := baseline
+	for _, key := range []string{
+		"paths", "/api/sessions/catalog-stream", "get", "responses", "200", "content", specContentTypeEventStream, "schema",
+	} {
+		schema = schema[key].(map[string]any)
+	}
+	schema["oneOf"] = append(schema["oneOf"].([]any), ref)
+}
+
+func approvedAdditionKeys(pointer string) map[string]bool {
+	keys := map[string]bool{}
+	for _, addition := range alwaysOnHardeningAdditions {
+		if strings.HasPrefix(pointer, addition.pathPrefix) {
+			for _, key := range addition.keys {
+				keys[key] = true
+			}
+		}
+	}
+	return keys
+}
+
+// approvedAdditionWalker walks the inlined baseline beside the current document, resolving the
+// current side's component references so both sides compare the same schema.
+type approvedAdditionWalker struct {
+	oldComponents map[string]any
+	components    map[string]any
+	seen          map[string]bool
+}
+
+// alwaysOnHardeningEnumValues are the enum members the spec adds; no existing member is removed.
+var alwaysOnHardeningEnumValues = map[string][]string{
+	"#/components/schemas/WorkSignal/properties/kind":                     {"held_input"},
+	"#/components/schemas/SignalSourceState/properties/kind":              {"held_input"},
+	"#/components/schemas/CreateAgentPayload/properties/permissions":      {"approve-edits", "auto"},
+	"#/components/schemas/DuplicateAgentOverrides/properties/permissions": {"approve-edits", "auto"},
+	"#/components/schemas/SettingsPermissionsPayload/properties/mode":     {"approve-edits", "auto"},
+	"#/components/schemas/GoalCommandResult/properties/reason_code":       {"goal_on_instance_main"},
+	"#/components/schemas/GoalSnapshot/properties/cause":                  {"goal_on_instance_main"},
+	"#/components/schemas/GoalTurn/properties/reason_code":                {"goal_on_instance_main"},
+	"#/components/schemas/HeartbeatWakeDecisionPayload/properties/reason": {
+		"source_poll_in_flight",
+		"quiet",
+		"reported",
+		"cancelled", //nolint:misspell // Stored spelling.
+		"digest_empty",
+		"digest_unchanged",
+		"policy_disabled",
+		"definition_not_always_on",
+		"definition_missing",
+		"no_slot",
+		"hook_cancelled", //nolint:misspell // Stored spelling.
+		"duplicate_suppressed",
+		"triage_unsupported",
+		"triage_output_invalid",
+		"triage_timeout",
+		"triage_interrupted",
+		"triage_config_unavailable",
+		"triage_failed",
+	},
+	"#/components/schemas/HeartbeatWakeEventPayload/properties/reason": {
+		"source_poll_in_flight",
+		"quiet",
+		"reported",
+		"cancelled", //nolint:misspell // Stored spelling.
+		"digest_empty",
+		"digest_unchanged",
+		"policy_disabled",
+		"definition_not_always_on",
+		"definition_missing",
+		"no_slot",
+		"hook_cancelled", //nolint:misspell // Stored spelling.
+		"duplicate_suppressed",
+		"triage_unsupported",
+		"triage_output_invalid",
+		"triage_timeout",
+		"triage_interrupted",
+		"triage_config_unavailable",
+		"triage_failed",
+	},
+	"#/components/schemas/HeartbeatWakeStatePayload/properties/last_reason": {
+		"source_poll_in_flight",
+		"quiet",
+		"reported",
+		"cancelled", //nolint:misspell // Stored spelling.
+		"digest_empty",
+		"digest_unchanged",
+		"policy_disabled",
+		"definition_not_always_on",
+		"definition_missing",
+		"no_slot",
+		"hook_cancelled", //nolint:misspell // Stored spelling.
+		"duplicate_suppressed",
+		"triage_unsupported",
+		"triage_output_invalid",
+		"triage_timeout",
+		"triage_interrupted",
+		"triage_config_unavailable",
+		"triage_failed",
+	},
+	"#/paths/~1api~1automation~1jobs/get/parameters/schema":               {"agent_instance"},
+	"#/paths/~1api~1automation~1triggers/get/parameters/schema":           {"agent_instance"},
+	"#/components/schemas/HeartbeatWakeDecisionPayload/properties/source": {"timer", "instance_check"},
+	"#/components/schemas/HeartbeatWakeByPathRequest/properties/source":   {"timer", "instance_check"},
+	"#/components/schemas/HeartbeatWakeEventPayload/properties/source":    {"timer", "instance_check"},
+	"#/components/schemas/HeartbeatWakeDecisionPayload/properties/result": {
+		"quiet",
+		"cancelled", //nolint:misspell // Stored spelling.
+		"reported",
+	},
+	"#/components/schemas/HeartbeatWakeEventPayload/properties/result": {
+		"quiet",
+		"cancelled", //nolint:misspell // Stored spelling.
+		"reported",
+	},
+	"#/components/schemas/HeartbeatWakeStatePayload/properties/last_result": {
+		"quiet",
+		"cancelled", //nolint:misspell // Stored spelling.
+		"reported",
+	},
+}
+
+// copyApprovedEnum extends a baseline enum with approved members the current document added.
+func copyApprovedEnum(expected, actual map[string]any, pointer, reference string) {
+	oldEnum, okOld := expected["enum"].([]any)
+	newEnum, okNew := actual["enum"].([]any)
+	if !okOld || !okNew || len(newEnum) <= len(oldEnum) {
+		return
+	}
+	for _, value := range oldEnum {
+		if !slices.Contains(newEnum, value) {
+			return
+		}
+	}
+	for _, value := range newEnum {
+		text, _ := value.(string)
+		if !slices.Contains(oldEnum, value) &&
+			!slices.Contains(alwaysOnHardeningEnumValues[pointer], text) &&
+			!slices.Contains(alwaysOnHardeningEnumValues[reference], text) {
+			return // an unapproved member stays a diff the comparison reports
+		}
+	}
+	expected["enum"] = slices.Clone(newEnum)
+}
+
+// underlyingSchema follows a component reference or a nullable oneOf to the schema object the
+// comparison normalizes, returning the original map so edits persist.
+func underlyingSchema(value any, components map[string]any) (any, string) {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return value, ""
+	}
+	reference, _ := object["$ref"].(string)
+	if reference != "" {
+		resolved, found := components[strings.TrimPrefix(reference, "#/components/schemas/")].(map[string]any)
+		if !found {
+			return nil, reference
+		}
+		object = resolved
+	}
+	if alternatives, ok := object["oneOf"].([]any); ok && len(alternatives) == 2 {
+		if null, ok := alternatives[1].(map[string]any); ok && reflect.DeepEqual(null["enum"], []any{nil}) {
+			target, ref := underlyingSchema(alternatives[0], components)
+			if reference == "" {
+				reference = ref
+			}
+			return target, reference
+		}
+	}
+	return object, reference
+}
+
+// carryComponents copies the components an approved field references into the baseline, so the
+// comparison can resolve them; a component the baseline already has is left unchanged.
+func (w approvedAdditionWalker) carryComponents(schema any) {
+	switch node := schema.(type) {
+	case map[string]any:
+		if ref, ok := node["$ref"].(string); ok {
+			name := strings.TrimPrefix(ref, "#/components/schemas/")
+			if _, exists := w.oldComponents[name]; !exists {
+				w.oldComponents[name] = w.components[name]
+				w.carryComponents(w.components[name])
+			}
+		}
+		for _, child := range node {
+			w.carryComponents(child)
+		}
+	case []any:
+		for _, child := range node {
+			w.carryComponents(child)
+		}
+	}
+}
+
+func (w approvedAdditionWalker) copy(oldValue, nextValue any, pointer string) {
+	old, oldRef := underlyingSchema(oldValue, w.oldComponents)
+	next, newRef := underlyingSchema(nextValue, w.components)
+	if old == nil || next == nil {
+		return
+	}
+	if oldRef != "" || newRef != "" {
+		// Inlined baselines repeat a schema per path, so dedupe by object identity, not by name.
+		key := fmt.Sprintf("%p|%p", old, next)
+		if w.seen[key] {
+			return
+		}
+		w.seen[key] = true
+	}
+	switch expected := old.(type) {
+	case map[string]any:
+		actual, ok := next.(map[string]any)
+		if !ok {
+			return
+		}
+		copyApprovedEnum(expected, actual, pointer, newRef)
+		approved := approvedAdditionKeys(pointer)
+		// Inlined historical responses still use the current component's exact allowlist.
+		for key := range approvedAdditionKeys(newRef) {
+			approved[key] = true
+		}
+		childPointer := pointer
+		if newRef != "" {
+			childPointer = newRef
+		}
+		oldProperties, hasOld := expected["properties"].(map[string]any)
+		newProperties, hasNew := actual["properties"].(map[string]any)
+		if hasOld && hasNew {
+			addApprovedSessionDeriveFields(childPointer, oldProperties)
+			added := []string{}
+			for key, schema := range newProperties {
+				if _, exists := oldProperties[key]; !exists && approved[key] {
+					oldProperties[key] = schema
+					w.carryComponents(schema)
+					added = append(added, key)
+				}
+			}
+			copyApprovedRequired(expected, actual, added)
+		}
+		for key, value := range expected {
+			w.copy(value, actual[key], childPointer+"/"+escapePointerToken(key))
+		}
+	case []any:
+		actual, ok := next.([]any)
+		if !ok || len(actual) != len(expected) {
+			return
+		}
+		for index := range expected {
+			w.copy(expected[index], actual[index], pointer)
+		}
+	}
+}
+
+// #1892 adds these optional fields to the two session derivation schemas.
+func addApprovedSessionDeriveFields(schema string, properties map[string]any) {
+	switch schema {
+	case "#/components/schemas/SessionDerivationPayload":
+		for _, field := range []string{"inherited_message_count", "replay_message_count", "replay_omitted_count"} {
+			properties[field] = map[string]any{"type": "integer", "nullable": true}
+		}
+	case "#/components/schemas/SessionDerivePreviewResponse":
+		properties["native_fork_refusal_reason"] = map[string]any{"type": "string"}
+	}
+}
+
+func copyApprovedRequired(expected, actual map[string]any, added []string) {
+	newRequired, ok := actual["required"].([]any)
+	if !ok || len(added) == 0 {
+		return
+	}
+	oldRequired, _ := expected["required"].([]any)
+	for _, key := range added {
+		if slices.Contains(newRequired, any(key)) && !slices.Contains(oldRequired, any(key)) {
+			oldRequired = append(oldRequired, key)
+		}
+	}
+	slices.SortFunc(oldRequired, func(left, right any) int {
+		return strings.Compare(left.(string), right.(string))
+	})
+	expected["required"] = oldRequired
+}
+
+func escapePointerToken(token string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(token, "~", "~0"), "/", "~1")
+}
+
+func addScheduledJobFilters(t *testing.T, baseline map[string]any) {
+	t.Helper()
+	paths := baseline["paths"].(map[string]any)
+	get := paths["/api/automation/jobs"].(map[string]any)["get"].(map[string]any)
+	params := get["parameters"].([]any)
+	for i, param := range params {
+		if param.(map[string]any)["name"] == "target" {
+			get["parameters"] = slices.Insert(params, i+1, any(map[string]any{
+				"name": "agent_name", "in": "query", "schema": map[string]any{"type": "string"},
+			}))
+			return
+		}
+	}
+	t.Fatal("missing historical target filter")
+}
+
+// The automation model requires a prompt for ordinary agent targets.
+func relaxAutomationCreatePrompt(t *testing.T, baseline map[string]any, path string) {
+	t.Helper()
+	node := baseline
+	for _, key := range []string{
+		"paths", path, "post", "requestBody", "content", "application/json", "schema",
+	} {
+		next, ok := node[key].(map[string]any)
+		if !ok {
+			t.Fatalf("approved automation prompt relaxation: missing object %q", key)
+		}
+		node = next
+	}
+	required, ok := node["required"].([]any)
+	if !ok || !slices.Contains(required, any("prompt")) {
+		t.Fatal("approved automation prompt relaxation: historical create request does not require prompt")
+	}
+	node["required"] = slices.DeleteFunc(slices.Clone(required), func(value any) bool { return value == "prompt" })
+}
+
+// The compatibility walker copies approved fields, including required membership.
+// Check the original schema independently before that normalization.
+func TestSourceReplacementSchemas(t *testing.T) {
+	t.Parallel()
+	schemas := sharedSpecDocument(t).Components.Schemas
+	for _, field := range []struct{ schema, name, kind string }{
+		{"ContinueSessionRequest", "replace_source", "boolean"},
+		{"SessionDerivationPayload", "replace_source", "boolean"},
+		{"SessionPayload", "replaced_by_session_id", "string"},
+		{"SessionPayload", "supports_source_replacement", "boolean"},
+		{"WorkspaceDetailPayload", "profile_providers", "array"},
+		{"WorkspaceDetailPayload", "profile_providers_unavailable", "boolean"},
+	} {
+		t.Run("Should preserve optional "+field.schema+"."+field.name, func(t *testing.T) {
+			t.Parallel()
+			ref := schemas[field.schema]
+			if ref == nil || ref.Value == nil {
+				t.Fatalf("missing schema %s", field.schema)
+			}
+			assertNotRequired(t, ref.Value, field.name)
+			property := ref.Value.Properties[field.name]
+			if property == nil || property.Value == nil || !property.Value.Type.Is(field.kind) {
+				t.Fatalf("%s.%s must be a %s", field.schema, field.name, field.kind)
+			}
+		})
+	}
+}
+
+// UT-023 requires two canonical request kinds and a plain string in responses.
+func TestAgentKindRequestSchemas(t *testing.T) {
+	t.Parallel()
+
+	doc := sharedSpecDocument(t)
+	schemas := doc.Components.Schemas
+	for _, name := range []string{"CreateAgentPayload", "DuplicateAgentRequest", "DuplicateAgentOverrides"} {
+		t.Run("Should list the request kinds on "+name, func(t *testing.T) {
+			t.Parallel()
+
+			ref := schemas[name]
+			if ref == nil || ref.Value == nil || ref.Value.Properties["kind"] == nil {
+				t.Fatalf("%s.kind is missing", name)
+			}
+			kind := ref.Value.Properties["kind"].Value
+			if !reflect.DeepEqual(kind.Enum, []any{"on_demand", "always_on"}) ||
+				kind.Description != agentKindRequestDescription {
+				t.Fatalf(
+					"%s.kind = %v %q, want the two canonical kinds and identity description",
+					name,
+					kind.Enum,
+					kind.Description,
+				)
+			}
+		})
+	}
+	for _, name := range []string{"AgentPayload", "GroupedAgentCatalogItemPayload"} {
+		t.Run("Should keep a plain string kind on "+name, func(t *testing.T) {
+			t.Parallel()
+
+			ref := schemas[name]
+			if ref == nil || ref.Value == nil || ref.Value.Properties["kind"] == nil {
+				t.Fatalf("%s.kind is missing", name)
+			}
+			kind := ref.Value.Properties["kind"].Value
+			if len(kind.Enum) != 0 || !kind.Type.Is("string") {
+				t.Fatalf("%s.kind = %v %v, want a plain string", name, kind.Type, kind.Enum)
+			}
+		})
+	}
+}
+
+func assertAlwaysOnHardeningFields(t *testing.T, current map[string]any) {
+	t.Helper()
+	for _, addition := range alwaysOnHardeningAdditions {
+		for _, field := range addition.keys {
+			found := false
+			seenRefs := map[string]bool{}
+			var visit func(any, string)
+			visit = func(value any, pointer string) {
+				switch node := value.(type) {
+				case map[string]any:
+					if ref, ok := node["$ref"].(string); ok && strings.HasPrefix(pointer, addition.pathPrefix) &&
+						!seenRefs[ref] {
+						seenRefs[ref] = true
+						components := current["components"].(map[string]any)["schemas"].(map[string]any)
+						visit(components[strings.TrimPrefix(ref, "#/components/schemas/")], pointer)
+					}
+					if properties, ok := node["properties"].(map[string]any); ok &&
+						strings.HasPrefix(pointer, addition.pathPrefix) {
+						if _, exists := properties[field]; exists {
+							found = true
+						}
+					}
+					for key, child := range node {
+						visit(child, pointer+"/"+escapePointerToken(key))
+					}
+				case []any:
+					for _, child := range node {
+						visit(child, pointer)
+					}
+				}
+			}
+			visit(current, "#")
+			if !found {
+				t.Errorf("approved field %s missing under %s", field, addition.pathPrefix)
+			}
+		}
+	}
+}

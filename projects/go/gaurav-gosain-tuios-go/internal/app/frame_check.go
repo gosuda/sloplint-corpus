@@ -1,0 +1,84 @@
+package app
+
+import (
+	"fmt"
+	"os"
+	"sync"
+
+	uv "github.com/charmbracelet/ultraviolet"
+)
+
+var frameCheckPath = os.Getenv("TUIOS_FRAME_CHECK")
+
+const frameCheckMax = 20
+
+var frameCheckState struct {
+	sync.Mutex
+	written int
+	scratch *frameCanvas
+}
+
+func (m *OS) checkFrame(canvas *frameCanvas, ordered []composedLayer, painted bool, grounds *frameGrounds, desktop ground, panes []directPane, kept bool) {
+	if frameCheckPath == "" || len(panes) == 0 {
+		return
+	}
+	s := &frameCheckState
+	s.Lock()
+	defer s.Unlock()
+	if s.written >= frameCheckMax {
+		return
+	}
+	if s.scratch == nil || s.scratch.Width() != canvas.Width() || s.scratch.Height() != canvas.Height() {
+		s.scratch = &frameCanvas{Buffer: *uv.NewBuffer(canvas.Width(), canvas.Height())}
+	}
+	fresh := s.scratch
+	held := m.heldSource(canvas, kept)
+	fresh.ClearTo(desktop)
+	area := fresh.Bounds()
+	var drawn uint64
+	for _, cl := range ordered {
+		if cl.layer == nil || !cl.bounds.Overlaps(area) {
+			continue
+		}
+		m.drawComposedLayer(fresh, cl, painted, grounds, area)
+		if cl.direct == 0 {
+			continue
+		}
+		if bit := uint64(1) << (cl.direct - 1); drawn&bit == 0 {
+			paneText(fresh, &panes[cl.direct-1], held, m)
+			drawn |= bit
+		}
+	}
+	if len(panes) == 1 && panes[0].lone && drawn == 0 {
+		paneText(fresh, &panes[0], held, m)
+	}
+	for y := range canvas.Lines {
+		for x := range canvas.Lines[y] {
+			a, b := &canvas.Lines[y][x], &fresh.Lines[y][x]
+			if !a.Equal(b) {
+				s.written++
+				reportFrameMiss(fmt.Sprintf("frame differs from a fresh compose at cell %d,%d (kept %v, %d panes from cells): drawn %q %+v, fresh %q %+v (%d layers)\n",
+					x, y, kept, len(panes), a.Content, a.Style, b.Content, b.Style, len(ordered)-1))
+				return
+			}
+		}
+	}
+}
+
+func paneText(fresh *frameCanvas, d *directPane, held *uv.Buffer, m *OS) {
+	if d.held {
+		m.paneCells(fresh, d, false, nil, held)
+		return
+	}
+	r := paneContentRect(d.w).Intersect(fresh.Bounds())
+	uv.NewStyledString(d.w.Terminal.Render()).Draw(fresh, r)
+}
+
+func reportFrameMiss(line string) {
+	f, err := os.OpenFile(frameCheckPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(line)
+}

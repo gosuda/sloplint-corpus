@@ -1,0 +1,82 @@
+package cmds
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/spf13/cobra"
+	"google.golang.org/grpc"
+	cmdutil "k8s.io/kubectl/pkg/cmd/util"
+	"k8s.io/kubectl/pkg/util/i18n"
+	"k8s.io/kubectl/pkg/util/templates"
+	"k8s.io/utils/ptr"
+
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/daemon/rpc"
+	"github.com/wencaiwulue/kubevpn/v2/pkg/handler"
+	plog "github.com/wencaiwulue/kubevpn/v2/pkg/log"
+)
+
+func CmdDisconnect(f cmdutil.Factory) *cobra.Command {
+	var all = false
+	cmd := &cobra.Command{
+		Use:   "disconnect [CONNECTION_ID]",
+		Short: i18n.T("Disconnect from kubernetes cluster network"),
+		Long: templates.LongDesc(i18n.T(`
+		Disconnect from kubernetes cluster network
+		
+		This command is to disconnect from cluster. after use command 'kubevpn connect',
+		you can use this command to disconnect from a specific cluster. 
+
+		- Before disconnect, it will leave proxy resource and sync resource if resource depends on this cluster. 
+		- After disconnect, it will also cleanup DNS and host.
+		`)),
+		Example: templates.Examples(i18n.T(`
+		# disconnect from special connection id
+        kubevpn disconnect 03dc50feb8c3
+		# disconnect from all cluster
+		kubevpn disconnect --all
+		`)),
+		PreRunE: func(cmd *cobra.Command, args []string) (err error) {
+			cmd.SetContext(plog.WithLogger(cmd.Context(), plog.NewClientLogger()))
+			err = daemon.StartupDaemon(cmd.Context())
+			return err
+		},
+		Args: func(cmd *cobra.Command, args []string) error {
+			if err := cobra.MaximumNArgs(1)(cmd, args); err != nil {
+				return err
+			}
+			if (len(args) == 1) == all {
+				return fmt.Errorf("specify exactly one connection ID or --all")
+			}
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var id string
+			if len(args) > 0 {
+				id = args[0]
+			}
+			cli, err := daemon.GetClient(false)
+			if err != nil {
+				return err
+			}
+			req := &rpc.DisconnectRequest{
+				ConnectionID: &id,
+				All:          ptr.To(all),
+				Level:        plog.GetLogLevel(),
+			}
+			_, err = runRPCStream[rpc.DisconnectRequest, rpc.DisconnectResponse](cmd.Context(), func(ctx context.Context) (grpc.ClientStream, error) {
+				return cli.Disconnect(ctx)
+			}, req, os.Stdout)
+			if err != nil {
+				return err
+			}
+			printSuccess(os.Stdout, "Disconnect completed")
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&all, "all", all, "Disconnect all cluster, disconnect from all cluster network")
+	handler.AddDebugFlag(cmd.Flags())
+	return cmd
+}

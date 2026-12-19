@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/anuraghazra/github-readme-stats
+rev: d650a91e4535387e8d9c67a90e8dbaa557d29ed4
+retrieved: 2026-12-19
+spdx: MIT
+subset: api/gist.js, api/index.js, api/pin.js, api/status/pat-info.js, api/status/up.js, api/top-langs.js, api/wakatime.js, eslint.config.mjs, express.js, jest.bench.config.js, jest.config.js, jest.e2e.config.js, scripts/close-stale-theme-prs.js, scripts/generate-langs-json.js, scripts/generate-theme-doc.js, scripts/helpers.js, scripts/preview-theme.js, src/calculateRank.js, src/cards/gist.js, src/cards/index.js, src/cards/repo.js, src/cards/stats.js, src/cards/top-languages.js, src/cards/wakatime.js, src/common/Card.js, src/common/I18n.js, src/common/access.js, src/common/blacklist.js, src/common/cache.js, src/common/color.js, src/common/envs.js, src/common/error.js, src/common/fmt.js, src/common/http.js, src/common/icons.js, src/common/index.js, src/common/log.js, src/common/ops.js, src/common/retryer.js, src/fetchers/gist.js, src/fetchers/repo.js, src/fetchers/stats.js, src/fetchers/top-languages.js, src/fetchers/wakatime.js, src/index.js, src/translations.js, tests/api.test.js, tests/bench/api.bench.js, tests/bench/calculateRank.bench.js, tests/bench/gist.bench.js, tests/bench/pin.bench.js, tests/bench/utils.js, tests/calculateRank.test.js, tests/card.test.js, tests/color.test.js, tests/e2e/e2e.test.js, tests/fetchGist.test.js, tests/fetchRepo.test.js, tests/fetchStats.test.js, tests/fetchTopLanguages.test.js, tests/fetchWakatime.test.js, tests/flexLayout.test.js, tests/fmt.test.js, tests/gist.test.js, tests/html.test.js, tests/i18n.test.js, tests/ops.test.js, tests/pat-info.test.js, tests/pin.test.js, tests/render.test.js, tests/renderGistCard.test.js, tests/renderRepoCard.test.js, tests/renderStatsCard.test.js, tests/renderTopLanguagesCard.test.js, tests/renderWakatimeCard.test.js, tests/retryer.test.js, tests/status.up.test.js, tests/top-langs.test.js, tests/wakatime.test.js, themes/index.js
+added_by: sloplint-corpus
+reason: anuraghazra/github-readme-stats javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

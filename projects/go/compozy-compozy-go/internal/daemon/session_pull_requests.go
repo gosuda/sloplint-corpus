@@ -1,0 +1,394 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+
+	extensioncontract "github.com/compozy/compozy/internal/extension/contract"
+	"github.com/compozy/compozy/internal/session"
+	"github.com/compozy/compozy/internal/store"
+	"github.com/compozy/compozy/internal/workspace"
+	"github.com/compozy/compozy/internal/worktree"
+)
+
+// displayFailedNames matches the display cache, so a live refresh shows what a cached read does.
+const displayFailedNames = 5
+
+type sessionPullRequestAdapter struct {
+	service  *worktree.PullRequestService
+	resolver worktree.WorkspaceResolver
+	runtime  func() extensionRuntime
+	runner   worktree.GitRunner
+}
+
+func (a sessionPullRequestAdapter) PullRequests(
+	ctx context.Context,
+	keys []session.BranchKey,
+) map[session.BranchKey]session.PullRequestView {
+	return a.pullRequests(ctx, keys, false)
+}
+
+func (a sessionPullRequestAdapter) RequestPullRequests(ctx context.Context, keys []session.BranchKey) {
+	a.pullRequests(ctx, keys, true)
+}
+
+// PullRequestsWithRefresh reads all keys and queues background refreshes for
+// refreshKeys in one workspace/repository resolution pass.
+const pullRequestUnsupportedRemoteCause = "unsupported_remote"
+
+func (a sessionPullRequestAdapter) PullRequestsWithRefresh(
+	ctx context.Context,
+	keys []session.BranchKey,
+	refreshKeys map[session.BranchKey]bool,
+) map[session.BranchKey]session.PullRequestView {
+	resolved := make(map[session.BranchKey]worktree.PullRequestKey, len(keys))
+	repos := make(map[string]string)
+	out := make(map[session.BranchKey]session.PullRequestView, len(keys))
+	var peekList, readList []worktree.PullRequestKey
+	for _, key := range keys {
+		repo, ok := repos[key.WorkspaceID]
+		if !ok {
+			workspace, err := a.resolver.ResolveWorktreeWorkspace(ctx, key.WorkspaceID, "")
+			if err == nil {
+				if identity, keyErr := a.linkRepository(ctx, key.WorkspaceID, workspace.Root); keyErr == nil {
+					repo = identity
+				}
+			}
+			repos[key.WorkspaceID] = repo
+		}
+		if repo == "" {
+			out[key] = session.PullRequestView{
+				Lookup: session.PullRequestLookup{
+					State: session.LookupError,
+					Cause: pullRequestUnsupportedRemoteCause,
+					Stale: true,
+				},
+			}
+			continue
+		}
+		if strings.HasPrefix(repo, localRepositoryPrefix) {
+			out[key] = session.PullRequestView{
+				Lookup: session.PullRequestLookup{State: session.LookupOK},
+			}
+			continue
+		}
+		prKey := worktree.PullRequestKey{WorkspaceID: key.WorkspaceID, RepoKey: repo, Branch: key.Branch}
+		resolved[key] = prKey
+		if refreshKeys[key] {
+			readList = append(readList, prKey)
+		} else {
+			peekList = append(peekList, prKey)
+		}
+	}
+	var readEntries, peekEntries map[worktree.PullRequestKey]worktree.PullRequestEntry
+	if len(readList) > 0 {
+		readEntries = a.service.Read(ctx, readList)
+	}
+	if len(peekList) > 0 {
+		peekEntries = a.service.Peek(ctx, peekList)
+	}
+	for branch, key := range resolved {
+		entry, ok := readEntries[key]
+		if !ok {
+			entry, ok = peekEntries[key]
+		}
+		if !ok {
+			entry = worktree.PullRequestEntry{LookupState: hookAgentEventsPendingKey, Stale: true}
+		}
+		out[branch] = sessionPullRequestView(entry)
+	}
+	return out
+}
+
+func (a sessionPullRequestAdapter) pullRequests(
+	ctx context.Context,
+	keys []session.BranchKey,
+	refresh bool,
+) map[session.BranchKey]session.PullRequestView {
+	resolved := make(map[session.BranchKey]worktree.PullRequestKey, len(keys))
+	repos := make(map[string]string)
+	out := make(map[session.BranchKey]session.PullRequestView, len(keys))
+	for _, key := range keys {
+		repo, ok := repos[key.WorkspaceID]
+		if !ok {
+			workspace, err := a.resolver.ResolveWorktreeWorkspace(ctx, key.WorkspaceID, "")
+			if err == nil {
+				if identity, keyErr := a.linkRepository(ctx, key.WorkspaceID, workspace.Root); keyErr == nil {
+					repo = identity
+				}
+			}
+			repos[key.WorkspaceID] = repo
+		}
+		if repo == "" {
+			out[key] = session.PullRequestView{
+				Lookup: session.PullRequestLookup{
+					State: session.LookupError,
+					Cause: pullRequestUnsupportedRemoteCause,
+					Stale: true,
+				},
+			}
+			continue
+		}
+		if strings.HasPrefix(repo, localRepositoryPrefix) {
+			out[key] = session.PullRequestView{
+				Lookup: session.PullRequestLookup{State: session.LookupOK},
+			}
+			continue
+		}
+		resolved[key] = worktree.PullRequestKey{WorkspaceID: key.WorkspaceID, RepoKey: repo, Branch: key.Branch}
+	}
+	cacheKeys := make([]worktree.PullRequestKey, 0, len(resolved))
+	for _, key := range resolved {
+		cacheKeys = append(cacheKeys, key)
+	}
+	read := a.service.Peek
+	if refresh {
+		read = a.service.Read
+	}
+	entries := read(ctx, cacheKeys)
+	for branch, key := range resolved {
+		entry, ok := entries[key]
+		if !ok {
+			entry = worktree.PullRequestEntry{LookupState: hookAgentEventsPendingKey, Stale: true}
+		}
+		out[branch] = sessionPullRequestView(entry)
+	}
+	return out
+}
+
+func (a sessionPullRequestAdapter) RefreshBranch(
+	ctx context.Context,
+	key session.BranchKey,
+) (session.PullRequestView, error) {
+	workspace, err := a.resolver.ResolveWorktreeWorkspace(ctx, key.WorkspaceID, "")
+	if err != nil {
+		return session.PullRequestView{}, err
+	}
+	repo, err := a.service.RepoKey(ctx, workspace.Root)
+	if err != nil {
+		return session.PullRequestView{
+			Lookup: session.PullRequestLookup{
+				State: session.LookupError,
+				Cause: pullRequestUnsupportedRemoteCause,
+				Stale: true,
+			},
+		}, err
+	}
+	entry, err := a.service.Refresh(
+		ctx,
+		worktree.PullRequestKey{WorkspaceID: key.WorkspaceID, RepoKey: repo, Branch: key.Branch},
+	)
+	return sessionPullRequestView(entry), err
+}
+
+func sessionPullRequestView(entry worktree.PullRequestEntry) session.PullRequestView {
+	view := session.PullRequestView{
+		Lookup: session.PullRequestLookup{
+			State: session.LookupState(entry.LookupState),
+			Cause: entry.LookupCause,
+			Stale: entry.Stale,
+		},
+	}
+	if view.Lookup.State == "" {
+		view.Lookup.State = session.LookupPending
+		view.Lookup.Stale = true
+	}
+	if entry.LookupCause == extensioncontract.ForgeCauseRateLimited && entry.RetryAfter != nil {
+		view.Lookup.RetryAfter = new(*entry.RetryAfter)
+	}
+	facts := entry.Facts
+	if facts == nil {
+		return view
+	}
+	if facts.FetchedAt != nil {
+		view.Lookup.ObservedAt = *facts.FetchedAt
+	}
+	if facts.PRNumber == nil || facts.PRState == nil {
+		return view
+	}
+	checks := session.PullRequestChecks{State: session.ChecksUnknown, FailedNames: []string{}}
+	if facts.Checks != nil {
+		names := facts.Checks.FailedNames[:min(len(facts.Checks.FailedNames), displayFailedNames)]
+		checks = session.PullRequestChecks{
+			State:       session.ChecksState(facts.Checks.State),
+			Passed:      facts.Checks.Passed,
+			Failed:      facts.Checks.Failed,
+			Pending:     facts.Checks.Pending,
+			FailedNames: append([]string{}, names...),
+		}
+	}
+	review, mergeable := session.ReviewDecision(facts.ReviewDecision), session.Mergeable(facts.Mergeable)
+	if review == "" {
+		review = session.ReviewUnknown
+	}
+	if mergeable == "" {
+		mergeable = session.MergeableUnknown
+	}
+	pr := &session.PullRequest{
+		Provider:       facts.Provider,
+		Number:         *facts.PRNumber,
+		URL:            facts.PRURL,
+		Title:          facts.Title,
+		State:          session.PullRequestState(*facts.PRState),
+		Draft:          facts.Draft,
+		HeadSHA:        facts.HeadSHA,
+		Checks:         checks,
+		ReviewDecision: review,
+		Mergeable:      mergeable,
+	}
+	pr.ReadyToMerge = pr.State == session.PullRequestOpen && pr.Draft != nil && !*pr.Draft &&
+		(checks.State == session.ChecksPassing || checks.State == session.ChecksNone) &&
+		(review == session.ReviewApproved || review == session.ReviewNone) &&
+		mergeable == session.MergeableYes &&
+		!entry.Stale &&
+		entry.LookupState == "ok"
+	view.PullRequest = pr
+	return view
+}
+
+type sessionBranchAdapter struct{ runner worktree.GitRunner }
+
+func (a sessionBranchAdapter) CurrentBranch(ctx context.Context, root string) (string, error) {
+	head, _, err := a.runner.Run(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
+	if err != nil {
+		return "", nil
+	} // Detached HEAD and non-repositories have no branch.
+	branch := strings.TrimSpace(string(head))
+	origin, _, originErr := a.runner.Run(ctx, root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
+	if originErr == nil {
+		if branch == strings.TrimPrefix(strings.TrimSpace(string(origin)), "origin/") {
+			return "", nil
+		}
+	} else if branch == "main" || branch == "master" {
+		return "", nil
+	}
+	return branch, nil
+}
+
+// RepositoryKeys resolves shared workspace origins; the caller applies profile
+// ownership to session rows before joining these identities to cached facts.
+func (a sessionPullRequestAdapter) RepositoryKeys(
+	ctx context.Context,
+	scope store.ReadScope,
+	workspaceIDs []string,
+) map[string]string {
+	return a.repositoryKeys(ctx, a.workspaceRoots(ctx, scope, workspaceIDs, false))
+}
+
+// CatalogRepositories takes one root snapshot per read. A failed origin
+// lookup cannot disable default-branch suppression for that workspace.
+func (a sessionPullRequestAdapter) CatalogRepositories(
+	ctx context.Context,
+	scope store.ReadScope,
+	workspaceIDs []string,
+) (map[string]string, map[string][]string) {
+	roots := a.workspaceRoots(ctx, scope, workspaceIDs, true)
+	keys := a.repositoryKeys(ctx, roots)
+	defaults := make(map[string][]string, len(roots))
+	for id, root := range roots {
+		defaults[id] = a.service.DefaultBranchNames(ctx, root)
+	}
+	return keys, defaults
+}
+
+func (a sessionPullRequestAdapter) repositoryKeys(ctx context.Context, roots map[string]string) map[string]string {
+	result := make(map[string]string, len(roots))
+	for id, root := range roots {
+		if key, err := a.linkRepository(ctx, id, root); err == nil {
+			result[id] = key
+		}
+	}
+	return result
+}
+
+// Catalog reads previously made two independent probes. Keep the second
+// attempt for transient errors, never for a confirmed missing root.
+func (a sessionPullRequestAdapter) workspaceRoots(
+	ctx context.Context,
+	scope store.ReadScope,
+	workspaceIDs []string,
+	retryTransient bool,
+) map[string]string {
+	if scope.Validate() != nil {
+		return nil
+	}
+	if workspaceIDs == nil {
+		workspaces, err := a.resolver.ListWorktreeWorkspaces(ctx)
+		if err != nil && retryTransient && ctx.Err() == nil {
+			workspaces, err = a.resolver.ListWorktreeWorkspaces(ctx)
+		}
+		if err != nil {
+			return nil
+		}
+		roots := make(map[string]string, len(workspaces))
+		for _, ws := range workspaces {
+			if ws.ID != "" && ws.ID != "@user" {
+				roots[ws.ID] = ws.Root
+			}
+		}
+		return roots
+	}
+	roots := make(map[string]string, len(workspaceIDs))
+	for _, id := range workspaceIDs {
+		if id == "" || id == "@user" {
+			continue
+		}
+		if _, ok := roots[id]; ok {
+			continue
+		}
+		ws, err := a.resolver.ResolveWorktreeWorkspace(ctx, id, "")
+		if err != nil && retryTransient && ctx.Err() == nil && !errors.Is(err, workspace.ErrWorkspaceRootMissing) {
+			ws, err = a.resolver.ResolveWorktreeWorkspace(ctx, id, "")
+		}
+		if err == nil {
+			roots[id] = ws.Root
+		}
+	}
+	return roots
+}
+
+func (a sessionPullRequestAdapter) DefaultBranches(
+	ctx context.Context,
+	keys []session.BranchKey,
+) map[session.BranchKey]bool {
+	result := make(map[session.BranchKey]bool, len(keys))
+	defaultsByWorkspace := make(map[string][]string)
+	for _, key := range keys {
+		names, ok := defaultsByWorkspace[key.WorkspaceID]
+		if !ok {
+			workspace, err := a.resolver.ResolveWorktreeWorkspace(ctx, key.WorkspaceID, "")
+			if err != nil {
+				defaultsByWorkspace[key.WorkspaceID] = nil
+				continue
+			}
+			names = a.service.DefaultBranchNames(ctx, workspace.Root)
+			defaultsByWorkspace[key.WorkspaceID] = names
+		}
+		if len(names) == 0 {
+			continue
+		}
+		result[key] = slices.Contains(names, strings.TrimSpace(key.Branch))
+	}
+	return result
+}
+
+// Local identities are workspace-scoped and never passed to forge providers.
+const localRepositoryPrefix = "local:"
+
+// linkRepository answers local only when git said there is no usable origin. A lookup that failed
+// or timed out must not save a link under an identity the real origin would then refuse.
+func (a sessionPullRequestAdapter) linkRepository(ctx context.Context, workspaceID, root string) (string, error) {
+	key, err := a.service.RepoKey(ctx, root)
+	if err == nil && key != "" {
+		return key, nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if errors.Is(err, worktree.ErrOriginLookupFailed) || errors.Is(err, context.DeadlineExceeded) {
+		return "", err
+	}
+	return localRepositoryPrefix + workspaceID, nil
+}

@@ -1,0 +1,210 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/compozy/compozy/internal/store"
+)
+
+func (m *Manager) finalizeStopped(ctx context.Context, session *Session, waitErr error) error {
+	owned, err := m.claimOrWaitFinalization(ctx, session)
+	if err != nil || !owned {
+		return err
+	}
+	return m.finalizeStoppedOwned(ctx, session, waitErr, false)
+}
+
+func (m *Manager) finalizeObservedStop(
+	ctx context.Context,
+	session *Session,
+	observed *sessionFinalization,
+	waitErr error,
+) error {
+	owned, err := m.claimOrWaitObservedFinalization(ctx, session, observed)
+	if err != nil || !owned {
+		return err
+	}
+	return m.finalizeStoppedOwned(ctx, session, waitErr, false)
+}
+
+func (m *Manager) finalizeStoppedOwned(
+	ctx context.Context,
+	session *Session,
+	waitErr error,
+	promptOwnsTerminalFailure bool,
+) (err error) {
+	if ctx == nil {
+		return errors.New("session: stopped finalization context is required")
+	}
+	if session == nil {
+		return nil
+	}
+	defer func() {
+		m.finishStoppedFinalization(ctx, session, err)
+	}()
+	if session.pendingStopState() && session.stopTerminalRecorded {
+		return m.finishStoppedPersistence(ctx, session)
+	}
+
+	var errs []error
+	errs = appendLifecycleErr(errs, m.beginStoppingSession(ctx, session))
+	if verifyErr := m.verifySessionProcessExit(session); verifyErr != nil {
+		return errors.Join(append(errs, verifyErr)...)
+	}
+	// A concurrent turn cancellation owns its quiescence receipt until done.
+	// Keep the recorder open through that receipt, as the process watcher does.
+	if pending := session.pendingTurnStop(session.processHandle()); pending != nil {
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			return errors.Join(append(errs, ctx.Err())...)
+		}
+	}
+	var classificationErr error
+	if session.pendingStopState() {
+		classificationErr = m.restoreActiveStopClassification(session)
+	} else {
+		waitErr = m.classifyDaemonShutdownExit(session, waitErr)
+		classificationErr = m.persistStopClassification(ctx, session, waitErr)
+	}
+	errs = appendLifecycleErr(errs, classificationErr)
+	if errors.Is(classificationErr, ErrRecoveryPersistence) {
+		m.dispatchSessionPostStop(ctx, session)
+		return errors.Join(errs...)
+	}
+	if !session.stopProcessExitRecorded {
+		processErr := m.recordProcessExitEvent(ctx, session, waitErr, promptOwnsTerminalFailure)
+		errs = appendLifecycleErr(errs, processErr)
+		session.stopProcessExitRecorded = processErr == nil
+	}
+	if terminalErr := m.recordSessionStoppedEvent(
+		ctx,
+		session,
+		waitErr,
+		promptOwnsTerminalFailure,
+	); terminalErr != nil {
+		errs = appendLifecycleErr(errs, terminalErr)
+		if !session.stopTerminalRecorded {
+			if store.IsStorageUnavailable(terminalErr) && !errors.Is(terminalErr, errStopReceiptPersistence) {
+				errs = appendLifecycleErr(errs, m.markStorageStopped(ctx, session, terminalErr))
+			}
+			m.dispatchSessionPostStop(ctx, session)
+			return errors.Join(append(errs, ErrRecoveryPersistence)...)
+		}
+	}
+
+	errs = appendLifecycleErr(errs, m.finalizeStoppedRuntimeResources(ctx, session, waitErr))
+	errs = appendLifecycleErr(errs, m.closeSessionRecorder(session))
+	session.stopFinalizationErr = errors.Join(errs...)
+	return m.finishStoppedPersistence(ctx, session)
+}
+
+func (m *Manager) finishStoppedFinalization(ctx context.Context, session *Session, err error) {
+	info := session.Info()
+	if err != nil || info.State != StateStopped {
+		m.finishFinalization(session.ID, err)
+		return
+	}
+	// Snapshot post-stop observers before releasing the stop barrier so Stop() callers
+	// cannot observe post-return observer rewiring during finalization cleanup.
+	replyWatches := m.ReplyWatches()
+	subagentService := m.subagentService()
+	// Keep post-stop work drainable while releasing the barrier its transcript reads need.
+	finishDrain := m.trackPromptDrain()
+	defer finishDrain()
+	m.finishFinalization(session.ID, nil)
+	session.drainSupervisionInspection()
+	m.retryChildSettleWake(ctx, info)
+	if replyWatches != nil {
+		replyWatches.OnTurnSettled(ctx, session.ID, "")
+	}
+	if subagentService != nil {
+		m.logSubagentError(subagentService.OnChildSettled(ctx, session.ID))
+	}
+}
+
+// drainSupervisionInspection waits for any in-flight prompt or work-supervision
+// lifecycle-edge publication to exit before a stop boundary returns.
+func (s *Session) drainSupervisionInspection() {
+	if s == nil {
+		return
+	}
+	s.supervisionInspectMu.Lock()
+	defer s.supervisionInspectMu.Unlock()
+}
+
+// Keep the durable receipt pending while reporting the verified process exit truthfully.
+func (m *Manager) markStorageStopped(ctx context.Context, session *Session, cause error) error {
+	failure := sessionFailureFromError(
+		fmt.Errorf("session storage failed; stop history pending: %w", cause),
+		store.FailurePrompt,
+	)
+	session.setStopClassification(store.StopError, failure.Summary)
+	session.setFailure(failure)
+	if err := m.markSessionStopped(ctx, session); err != nil {
+		return err
+	}
+	session.setPendingStopState(true, false)
+	return nil
+}
+
+// finishStoppedPersistence retains the receipt until stop history, Goal cancellation
+// and supervised task recovery settle.
+func (m *Manager) finishStoppedPersistence(ctx context.Context, session *Session) error {
+	if err := m.markSessionStopped(ctx, session); err != nil {
+		m.dispatchSessionPostStop(ctx, session)
+		return errors.Join(session.stopFinalizationErr, err)
+	}
+	if err := m.cancelSessionInteractions(ctx, session.ID, "session-stopped"); err != nil {
+		session.setPendingStopState(true, true)
+		m.dispatchSessionPostStop(ctx, session)
+		return errors.Join(session.stopFinalizationErr, ErrRecoveryPersistence, err)
+	}
+	if err := m.stopSessionGoals(ctx, session.Info()); err != nil {
+		session.setPendingStopState(true, true)
+		m.dispatchSessionPostStop(ctx, session)
+		return errors.Join(session.stopFinalizationErr, ErrRecoveryPersistence, err)
+	}
+	turnID, err := m.sessionStopTurnID(session)
+	if err == nil {
+		err = m.recoverSupervisedWork(ctx, session.Info(), turnID)
+	}
+	if err != nil {
+		session.setPendingStopState(true, true)
+		return errors.Join(session.stopFinalizationErr, ErrRecoveryPersistence, err)
+	}
+	if err := m.removeRecoveredStopReceipt(session.ID); err != nil {
+		session.setPendingStopState(true, true)
+		m.dispatchSessionPostStop(ctx, session)
+		return errors.Join(session.stopFinalizationErr, err)
+	}
+	errs := appendLifecycleErr(nil, session.stopFinalizationErr)
+	m.clearResumeReplay(session.ID)
+
+	m.removeActive(session.ID)
+	if m.hostedMCP != nil {
+		m.hostedMCP.ReleaseSession(session.ID)
+	}
+	m.dispatchSessionPostStop(ctx, session)
+	m.notifyStoppedSession(ctx, session)
+	if _, healthErr := m.persistSessionStoppedHealth(ctx, session, m.now()); healthErr != nil {
+		m.sessionLogger(session).Warn("session: persist stopped health failed", "error", healthErr)
+	}
+	session.clearProviderSecretRedactions()
+
+	return errors.Join(errs...)
+}
+
+// finalizeStoppedRuntimeResources bounds auxiliary I/O independently of the
+// terminal persistence context, so cleanup expiry cannot cancel the final write.
+func (m *Manager) finalizeStoppedRuntimeResources(ctx context.Context, session *Session, waitErr error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLifecycleTimeout)
+	defer cancel()
+	m.dispatchAgentStopped(cleanupCtx, session, session.processHandle(), waitErr)
+	if notifier, ok := m.notifier.(FinalizationNotifier); ok {
+		notifier.OnSessionFinalizing(cleanupCtx, session)
+	}
+	return nil
+}

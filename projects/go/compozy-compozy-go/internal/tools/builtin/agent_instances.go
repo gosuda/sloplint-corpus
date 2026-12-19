@@ -1,0 +1,197 @@
+package builtin
+
+import (
+	"strings"
+
+	toolspkg "github.com/compozy/compozy/internal/tools"
+)
+
+func agentInstanceDescriptors() []toolspkg.Descriptor {
+	var result []toolspkg.Descriptor
+	for _, operation := range []struct {
+		id   toolspkg.ToolID
+		name string
+		read bool
+	}{
+		{toolspkg.ToolIDAgentInstanceCheck, "check", false},
+		{toolspkg.ToolIDAgentInstanceChecks, "checks", false},
+		{toolspkg.ToolIDAgentInstanceSkillAutoApprove, "skill_auto_approve", false},
+		{toolspkg.ToolIDAgentInstanceOccurrence, "occurrence", true},
+		{toolspkg.ToolIDAgentInstanceCreate, descriptorKeywordCreate, false},
+		{toolspkg.ToolIDAgentInstanceList, "list", true},
+		{toolspkg.ToolIDAgentInstancePause, descriptorKeywordPause, false},
+		{toolspkg.ToolIDAgentInstanceResume, descriptorKeywordResume, false},
+		{toolspkg.ToolIDAgentInstanceArchive, descriptorKeywordArchive, false},
+		{toolspkg.ToolIDAgentInstanceUnarchive, "unarchive", false},
+		{toolspkg.ToolIDAgentInstanceEnsureMain, "ensure_main", false},
+		{toolspkg.ToolIDAgentInstanceClearMain, agentInstanceClearMainOperation, false},
+		{toolspkg.ToolIDAgentInstanceProposalDismiss, "proposal_dismiss", false},
+		{toolspkg.ToolIDAgentInstanceProposalPick, "proposal_pick", false},
+		{toolspkg.ToolIDAgentInstanceProposalSnooze, "proposal_snooze", false},
+		{toolspkg.ToolIDAgentInstanceProposalUnsnooze, "proposal_unsnooze", false},
+		{toolspkg.ToolIDAgentInstanceReports, "reports", true},
+		{toolspkg.ToolIDAgentInstanceGet, "get", true},
+		{toolspkg.ToolIDAgentInstanceAway, "away", true},
+		{toolspkg.ToolIDAgentInstanceSeen, "mark_seen", false},
+		{toolspkg.ToolIDAgentInstanceCheckIns, "check_ins", true},
+	} {
+		risk := toolspkg.RiskMutating
+		if operation.read {
+			risk = toolspkg.RiskRead
+		}
+		schema := instanceOperationSchema(operation.id)
+		toolsets := []toolspkg.ToolsetID{toolspkg.ToolsetIDAuthoredContext}
+		if operation.id == toolspkg.ToolIDAgentInstanceUnarchive {
+			toolsets = append(toolsets, toolspkg.ToolsetIDAgents)
+		}
+		description := agentInstanceDescription(operation.name)
+		result = append(result, withAgentInstanceResultViews(nativeDescriptor(
+			operation.id,
+			"agent_instance_"+operation.name,
+			"Agent Instance "+operation.name,
+			description,
+			schema,
+			risk,
+			operation.read,
+			operation.name == descriptorKeywordArchive || operation.name == agentInstanceClearMainOperation,
+			false,
+			toolsets,
+			[]string{descriptorKeywordAgents, "instances"},
+			[]string{"always-on instance", operation.name},
+		)))
+	}
+	result = append(
+		result,
+		nativeDescriptor(
+			toolspkg.ToolIDAgentActivity,
+			"agent_activity",
+			"Agent Activity",
+			"Read agent activity in an authorized workspace",
+			agentInstanceInputSchema,
+			toolspkg.RiskRead,
+			true,
+			false,
+			false,
+			[]toolspkg.ToolsetID{toolspkg.ToolsetIDAuthoredContext},
+			[]string{descriptorKeywordAgents, "activity"},
+			[]string{"agent activity"},
+		),
+	)
+	return result
+}
+
+func instanceOperationSchema(id toolspkg.ToolID) string {
+	schema := agentInstanceInputSchema
+	required := ""
+	switch id {
+	case toolspkg.ToolIDAgentInstanceProposalDismiss,
+		toolspkg.ToolIDAgentInstanceProposalPick,
+		toolspkg.ToolIDAgentInstanceProposalUnsnooze:
+		schema = proposalInputSchema
+	case toolspkg.ToolIDAgentInstanceProposalSnooze:
+		schema = proposalSnoozeInputSchema
+	case toolspkg.ToolIDAgentInstanceChecks, toolspkg.ToolIDAgentInstanceSkillAutoApprove:
+		required = "enabled"
+	case toolspkg.ToolIDAgentInstanceCheck:
+		return instanceCheckInputSchema
+	case toolspkg.ToolIDAgentInstanceOccurrence:
+		required = "occurrence_id"
+	}
+	if required != "" {
+		schema = strings.TrimSuffix(schema, "}") + `,"required":["` + required + `"]}`
+	}
+	return schema
+}
+
+// agentInstanceDescription is the model-facing description of one instance operation.
+func agentInstanceDescription(name string) string {
+	description := "Manage the caller's always-on agent instance: " + name
+	switch name {
+	case "check":
+		return "Run an instance check. Use dry_run to inspect gates. " +
+			"Use read_preview with instruction and required_reads to verify reads without writes."
+	case "occurrence":
+		return "Read a check or preview by occurrence_id. " +
+			"Inspect read_status, read_evidence, unsatisfied_reads, preview_proposals, preview_summary and tool_calls."
+	case "proposal_pick":
+		return "Queue one action proposal in the main session. Only the operator can pick. The proposal index starts at zero."
+	case "proposal_dismiss":
+		return "Permanently dismiss one action proposal. Only the operator can dismiss. The proposal index starts at zero."
+	case "proposal_snooze":
+		return "Snooze one action proposal until a future RFC3339 time within 90 days. " +
+			"Only the operator can snooze. The proposal index starts at zero."
+	case "proposal_unsnooze":
+		return "Clear a proposal snooze. Only the operator can clear it. The proposal index starts at zero."
+	case "list":
+		description += ". Defaults to the caller agent and workspace; only authorized instances are returned. " +
+			"Ordinary active_count spans all workspaces in selected profiles, ignoring filters and pagination; " +
+			"max_active_instances is per profile. Use peers for reachable agents: both capacity fields are zero (unavailable)."
+	case "skill_auto_approve":
+		description = "Turn skill auto-approve on or off for an always-on agent instance. When on, the " +
+			"instance's high-confidence skill lessons that run nothing automatically (no hooks, MCP servers, " +
+			"or scripts in the resulting tree) and only change skills it installed itself are approved " +
+			"without review, at most 3 per UTC day; each is listed with decided_via auto_approve and " +
+			"revertible. Only an operator can turn it on; an agent may only send enabled: false."
+	case "unarchive":
+		description = "Restore an archived always-on instance and its main session. " +
+			"Use the instance ID if the agent has multiple archives."
+	case "ensure_main":
+		description += ". Requires an existing instance; dry_run is not supported. Use agent_instance_get to inspect it."
+	case agentInstanceClearMainOperation:
+		description = "Clear an always-on agent instance's main session: discard its conversation and start a " +
+			"fresh provider thread under the same session id. Queued inputs, agent memory and the instance " +
+			"are kept. Operator only; refused while the main is running a turn; dry_run is not supported. " +
+			"Use it when the main cannot resume, for example after a provider or account change."
+	}
+	return description
+}
+
+// agentInstanceClearMainOperation names the operator-only main-session clear.
+const agentInstanceClearMainOperation = "clear_main"
+
+const proposalInputFields = `{"type":"object","additionalProperties":false,"properties":{
+ "id":{"type":"string","minLength":1},"report_id":{"type":"string","minLength":1},"proposal":{"type":"integer"}`
+const proposalInputSchema = proposalInputFields + `},"required":["id","report_id","proposal"]}`
+
+const proposalSnoozeInputSchema = proposalInputFields + `,"until":{"type":"string"}},"required":["id","report_id","proposal","until"]}`
+
+const instanceInputStart = `{"type":"object","properties":{`
+const agentInstanceInputSchema = instanceInputStart + instanceInputFields
+const instanceCheckInputSchema = instanceInputStart + `
+"mode":{"type":"string","enum":["run","dry_run","read_preview"]},
+"instruction":{"type":"string"},"required_reads":` + requiredReadsSchema + "," + instanceInputFields
+
+const instanceInputFields = `
+"enabled":{"type":"boolean"},"dry_run":{"type":"boolean"},"occurrence_id":{"type":"string"},
+"agent":{"type":"string"},"workspace":{"type":"string"},"id":{"type":"string"},
+"peers":{"type":"boolean"},"all_workspaces":{"type":"boolean"},"state":{"type":"string"},"cursor":{"type":"string"},
+"days":{"type":"integer","minimum":1,"maximum":365},
+"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}`
+
+func withAgentInstanceResultViews(descriptor toolspkg.Descriptor) toolspkg.Descriptor {
+	switch descriptor.ID {
+	case toolspkg.ToolIDAgentInstanceList:
+		descriptor = withResultViews(
+			descriptor,
+			agentInstanceListCompactOutputSchema,
+			string(descriptor.OutputSchema),
+		)
+	case toolspkg.ToolIDAgentInstanceChecks, toolspkg.ToolIDAgentInstanceSkillAutoApprove,
+		toolspkg.ToolIDAgentInstanceCreate,
+		toolspkg.ToolIDAgentInstancePause, toolspkg.ToolIDAgentInstanceResume,
+		toolspkg.ToolIDAgentInstanceArchive, toolspkg.ToolIDAgentInstanceUnarchive, toolspkg.ToolIDAgentInstanceEnsureMain,
+		toolspkg.ToolIDAgentInstanceClearMain, toolspkg.ToolIDAgentInstanceGet:
+		descriptor = withResultViews(
+			descriptor,
+			agentInstanceRecordCompactOutputSchema,
+			string(descriptor.OutputSchema),
+		)
+	}
+	return descriptor
+}
+
+const requiredReadsSchema = `{"type":"array","maxItems":64,"items":{
+ "type":"object","required":["id","tool"],"additionalProperties":false,"properties":{
+ "id":{"type":"string","minLength":1},"tool":{"type":"string","minLength":1},
+ "expected_args":{"type":"object","x-compozy-free-form":true,"additionalProperties":{"type":"string"}},
+ "require_complete":{"type":"boolean"}}}}`

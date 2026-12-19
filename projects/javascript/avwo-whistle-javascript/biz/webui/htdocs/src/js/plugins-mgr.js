@@ -1,0 +1,98 @@
+require('../css/plugins-mgr.css');
+var React = require('react');
+var Dialog = require('./dialog');
+var dataCenter = require('./data-center');
+var util = require('./util');
+var storage = require('./storage');
+var ModalHeader = require('./modal-header');
+
+var REGISTRY_RE = /^--registry=https?:\/\/[^/?]/;
+var SEP_RE = /\s*[|,;\s]+\s*/;
+
+function getRegistry(cmd) {
+  if (!util.notEStr(cmd)) {
+    return;
+  }
+  cmd = cmd.trim().split(SEP_RE);
+  for (var i = 0, len = cmd.length; i < len; i++) {
+    var name = cmd[i].trim();
+    if (REGISTRY_RE.test(name)) {
+      return name.substring(11, 1035);
+    }
+  }
+}
+
+var PluginsMgr = React.createClass({
+  getInitialState: function () {
+    return { list: [] };
+  },
+  handleCallback: function (data, xhr) {
+    if (util.showHandlePluginInfo(data, xhr)) {
+      var registry = getRegistry(this._cmd);
+      if (registry) {
+        dataCenter.plugins.addRegistry({ registry: registry }, function (data) {
+          if (data && data.ec === 0) {
+            storage.set('pluginsRegistry', registry);
+          }
+        });
+      }
+    }
+  },
+  installPlugin: function () {
+    dataCenter.plugins.installPlugins({ cmd: this._cmd  }, this.handleCallback);
+  },
+  installPluginExt: function (plugin) {
+    var installPlugin = dataCenter.createCgi(util.getPluginCgiUrl(plugin.moduleName, plugin.installUrl), false, true);
+    installPlugin({ cmd: this._cmd  }, this.handleCallback);
+  },
+  show: function (cmd, list, isUpdate) {
+    var self = this;
+    list = list || [];
+    self._cmd = cmd;
+    if (!list.length) {
+      return self.installPlugin();
+    }
+    self.refs.dialog.show();
+    self.setState({
+      isUpdate: isUpdate,
+      list: list
+    });
+  },
+  hide: function () {
+    this.refs.dialog.hide();
+  },
+  shouldComponentUpdate: util.scuDlg,
+  render: function () {
+    var self = this;
+    var state = self.state;
+    var list = state.list || [];
+    var isUpdate = state.isUpdate;
+    var actionText = isUpdate ? 'Update' : 'Install';
+
+    return (
+      <Dialog ref="dialog" wstyle="w-plugins-mgr" closable>
+        <ModalHeader>
+          Select {isUpdate ? 'Updater' : 'Installer'}
+        </ModalHeader>
+        <div className="modal-body">
+          <div className="btn btn-primary plugin-mgr-btn" data-dismiss="modal" onClick={self.installPlugin}>
+            {actionText} <span>(Use Default)</span>
+          </div>
+          {
+            list.map(function (item) {
+              var moduleName = item.moduleName;
+              return (
+                <div className="btn btn-default plugin-mgr-btn" data-dismiss="modal"
+                  key={moduleName} onClick={self.installPluginExt.bind(self, item)}>
+                  {actionText} <span>(Use plugin {util.getSimplePluginName(moduleName)})</span>
+                </div>
+              );
+            })
+          }
+        </div>
+      </Dialog>
+    );
+  }
+});
+
+module.exports = PluginsMgr;

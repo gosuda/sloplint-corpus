@@ -1,0 +1,362 @@
+package daemon
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/compozy/compozy/internal/agentinstance"
+	"github.com/compozy/compozy/internal/api/contract"
+	"github.com/compozy/compozy/internal/api/core"
+	"github.com/compozy/compozy/internal/heartbeat"
+	toolspkg "github.com/compozy/compozy/internal/tools"
+	"github.com/compozy/compozy/internal/workspaceaccess"
+)
+
+type nativeInstanceInput struct {
+	Peers         bool                         `json:"peers"`
+	DryRun        bool                         `json:"dry_run"`
+	Mode          string                       `json:"mode"`
+	Instruction   *string                      `json:"instruction"`
+	RequiredReads []heartbeat.RequiredReadSpec `json:"required_reads"`
+	Enabled       *bool                        `json:"enabled"`
+	OccurrenceID  string                       `json:"occurrence_id"`
+	Days          int                          `json:"days"`
+	Agent         string                       `json:"agent"`
+	Workspace     string                       `json:"workspace"`
+	ID            string                       `json:"id"`
+	AllWorkspaces bool                         `json:"all_workspaces"`
+	State         string                       `json:"state"`
+	Cursor        string                       `json:"cursor"`
+	Limit         int                          `json:"limit"`
+}
+
+func (n *daemonNativeTools) agentInstanceBindings() map[toolspkg.ToolID]nativeToolBinding {
+	available := n.dependencyAvailability(
+		func() bool { return n.deps.AgentInstances != nil && n.deps.AgentInstances() != nil },
+	)
+	bindings := make(map[toolspkg.ToolID]nativeToolBinding)
+	for _, id := range []toolspkg.ToolID{
+		toolspkg.ToolIDAgentInstanceCheck,
+		toolspkg.ToolIDAgentInstanceChecks,
+		toolspkg.ToolIDAgentInstanceSkillAutoApprove,
+		toolspkg.ToolIDAgentInstanceOccurrence,
+		toolspkg.ToolIDAgentInstanceCreate,
+		toolspkg.ToolIDAgentInstanceList,
+		toolspkg.ToolIDAgentInstancePause,
+		toolspkg.ToolIDAgentInstanceResume,
+		toolspkg.ToolIDAgentInstanceArchive,
+		toolspkg.ToolIDAgentInstanceUnarchive,
+		toolspkg.ToolIDAgentInstanceEnsureMain,
+		toolspkg.ToolIDAgentInstanceClearMain,
+		toolspkg.ToolIDAgentInstanceProposalDismiss,
+		toolspkg.ToolIDAgentInstanceProposalPick,
+		toolspkg.ToolIDAgentInstanceProposalSnooze,
+		toolspkg.ToolIDAgentInstanceProposalUnsnooze,
+		toolspkg.ToolIDAgentInstanceReports,
+		toolspkg.ToolIDAgentActivity,
+		toolspkg.ToolIDAgentInstanceGet,
+		toolspkg.ToolIDAgentInstanceAway,
+		toolspkg.ToolIDAgentInstanceSeen,
+		toolspkg.ToolIDAgentInstanceCheckIns,
+	} {
+		bindings[id] = nativeToolBinding{call: n.agentInstanceCall, availability: available}
+	}
+	return bindings
+}
+
+func (n *daemonNativeTools) agentInstanceCall(
+	ctx context.Context,
+	scope toolspkg.Scope,
+	req toolspkg.CallRequest,
+) (result toolspkg.ToolResult, callErr error) {
+	if verb, ok := strings.CutPrefix(req.ToolID.String(), "compozy__agent_instance_proposal_"); ok {
+		return n.nativeProposal(ctx, scope, req, verb)
+	}
+	var input nativeInstanceInput
+	if err := decodeNativeInput(req, &input); err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	api := n.deps.AgentInstances()
+	if api == nil {
+		return toolspkg.ToolResult{}, errors.New("agent instances unavailable")
+	}
+	defer func() {
+		callErr = nativeInstanceError(req.ToolID, callErr, api.MaxActiveInstances)
+	}()
+	actor := workspaceaccess.ActorRef{Kind: workspaceaccess.ActorAgentSession, SessionID: scope.SessionID,
+		WorkspaceID: scope.WorkspaceID, AgentName: scope.AgentName, Operator: scope.Operator}
+	if scope.Operator {
+		actor.Kind = workspaceaccess.ActorHuman
+	}
+	if err := input.applyScope(scope, req.ToolID); err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	if req.ToolID == toolspkg.ToolIDAgentActivity {
+		return n.nativeAgentActivity(ctx, scope, req, input, actor)
+	}
+	action := strings.TrimPrefix(req.ToolID.String(), "compozy__agent_instance_")
+	if action == nativeInstanceActionCheck {
+		options, err := input.checkOptions()
+		if err != nil {
+			return toolspkg.ToolResult{}, nativeInputError(req.ToolID, err)
+		}
+		input.Mode = options.Mode
+	}
+	if err := n.authorizeNativeInstanceApproval(ctx, scope, req, input, action); err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	if action == "create" {
+		return n.createNativeInstance(ctx, api, scope, req, input, actor)
+	}
+	query, err := n.nativeInstanceQuery(ctx, scope, &input, actor, action)
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	if action == "list" {
+		return n.listNativeInstances(ctx, api, input, actor, query, req.View)
+	}
+	instance, err := nativeInstanceTarget(ctx, api, actor, input.ID, query)
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	if err := n.authorizeNativeInstanceAction(ctx, api, scope, actor, instance, input, action); err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	if action == "ensure_main" && input.DryRun {
+		return toolspkg.ToolResult{}, nativeInputError(req.ToolID,
+			errors.New("ensure_main does not support dry_run; use agent_instance_get to inspect the instance"))
+	}
+	if action == nativeInstanceActionClearMain {
+		return n.clearNativeInstanceMain(ctx, api, req, instance, input)
+	}
+	return executeNativeInstanceAction(ctx, api, actor, instance, input, action, req.View)
+}
+
+func (input *nativeInstanceInput) applyScope(scope toolspkg.Scope, id toolspkg.ToolID) error {
+	if input.Peers && id != toolspkg.ToolIDAgentInstanceList {
+		return nativeInputError(id, errors.New("peers requires instance list"))
+	}
+	if input.Agent == "" && !input.Peers {
+		input.Agent = scope.AgentName
+	}
+	if input.Workspace == "" && !input.Peers {
+		input.Workspace = scope.WorkspaceID
+	}
+	return nil
+}
+
+func executeNativeInstanceAction(
+	ctx context.Context,
+	api *core.AgentInstanceAPI,
+	actor workspaceaccess.ActorRef,
+	instance agentinstance.Instance,
+	input nativeInstanceInput,
+	action string,
+	view toolspkg.ResultView,
+) (toolspkg.ToolResult, error) {
+	var err error
+	switch action {
+	case nativeInstanceActionCheck:
+		return nativeInstanceCheck(ctx, api, instance.ID, input, actor.Operator)
+	case "checks":
+		if api.CheckSettings == nil {
+			return toolspkg.ToolResult{}, errors.New("instance check settings unavailable")
+		}
+		instance, err = api.CheckSettings.SetChecks(ctx, instance.ID, *input.Enabled)
+	case nativeInstanceActionSkillAutoApprove:
+		// The on-guard already ran in authorizeNativeInstanceAction, before the verb mapping.
+		instance, err = api.SetSkillAutoApprove(ctx, instance.ID, *input.Enabled)
+	case "occurrence":
+		return nativeInstanceOccurrence(ctx, api, instance.ID, input)
+	case nativeInstanceActionGet:
+	case "away":
+		result, err := api.Away(ctx, instance.ID)
+		if err != nil {
+			return toolspkg.ToolResult{}, err
+		}
+		return structuredResult(result, "Instance away")
+	case "mark_seen":
+		return nativeInstanceMarkSeen(ctx, api, instance.ID)
+	case nativeInstanceActionCheckIns:
+		result, err := api.CheckIns(ctx, instance.ID, input.Cursor, input.Limit)
+		if err != nil {
+			return toolspkg.ToolResult{}, err
+		}
+		return structuredResult(result, "Instance check-ins")
+	case "pause":
+		instance, err = api.Service.Pause(ctx, instance.ID, "manual")
+	case "resume":
+		instance, err = api.Service.Resume(ctx, instance.ID, actor)
+	case nativeInstanceActionUnarchive:
+		instance, err = api.Service.Unarchive(ctx, instance.ID, actor)
+	case "archive":
+		err = api.Service.Archive(ctx, instance.ID)
+	case "ensure_main":
+		instance, err = api.Service.EnsureMain(ctx, instance.ID)
+	case nativeInstanceActionReports:
+		return nativeInstanceReports(ctx, api, instance.ID, input)
+	default:
+		return toolspkg.ToolResult{}, errors.New("unsupported instance operation")
+	}
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	payload, err := api.Payload(ctx, instance)
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	return agentInstanceRecordViews.result(view, payload)
+}
+
+func nativeInstanceReports(
+	ctx context.Context,
+	api *core.AgentInstanceAPI,
+	id string,
+	input nativeInstanceInput,
+) (toolspkg.ToolResult, error) {
+	switch input.State {
+	case "", hookAgentEventsPendingKey, "reserved", "delivered", "indeterminate":
+	default:
+		return toolspkg.ToolResult{}, errors.New("invalid report state")
+	}
+	query := agentinstance.ReportQuery{InstanceID: id, State: input.State, Limit: input.Limit}
+	if input.Cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(input.Cursor)
+		if err != nil {
+			return toolspkg.ToolResult{}, err
+		}
+		parts := strings.Split(string(raw), "\n")
+		if len(parts) != 4 || parts[0] != id || parts[3] != input.State {
+			return toolspkg.ToolResult{}, errors.New("invalid report cursor")
+		}
+		query.AfterCreatedAt, err = time.Parse(time.RFC3339Nano, parts[1])
+		if err != nil {
+			return toolspkg.ToolResult{}, err
+		}
+		query.AfterID = parts[2]
+	}
+	result, err := api.ReportsPage(ctx, query)
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+
+	return structuredResult(result, "Instance reports")
+}
+
+func (input nativeInstanceInput) checkOptions() (heartbeat.CheckRequest, error) {
+	req := contract.AgentInstanceCheckRequest{
+		DryRun:        input.DryRun,
+		Mode:          input.Mode,
+		Instruction:   input.Instruction,
+		RequiredReads: input.RequiredReads,
+	}
+	return req.Options()
+}
+
+func nativeInstanceCheck(
+	ctx context.Context,
+	api *core.AgentInstanceAPI,
+	id string,
+	input nativeInstanceInput, operator bool,
+) (toolspkg.ToolResult, error) {
+	if api.Checks == nil {
+		return toolspkg.ToolResult{}, errors.New("instance checks unavailable")
+	}
+	options, err := input.checkOptions()
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	options.InstanceID, options.CallerIsOp = id, operator
+	result, err := api.Checks.CheckWithOptions(ctx, options)
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	response := core.AgentInstanceCheckResponse(result)
+	return structuredResult(response, "Instance check")
+}
+
+func nativeInstanceOccurrence(
+	ctx context.Context,
+	api *core.AgentInstanceAPI,
+	id string,
+	input nativeInstanceInput,
+) (toolspkg.ToolResult, error) {
+	reader, ok := api.Store.(core.AgentInstanceOccurrenceReader)
+	if !ok {
+		return toolspkg.ToolResult{}, errors.New("instance occurrences unavailable")
+	}
+	if strings.TrimSpace(input.OccurrenceID) == "" {
+		return toolspkg.ToolResult{}, errors.New("occurrence_id is required")
+	}
+	result, err := reader.Occurrence(ctx, id, input.OccurrenceID)
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	return structuredResult(
+		core.AgentInstanceOccurrenceResponse(result),
+		"Instance occurrence",
+	)
+}
+
+// nativeInstanceMarkSeen delegates acknowledgement to the shared operator API.
+func nativeInstanceMarkSeen(ctx context.Context, api *core.AgentInstanceAPI, id string) (toolspkg.ToolResult, error) {
+	at, err := api.MarkSeen(ctx, id, time.Now())
+	if err != nil {
+		return toolspkg.ToolResult{}, err
+	}
+	return structuredResult(contract.AgentInstanceSeenResponse{LastSeenAt: at}, "Instance marked seen")
+}
+
+const (
+	nativeInstanceStateArchived   = "archived"
+	nativeInstanceActionUnarchive = "unarchive"
+	nativeInstanceActionCheck     = "check"
+	nativeInstanceActionGet       = "get"
+	nativeInstanceActionCheckIns  = "check_ins"
+	nativeInstanceActionReports   = "reports"
+	// nativeInstanceActionSkillAutoApprove is compozy__agent_instance_skill_auto_approve.
+	nativeInstanceActionSkillAutoApprove = "skill_auto_approve"
+)
+
+func (n *daemonNativeTools) listNativeInstances(ctx context.Context, api *core.AgentInstanceAPI,
+	input nativeInstanceInput, actor workspaceaccess.ActorRef,
+	query agentinstance.ListQuery, view toolspkg.ResultView) (toolspkg.ToolResult, error) {
+	if input.Peers {
+		query.AllWorkspaces = input.AllWorkspaces || input.Workspace == ""
+		page, err := api.PeersPage(ctx, query, actor, n.deps.WorkspaceAccess, "")
+		if err != nil {
+			return toolspkg.ToolResult{}, err
+		}
+		return agentInstancePeersViews.result(view, page)
+	}
+	return nativeInstanceList(ctx, api, actor, query, view)
+}
+
+func nativeInstanceError(id toolspkg.ToolID, err error, maxActive int) error {
+	if errors.Is(err, agentinstance.ErrConflict) {
+		message := agentinstance.ErrorMessage(err, maxActive)
+		conflict := toolspkg.NewToolError(toolspkg.ErrorCode(agentinstance.ErrConflict.Error()), id, message, err)
+		conflict.HTTPStatus, conflict.PublicMessage = 409, message
+		return conflict
+	}
+	if errors.Is(err, agentinstance.ErrNotFound) {
+		return toolspkg.NewToolError(toolspkg.ErrorCodeAgentInstanceNotFound, id,
+			"This agent instance was not found in the selected scope.", err)
+	}
+	if errors.Is(err, agentinstance.ErrSkillAutoApproveOperatorOnly) {
+		// The domain code travels in its own field with the HTTP route's status and human message.
+		code := agentinstance.ErrSkillAutoApproveOperatorOnly.Error()
+		toolErr := toolspkg.NewToolError(toolspkg.ErrorCode(code), id, agentinstance.ErrorMessage(err, maxActive), err)
+		toolErr.HTTPStatus = 403
+		toolErr.PublicMessage = toolErr.Message
+		return toolErr
+	}
+	if message := agentinstance.ErrorMessage(err, maxActive); message != "" {
+		return fmt.Errorf("%w: %s", err, message)
+	}
+	return err
+}

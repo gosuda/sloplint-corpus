@@ -1,0 +1,334 @@
+// Package core provides the shared transport-facing API layer used by HTTP and UDS bindings.
+package core
+
+import (
+	"context"
+	"time"
+
+	"github.com/compozy/compozy/internal/soul"
+
+	"github.com/compozy/compozy/internal/api/contract"
+	automationpkg "github.com/compozy/compozy/internal/automation"
+	compozyconfig "github.com/compozy/compozy/internal/config"
+	"github.com/compozy/compozy/internal/heartbeat"
+	hookspkg "github.com/compozy/compozy/internal/hooks"
+	"github.com/compozy/compozy/internal/modelcatalog"
+	"github.com/compozy/compozy/internal/providerusage"
+
+	"github.com/compozy/compozy/internal/observe"
+	"github.com/compozy/compozy/internal/resources"
+	"github.com/compozy/compozy/internal/session"
+	"github.com/compozy/compozy/internal/skills"
+
+	"github.com/compozy/compozy/internal/store"
+	"github.com/compozy/compozy/internal/support"
+	toolspkg "github.com/compozy/compozy/internal/tools"
+	"github.com/compozy/compozy/internal/vault"
+	workspacepkg "github.com/compozy/compozy/internal/workspace"
+)
+
+// AgentLoader loads one parsed AGENT.md definition.
+type AgentLoader func(name string, homePaths compozyconfig.HomePaths) (compozyconfig.AgentDef, error)
+
+// AgentCatalog exposes projected resource-backed agent definitions.
+type AgentCatalog interface {
+	ListAgents(ctx context.Context) ([]AgentCatalogEntry, error)
+	ListAgentsForWorkspace(context.Context, *workspacepkg.ResolvedWorkspace) ([]AgentCatalogEntry, error)
+	GetAgent(ctx context.Context, name string) (AgentCatalogEntry, error)
+}
+
+// AgentCatalogEntry carries one definition with its durable ownership scope.
+type AgentCatalogEntry struct {
+	MemoryOrigin string
+	PackageOwned bool
+	Def          compozyconfig.AgentDef
+	Origin       contract.AgentOrigin
+	WorkspaceID  string
+}
+
+// AgentDefinitionSync converges authored definitions into runtime projections.
+type AgentDefinitionSync interface {
+	Sync(ctx context.Context) error
+}
+
+// ModelCatalogService exposes daemon-owned provider model catalog reads and refreshes.
+type ModelCatalogService interface {
+	modelcatalog.Service
+}
+
+// Observer is the observability surface exposed by API transports.
+type Observer interface {
+	QueryEvents(ctx context.Context, query store.EventSummaryQuery) ([]store.EventSummary, error)
+	EventSequenceHead(ctx context.Context) (int64, error)
+	QueryHookCatalog(ctx context.Context, filter hookspkg.CatalogFilter) ([]hookspkg.CatalogEntry, error)
+	QueryHookRuns(ctx context.Context, query store.HookRunQuery) ([]hookspkg.HookRunRecord, error)
+	QueryHookEvents(ctx context.Context, filter hookspkg.EventFilter) ([]hookspkg.EventDescriptor, error)
+	QueryTokenStats(ctx context.Context, query store.TokenStatsQuery) ([]store.TokenStats, error)
+	Health(ctx context.Context) (observe.Health, error)
+	QueryObserveOverview(ctx context.Context, query observe.OverviewQuery) (observe.OverviewView, error)
+}
+
+// AgentContextService assembles the bounded situation payload for a validated agent session.
+type AgentContextService interface {
+	ContextForSession(ctx context.Context, info *session.Info) (contract.AgentContextPayload, error)
+}
+
+// SessionHealthReader reads metadata-only session health rows.
+type SessionHealthReader interface {
+	GetSessionHealth(ctx context.Context, sessionID string) (heartbeat.SessionHealth, error)
+}
+
+// SessionHealthPageReader returns health for one bounded session catalog page
+// without per-session metadata or store reads.
+type SessionHealthPageReader interface {
+	SessionHealthForPage(ctx context.Context, infos []*session.Info) (map[string]heartbeat.SessionHealth, error)
+}
+
+// RolesStatusProvider projects effective role configuration without simulating an invocation.
+type RolesStatusProvider interface {
+	RoleStatuses(ctx context.Context, workspaceID string) ([]contract.RoleStatus, error)
+	RoleStatus(ctx context.Context, workspaceID, role string) (contract.RoleStatus, error)
+}
+
+// OnboardingStore persists the global first-run onboarding completion flag.
+type OnboardingStore interface {
+	store.OnboardingStore
+}
+
+// SupportBundleService exposes daemon-owned support bundle operations to transports.
+type SupportBundleService interface {
+	Create(ctx context.Context, req support.CreateRequest) (support.Operation, error)
+	Get(ctx context.Context, operationID string) (support.Operation, error)
+	DownloadPath(ctx context.Context, operationID string) (support.Operation, string, error)
+}
+
+// SkillsRegistry exposes the daemon-owned skill catalog.
+type SkillsRegistry interface {
+	Get(name string) (*skills.Skill, bool)
+	List() []*skills.Skill
+	ForWorkspace(ctx context.Context, resolved *workspacepkg.ResolvedWorkspace) ([]*skills.Skill, error)
+	ForAgent(ctx context.Context, resolved *workspacepkg.ResolvedWorkspace, agentName string) ([]*skills.Skill, error)
+	ForAgentDef(
+		ctx context.Context,
+		resolved *workspacepkg.ResolvedWorkspace,
+		agent compozyconfig.AgentDef,
+	) ([]*skills.Skill, error)
+	LoadContent(ctx context.Context, skill *skills.Skill) (string, error)
+	LoadResource(ctx context.Context, skill *skills.Skill, relativePath string) (string, error)
+	SetEnabled(name string, resolved *workspacepkg.ResolvedWorkspace, enabled bool) error
+	SetEnabledForAgent(name string, resolved *workspacepkg.ResolvedWorkspace, agentName string, enabled bool) error
+}
+
+// ProfileSkillsRegistry exposes personal-profile skill projections when supported.
+type ProfileSkillsRegistry interface {
+	ForProfile(ctx context.Context, profileName string, profileRoot string) ([]*skills.Skill, error)
+}
+
+// SkillsRegistryRefresher refreshes the daemon global skill catalog after on-disk mutations.
+type SkillsRegistryRefresher interface {
+	RefreshGlobal(ctx context.Context) error
+}
+
+// SkillExposureRootsProvider returns the exact active roots for one resolved catalog scope.
+type SkillExposureRootsProvider interface {
+	ExposureRoots(resolved *workspacepkg.ResolvedWorkspace) []compozyconfig.SkillRootSpec
+}
+
+// SkillResourceSyncer synchronizes resource-backed skill declarations after on-disk mutations.
+type SkillResourceSyncer interface {
+	SyncSkills(ctx context.Context) error
+}
+
+// VaultService exposes redacted secret metadata and write-only mutations to API transports.
+type VaultService interface {
+	GetMetadata(ctx context.Context, ref string) (vault.Metadata, error)
+	ListMetadata(ctx context.Context, prefix string) ([]vault.Metadata, error)
+	PutSecret(ctx context.Context, ref string, kind string, plaintext string) (vault.Metadata, error)
+	DeleteSecret(ctx context.Context, ref string) error
+}
+
+// SettingsRestartOperation is the daemon-owned restart record exposed to settings transports.
+type SettingsRestartOperation struct {
+	OperationID        string
+	Status             string
+	OldPID             int
+	OldStartedAt       time.Time
+	OldSocketPath      string
+	NewPID             int
+	ActiveSessionCount int
+	FailureReason      string
+	StartedAt          time.Time
+	UpdatedAt          time.Time
+	CompletedAt        *time.Time
+	Progress           *SettingsRestartProgress
+}
+
+// SettingsRestartProgress is the replacement daemon's latest data-migration progress.
+type SettingsRestartProgress struct {
+	Phase     string
+	Stage     string
+	Completed int64
+	Total     int64
+	UpdatedAt time.Time
+}
+
+// SettingsRestartController exposes the daemon-owned restart action and persisted status surface.
+type SettingsRestartController interface {
+	RequestRestart(ctx context.Context) (SettingsRestartOperation, error)
+	GetRestartOperation(ctx context.Context, operationID string) (SettingsRestartOperation, error)
+}
+
+// ResourceService exposes the operator-facing desired-state CRUD surface to API transports.
+type ResourceService interface {
+	List(ctx context.Context, filter resources.ResourceFilter) ([]resources.RawRecord, error)
+	Get(ctx context.Context, kind resources.ResourceKind, id string) (resources.RawRecord, error)
+	Put(ctx context.Context, draft resources.RawDraft) (resources.RawRecord, error)
+	Delete(ctx context.Context, kind resources.ResourceKind, id string, expectedVersion int64) error
+}
+
+// ToolRegistry exposes registry projection and dispatch without binding API handlers to backend packages.
+type ToolRegistry interface {
+	List(ctx context.Context, scope toolspkg.Scope) ([]toolspkg.ToolView, error)
+	Search(ctx context.Context, scope toolspkg.Scope, q toolspkg.SearchQuery) ([]toolspkg.ToolView, error)
+	Get(ctx context.Context, scope toolspkg.Scope, id toolspkg.ToolID) (toolspkg.ToolView, error)
+	Call(ctx context.Context, scope toolspkg.Scope, req toolspkg.CallRequest) (toolspkg.ToolResult, error)
+}
+
+// ToolsetRegistry exposes named toolset projections.
+type ToolsetRegistry interface {
+	ListToolsets(ctx context.Context, scope toolspkg.Scope) ([]toolspkg.ToolsetView, error)
+	GetToolset(ctx context.Context, scope toolspkg.Scope, id toolspkg.ToolsetID) (toolspkg.ToolsetView, error)
+}
+
+// ToolApprovalIssuer mints local one-shot approval references for operator transports.
+type ToolApprovalIssuer interface {
+	CreateToolApproval(
+		ctx context.Context,
+		scope toolspkg.Scope,
+		req toolspkg.ApprovalTokenRequest,
+	) (toolspkg.ApprovalTokenGrant, error)
+}
+
+// ToolApprovalGrantService manages workspace-scoped remembered native-tool approval decisions.
+type ToolApprovalGrantService interface {
+	toolspkg.ApprovalGrantStore
+}
+
+// AutomationManager exposes automation state and control surfaces to the API layer.
+type AutomationManager interface {
+	LatestRunsByOwner(
+		ctx context.Context,
+		owner automationpkg.RunOwnerKind,
+		ids []string,
+	) (map[string]automationpkg.Run, error)
+	ListSuggestions(
+		ctx context.Context,
+		readScope store.ReadScope,
+		workspaceRef string,
+		status automationpkg.SuggestionStatus,
+	) ([]automationpkg.Suggestion, error)
+	AcceptSuggestion(
+		ctx context.Context,
+		profileID string,
+		workspaceRef string,
+		suggestionID string,
+	) (automationpkg.SuggestionAcceptance, error)
+	DismissSuggestion(
+		ctx context.Context,
+		profileID string,
+		workspaceRef string,
+		suggestionID string,
+	) (automationpkg.Suggestion, error)
+	ListJobs(ctx context.Context, query automationpkg.JobListQuery) (automationpkg.JobListPage, error)
+	Jobs(ctx context.Context) ([]automationpkg.Job, error)
+	GetJob(ctx context.Context, id string) (automationpkg.Job, error)
+	CreateJob(ctx context.Context, job automationpkg.Job) (automationpkg.Job, error)
+	UpdateJob(ctx context.Context, job automationpkg.Job) (automationpkg.Job, error)
+	DeleteJob(ctx context.Context, id string) error
+	StartJob(ctx context.Context, id string, waitTimeout time.Duration) (automationpkg.Run, error)
+	ListTriggers(ctx context.Context, query automationpkg.TriggerListQuery) (automationpkg.TriggerListPage, error)
+	Triggers(ctx context.Context) ([]automationpkg.Trigger, error)
+	GetTrigger(ctx context.Context, id string) (automationpkg.Trigger, error)
+	CreateTrigger(
+		ctx context.Context,
+		trigger automationpkg.Trigger,
+		webhookSecret automationpkg.WebhookSecretWrite,
+	) (automationpkg.Trigger, error)
+	UpdateTrigger(
+		ctx context.Context,
+		trigger automationpkg.Trigger,
+		webhookSecret *automationpkg.WebhookSecretWrite,
+	) (automationpkg.Trigger, error)
+	DeleteTrigger(ctx context.Context, id string) error
+	ListRuns(ctx context.Context, query automationpkg.RunQuery) ([]automationpkg.Run, error)
+	Runs(ctx context.Context, query automationpkg.RunQuery) ([]automationpkg.Run, error)
+	GetRun(ctx context.Context, id string) (automationpkg.Run, error)
+	CancelRun(ctx context.Context, id string) (automationpkg.Run, error)
+	Status(ctx context.Context) (automationpkg.ManagerStatus, error)
+	SetJobEnabled(ctx context.Context, id string, enabled bool) (automationpkg.Job, error)
+	SetTriggerEnabled(ctx context.Context, id string, enabled bool) (automationpkg.Trigger, error)
+	HandleWebhook(ctx context.Context, request automationpkg.WebhookRequest) (automationpkg.TriggerResult, error)
+}
+
+// WorkspaceService exposes workspace registration and resolution to the API layer.
+type WorkspaceService interface {
+	SetArchived(ctx context.Context, ref string, archived bool) (workspacepkg.Workspace, error)
+	Register(ctx context.Context, opts workspacepkg.RegisterOptions) (workspacepkg.Workspace, error)
+	Unregister(ctx context.Context, id string) error
+	Update(ctx context.Context, id string, opts workspacepkg.UpdateOptions) error
+	List(ctx context.Context) ([]workspacepkg.Workspace, error)
+	Get(ctx context.Context, idOrNameOrPath string) (workspacepkg.Workspace, error)
+	ResolveRegistration(ctx context.Context, ref string) (workspacepkg.Workspace, error)
+	Resolve(ctx context.Context, idOrNameOrPath string) (workspacepkg.ResolvedWorkspace, error)
+	ResolveOrRegister(ctx context.Context, path string) (workspacepkg.ResolvedWorkspace, error)
+}
+
+// SoulHistoryPurger removes history owned by one effective definition.
+type SoulHistoryPurger interface {
+	PurgeAgentHistory(ctx context.Context, ref soul.WorkspaceRef, agentName string, sourcePath string) error
+}
+
+// HeartbeatHistoryPurger removes history owned by one effective definition.
+type HeartbeatHistoryPurger interface {
+	PurgeAgentHistory(ctx context.Context, ref heartbeat.WorkspaceRef, agentName string, sourcePath string) error
+}
+
+// SoulAuthoringService exposes managed SOUL.md authoring and read validation to API handlers.
+type SoulAuthoringService interface {
+	soul.AuthoringService
+}
+
+// SoulRefresher refreshes a session's resolved Soul snapshot through service-owned CAS.
+type SoulRefresher interface {
+	RefreshSoulWithExpectedDigest(
+		ctx context.Context,
+		id string,
+		expectedDigest string,
+	) (session.SoulRefreshResult, error)
+}
+
+// HeartbeatAuthoringService exposes managed HEARTBEAT.md authoring to API handlers.
+type HeartbeatAuthoringService interface {
+	heartbeat.AuthoringService
+}
+
+// HeartbeatStatusService composes read-only Heartbeat policy, wake state, and health.
+type HeartbeatStatusService interface {
+	heartbeat.StatusService
+}
+
+// HeartbeatWakeService evaluates one advisory manual Heartbeat wake.
+type HeartbeatWakeService interface {
+	Wake(ctx context.Context, req heartbeat.WakeRequest) (heartbeat.WakeDecision, error)
+}
+
+// HeartbeatWakeEventReader lists retained Heartbeat wake audit rows.
+type HeartbeatWakeEventReader interface {
+	ListHeartbeatWakeEvents(ctx context.Context, query heartbeat.WakeEventListQuery) ([]heartbeat.WakeEvent, error)
+}
+
+// ProviderUsageService exposes profile-scoped cached usage and invalidations.
+type ProviderUsageService interface {
+	providerusage.Service
+	BootID() string
+}

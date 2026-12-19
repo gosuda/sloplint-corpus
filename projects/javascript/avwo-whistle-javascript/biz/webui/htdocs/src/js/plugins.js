@@ -1,0 +1,1046 @@
+require('../css/plugins.css');
+var $ = require('jquery');
+var React = require('react');
+var Dialog = require('./dialog');
+var dataCenter = require('./data-center');
+var util = require('./util');
+var win = require('./win');
+var LazyInit = require('./lazy-init');
+var storage = require('./storage');
+var PluginsMgr = require('./plugins-mgr');
+var ContextMenu = require('./context-menu');
+var iframes = require('./iframes');
+var Icon = require('./icon');
+var ModalHeader = require('./modal-header');
+var DismissBtn = require('./dismiss-btn');
+
+var showSysErr = util.showSysErr;
+var isStr = util.isStr;
+var isArr = util.isArr;
+var getSimplePluginName = util.getSimplePluginName;
+var trigger = util.trigger;
+var addEvent = util.on;
+var preventBlur = util.preventBlur;
+var toKeys = util.toKeys;
+var CMD_RE = /^([\w]{1,12})(\s+-g)?$/;
+var WHISTLE_PLUGIN_RE = /(?:^|[\s,;|])(?:@[\w.~-]+\/)?whistle\.[a-z\d_-]+(?:\@[\w.^~*-]*)?(?:$|[\s,;|])/;
+var PLUGIN_NAME_RE = /^((?:@[\w.~-]+\/)?whistle\.[a-z\d_-]+)(?:\@([\w.^~*-]*))?$/;
+var SPACE_RE = /\s+$/;
+var REGISTRY_RE = /^--registry=https?:\/\/[^/?]/;
+var SEP_RE = /\s*[|,;\s]+\s*/;
+var SELECT_STYLE = {width: 270};
+var globalWin = window;
+var pendingEnable;
+var registryCache;
+
+var CTX_MENU_LIST = [
+  { name: 'Copy' },
+  { name: 'Disable' },
+  { name: 'Option' },
+  { name: 'Rules' },
+  { name: 'Update' },
+  { name: 'Uninstall' },
+  { name: 'Install' },
+  {
+    name: 'Others',
+    action: 'Plugins',
+    list: []
+  },
+  { name: 'Help', sep: true }
+];
+
+function getPluginList(plugins, installUrls, disabledPlugins, disabledAllPlugins) {
+  if (!plugins) {
+    return [];
+  }
+  return toKeys(plugins).sort(util.getPluginComparator(plugins))
+        .map(function (name) {
+          var plugin = plugins[name];
+          if (!disabledAllPlugins && !dataCenter.disableInstaller && plugin && installUrls && disabledPlugins
+            && plugin.installUrl && !disabledPlugins[name.slice(0, -1)]) {
+            installUrls.push(plugin);
+          }
+          return plugin;
+        });
+}
+
+function parseRegistry(cmd) {
+  if (!cmd) {
+    return '';
+  }
+  cmd = cmd.split(SEP_RE);
+  for (var i = 0, len = cmd.length; i < len; i++) {
+    var name = cmd[i];
+    if (REGISTRY_RE.test(name)) {
+      return name.substring(11, 1035);
+    }
+  }
+  return '';
+}
+
+function enableAllPlugins(e) {
+  if (pendingEnable) {
+    return;
+  }
+  pendingEnable = setTimeout(function () {
+    pendingEnable = null;
+  }, 2000);
+  trigger('disableAllPlugins', e);
+}
+
+function getArgvs(account, dir) {
+  var params = account ? ' --account=' + account : '';
+  return params + (dir ? ' --dir=' + dir : '');
+}
+
+function getCmd(addArgv) {
+  var cmdName = dataCenter.getServerInfo().cmdName;
+  var g = '';
+  var match = cmdName && CMD_RE.exec(cmdName);
+  if (match) {
+    cmdName = match[1] + ' ';
+    g = ' ' + (match[2] || '').trim();
+  } else {
+    cmdName = 'w2 ';
+  }
+  return cmdName + 'install' + g + ' ' + (addArgv ? getArgvs(dataCenter.account, dataCenter.whistleName) : '');
+}
+
+globalWin.getWhistleProxyServerInfo = function () {
+  var serverInfo = dataCenter.getServerInfo();
+  return serverInfo && $.extend(true, {}, serverInfo);
+};
+
+function getParams(plugin) {
+  return getArgvs(plugin.account, plugin.dir);
+}
+
+function getUpdateUrl(plugin) {
+  return plugin.updateUrl || plugin.moduleName;
+}
+
+function hasRules(plugin) {
+  return plugin.rules || plugin._rules || plugin.resRules;
+}
+
+function isOpenExternal(plugin) {
+  return (plugin.pluginHomepage || plugin.openExternal) && !plugin.openInPlugins && !plugin.openInModal;
+}
+
+function getHomePage(plugin) {
+  return plugin.pluginHomepage || 'plugin.' + getSimplePluginName(plugin) + '/';
+}
+
+function getRegistry(url) {
+  return /^https?:\/\/[^/?]/.test(url) && url.length <= 1024 ? url : '';
+}
+
+function parsePluginName(list, registry) {
+  if (isStr(list)) {
+    list = list.split(/[\s,;|]+/);
+  } else if (!isArr(list)) {
+    return;
+  }
+  var plugins = [];
+  list.forEach(function (name) {
+    if (isStr(name)) {
+      name = name.trim();
+      if (PLUGIN_NAME_RE.test(name)) {
+        plugins.push(name);
+      }
+    }
+  });
+  return plugins.length && {
+    plugins: plugins.join(' '),
+    registry: getRegistry(registry)
+  };
+}
+
+var Home = React.createClass({
+  componentDidMount: function () {
+    var self = this;
+    self.setUpdateAllBtnState();
+    addEvent('openPluginOption', function(_, plugin) {
+      if (!plugin) {
+        return;
+      }
+      if (plugin.openInModal) {
+        return trigger('showPluginOption', plugin);
+      }
+      var url = getHomePage(plugin);
+      if (isOpenExternal(plugin)) {
+        return globalWin.open(url);
+      }
+      trigger('showPluginOptionTab', plugin);
+    });
+    addEvent('showUninstallPlugin', function(_, plugin) {
+      self.showUninstall(plugin);
+    });
+    addEvent('showInstallPlugin', function(_, plugin) {
+      self.showUpdate(plugin);
+    });
+    addEvent('showPluginRules', function(_, plugin) {
+      self.onShowRules(getSimplePluginName(plugin));
+    });
+    addEvent('installPlugins', function() {
+      self.showInstall();
+    });
+    addEvent('showInstallPlugins', function(_, list, registry) {
+      self.showInstall(list, registry);
+    });
+    addEvent('showUpdatePlugins', function(_, list, registry) {
+      self.showInstall(list, registry, true);
+    });
+    addEvent('highlightPlugin', function(_, name) {
+      if (!name) {
+        return;
+      }
+      var elem = $(self.refs.plugins).find('.w-plugins-item[data-name="' + name + '"]');
+      if (elem.length) {
+        util.shakeElem(elem);
+      }
+    });
+    addEvent('updateAllPlugins', function () {
+      var data = self.props.data || {};
+      var plugins = data.plugins || {};
+      var newPlugins = {};
+      var registry;
+      getPluginList(plugins).forEach(function (plugin) {
+        if (!plugin || plugin.isProj || !util.compareVersion(plugin.latest, plugin.version)) {
+          return;
+        }
+        registry = registry || plugin.registry;
+        var account = getParams(plugin);
+        var list = newPlugins[account] || [];
+        list.push(getUpdateUrl(plugin));
+        newPlugins[account] = list;
+      });
+      var cmdMsg = toKeys(newPlugins)
+        .map(function (registry) {
+          var list = newPlugins[registry].join(' ');
+          return getCmd() + list + registry;
+        })
+        .join('\n\n');
+      cmdMsg && self.getRegistryList(function(result, r) {
+        self.setState({
+          cmdMsg: cmdMsg,
+          install: false,
+          registry: r || registry || '',
+          registryChanged: true,
+          registryList: result
+        }, self.showMsgDialog);
+      });
+    });
+  },
+  getRegistryList: function(cb) {
+    var list = [];
+    if (this.installUrls) {
+      this.installUrls.forEach(function(plugin) {
+        var reg = plugin.installUrl && plugin.installRegistry;
+        isArr(reg) && reg.forEach(function(r) {
+          if (r && list.indexOf(r) === -1) {
+            list.push(r);
+          }
+        });
+      });
+    }
+    dataCenter.plugins.getRegistryList(function(data, xhr) {
+      var registry = storage.get('pluginsRegistry');
+      if (!data) {
+        showSysErr(xhr);
+      } else if (data.ec !== 0) {
+        win.alert(data.em);
+      } else {
+        registryCache = dataCenter.getPluginRegistry();
+        data.list.forEach(function(url) {
+          if (registryCache.indexOf(url) === -1) {
+            registryCache.push(url);
+          }
+        });
+      }
+      if (list.length) {
+        registryCache = registryCache || [];
+        list.forEach(function(url) {
+          if (registryCache.indexOf(url) === -1) {
+            registryCache.push(url);
+          }
+        });
+      }
+      if (!registryCache) {
+        return;
+      }
+      if (!REGISTRY_RE.test('--registry=' + registry)) {
+        registry = '';
+      }
+      cb(registryCache, registry);
+    });
+  },
+  componentDidUpdate: function () {
+    this.setUpdateAllBtnState();
+  },
+  execCmd: function() {
+    var self = this;
+    var state = self.state;
+    var install = state.install;
+    var cmd = install ? state.installMsg : state.cmdMsg;
+    cmd && self.refs.pluginsMgr.show(cmd, self.installUrls, !install);
+  },
+  onOpen: function (e) {
+    var name = util.attr(e.target, 'data-name');
+    var self = this;
+    var data = self.props.data;
+    var plugin = data && data.plugins && data.plugins[name + ':'] || {};
+    if (plugin.openInModal) {
+      trigger('showPluginOption', plugin);
+    } else {
+      self.props.onOpen && self.props.onOpen(e);
+    }
+    preventBlur(e);
+  },
+  syncData: function (plugin) {
+    dataCenter.syncData(plugin);
+  },
+  showDialog: function () {
+    this.refs.pluginRules.show();
+  },
+  hideDialog: function () {
+    this.refs.pluginRules.hide();
+  },
+  onShowRules: function(name) {
+    var self = this;
+    var plugin = self.props.data.plugins[name + ':'];
+    plugin.name = name;
+    self.setState(
+      {
+        plugin: plugin
+      },
+      self.showDialog
+    );
+  },
+  showRules: function (e) {
+    var name = $(e.target).attr('data-name');
+    this.onShowRules(name);
+  },
+  onCmdChange: function (e) {
+    var self = this;
+    var cmd = e.target.value;
+    self.updateCmdMsg(cmd);
+    self.updateCmdTimer = self.updateCmdTimer || setTimeout(function() {
+      self.updateCmdTimer = null;
+      self.setRegistry(parseRegistry(cmd), false);
+    }, 1000);
+  },
+  showMsgDialog: function () {
+    var self = this;
+    self.refs.operatePlugin.show();
+    if (self.state.install) {
+      setTimeout(function() {
+        self.refs.textarea.focus();
+      }, 600);
+    }
+  },
+  updateCmdMsg: function(msg, cb) {
+    var self = this;
+    if (self.state.install) {
+      self.setState({ installMsg: msg }, cb);
+    } else {
+      self.setState({ cmdMsg: msg }, cb);
+    }
+  },
+  setRegistry: function(registry, changed) {
+    this.setState({ registry: registry, registryChanged: changed !== false });
+    storage.set('pluginsRegistry', registry);
+  },
+  onRegistry: function(e) {
+    var registry = e.target.value;
+    var self = this;
+    if (registry === '+Add') {
+      var textarea = self.refs.textarea;
+      var pkgs = [];
+      var regs = [];
+      var regCmdName = '--registry=';
+      textarea.value.trim().split(/\s+/).forEach(function(cmd) {
+        if (cmd.indexOf(regCmdName)) {
+          pkgs.push(cmd);
+        } else {
+          regs.push(cmd);
+        }
+      });
+      if (!regs.length) {
+        regs.push(regCmdName);
+      }
+      self.updateCmdMsg(pkgs.concat(regs).join(' '), function() {
+        textarea.focus();
+      });
+      return;
+    }
+    self.setRegistry(registry);
+  },
+  onShowUpdate: function(e) {
+    var self = this;
+    var name = $(e.target).attr('data-name');
+    var plugin = self.props.data.plugins[name + ':'];
+    dataCenter.checkPluginUpdates(plugin, function(showService) {
+      if (showService) {
+        return util.showService('/plugins/store?plugin=' + encodeURIComponent(name));
+      }
+      self.showUpdate(plugin);
+    });
+  },
+  showUpdate: function (plugin) {
+    var self = this;
+    self.getRegistryList(function(result, r) {
+      self.setState(
+        {
+          cmdMsg: getCmd() + getUpdateUrl(plugin) + getParams(plugin),
+          isSys: plugin.isSys,
+          install: false,
+          registry: r || plugin.registry || '',
+          registryChanged: true,
+          registryList: result
+        },
+        self.showMsgDialog
+      );
+    });
+  },
+  showInstall: function(list, registry, isUpdate) {
+    var self = this;
+    self.getRegistryList(function(result, r) {
+      var state = {
+        install: !isUpdate,
+        registryList: result,
+        registry: r || '',
+        registryChanged: true
+      };
+      var options = parsePluginName(list, registry);
+      if (options) {
+        var cmdMsg = getCmd(true) + ' ' + options.plugins;
+        state.cmdMsg = cmdMsg;
+        state.installMsg = cmdMsg;
+        if (options.registry) {
+          state.registry = options.registry;
+        }
+      }
+      self.setState(state, self.showMsgDialog);
+    });
+  },
+  onShowUninstall: function(e) {
+    var name = $(e.target).attr('data-name');
+    var plugin = this.props.data.plugins[name + ':'];
+    this.showUninstall(plugin);
+  },
+  showUninstall: function (plugin) {
+    var name = plugin.moduleName;
+    win.confirm('Do you confirm uninstalling the plugin \'' + name + '\'?', function(ok) {
+      if (ok) {
+        dataCenter.plugins.uninstallPlugins({ name: getSimplePluginName(plugin) }, function(data, xhr) {
+          if (!data) {
+            return showSysErr(xhr);
+          }
+          if (data.ec) {
+            return win.alert((data.em || 'Error') + ', ' + 'try again or manually delete the directory:\n' + plugin.path,
+            plugin.path
+          , 'Copy Directory Path');
+          }
+          util.showHandlePluginInfo(data);
+        });
+      }
+    });
+  },
+  enableAllPlugins: function (e) {
+    var self = this;
+    var data = self.props.data || {};
+    if (pendingEnable || !data.disabledAllPlugins) {
+      return;
+    }
+    win.confirm('Do you want to turn on Plugins?', function (sure) {
+      sure && enableAllPlugins(e);
+    });
+  },
+  setUpdateAllBtnState: function () {
+    trigger('setUpdateAllBtnState', this.hasNewPlugin);
+  },
+  showService: function () {
+    util.showService('/plugins/store');
+  },
+  handleLeave: function () {
+    this.setState({ copied: false });
+  },
+  handleCopy: function () {
+    this.setState({ copied: true });
+  },
+  renderRules: function(rules, title) {
+    return rules ? (
+      <fieldset>
+        <legend>{title}</legend>
+        <pre>{rules}</pre>
+      </fieldset>
+    ) : null;
+  },
+  render: function () {
+    var self = this;
+    var state = self.state || {};
+    var props = self.props;
+    var data = props.data || {};
+    var plugins = data.plugins || {};
+    var installUrls = [];
+    var disabledPlugins = data.disabledPlugins || {};
+    var list = getPluginList(plugins, installUrls, disabledPlugins, data.disabledAllPlugins);
+    var plugin = state.plugin || {};
+    var install = state.install;
+    var cmdMsg = (install ? state.installMsg : state.cmdMsg) || '';
+    var registryList = state.registryList || [];
+    var registry = state.registry || '';
+    var disabled = data.disabledAllPlugins;
+    var ndp = data.ndp;
+    var renderRules = self.renderRules;
+    self.hasNewPlugin = false;
+    self.installUrls = installUrls;
+
+    if (state.registryChanged) {
+      state.registryChanged = false;
+      var regCmd = registry ? ' --registry=' + registry + '  ' : '';
+      if (cmdMsg) {
+        var r = SPACE_RE.exec(cmdMsg);
+        var spaces = r && r[0];
+        cmdMsg = cmdMsg.split('\n').map(function(line) {
+          line = line.trim();
+          line = line.split(/\s+/).filter(function(cmd) {
+            return cmd.indexOf('--registry') !== 0;
+          }).join(' ');
+          if (line && regCmd) {
+            line += regCmd;
+          }
+          return line;
+        }).filter(util.noop).join('\n');
+        if (spaces && !registry) {
+          cmdMsg += spaces;
+        } else if (cmdMsg === 'w2 install') {
+          cmdMsg += ' ';
+        }
+      } else {
+        cmdMsg = getCmd(true) + ' ' + (regCmd ? regCmd : '');
+      }
+      state.cmdMsg = cmdMsg;
+      state.installMsg = cmdMsg;
+    }
+
+    var disabledBtn = !WHISTLE_PLUGIN_RE.test(cmdMsg);
+    var selectStyle = dataCenter.whistleId ? SELECT_STYLE : null;
+
+    return (
+      <div
+        ref="plugins"
+        className="fill v-box w-plugins"
+        style={util.getHideStyle(props.hide)}
+      >
+        <div className="w-plugins-headers">
+          <table className="table">
+            <thead>
+              <tr>
+                <th className="w-plugins-order">#</th>
+                <th className="w-plugins-active">Status</th>
+                <th className="w-plugins-date">Installed On</th>
+                <th className="w-plugins-name">Name</th>
+                <th className="w-plugins-version">Version</th>
+                <th className="w-plugins-op">Operation</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+          </table>
+        </div>
+        <div className="fill w-plugins-list">
+          <table className="table table-hover">
+            <tbody>
+              {list.length ? (
+                list.map(function (plugin, i) {
+                  var name = getSimplePluginName(plugin);
+                  var checked = !disabledPlugins[name];
+                  var openInModal = plugin.openInModal;
+                  var openExternal = isOpenExternal(plugin);
+                  var url = getHomePage(plugin);
+                  var homepage = plugin.homepage;
+                  var moduleName = plugin.moduleName;
+                  var version = plugin.version;
+                  var isProj = plugin.isProj;
+                  var hasNew = util.compareVersion(
+                    plugin.latest,
+                    version
+                  );
+                  if (hasNew) {
+                    hasNew = ' (NEW: ' + plugin.latest + ')';
+                    self.hasNewPlugin = true;
+                  }
+                  return (
+                    <tr
+                      key={name}
+                      data-name={name}
+                      className={
+                        'w-plugins-item' +
+                        (!disabled && checked ? '' : ' w-plugins-disable') +
+                        (hasNew ? ' w-has-new-version' : '')
+                      }
+                    >
+                      <th
+                        className="w-plugins-order"
+                        onDoubleClick={self.enableAllPlugins}
+                      >
+                        {i + 1}
+                      </th>
+                      <td
+                        className="w-plugins-active"
+                        onDoubleClick={self.enableAllPlugins}
+                      >
+                        <input
+                          type="checkbox"
+                          title={
+                            ndp
+                              ? 'Not allowed disable plugins'
+                              : disabled
+                              ? 'Disabled'
+                              : (checked ? 'Disable ' : 'Enable ') + name
+                          }
+                          data-name={name}
+                          checked={ndp || checked}
+                          disabled={!ndp && disabled}
+                          onChange={props.onChange}
+                          className={ndp ? 'w-not-allowed' : null}
+                        />
+                      </td>
+                      <td className="w-plugins-date">
+                        {util.toDateStr(plugin.mtime)}
+                      </td>
+                      <td className="w-plugins-name" title={moduleName}>
+                      {plugin.noOpt ? <span>{name}</span> : <a
+                          href={openInModal ? null : url}
+                          target="_blank"
+                          data-name={name}
+                          title={'Show ' + moduleName + ' Option'}
+                          onClick={openExternal ? null : self.onOpen}
+                        >
+                          {name}
+                        </a>}
+                      </td>
+                      <td className="w-plugins-version">
+                        {homepage ? (
+                          <a href={homepage} target="_blank" title={'Show ' + moduleName + ' Help'}>
+                            {version}
+                          </a>
+                        ) : version}
+                        {hasNew ? <a
+                          className="w-new-version"
+                          data-name={name}
+                          onClick={self.onShowUpdate}
+                          title={'Update ' + moduleName}
+                        >{hasNew}</a> : null}
+                      </td>
+                      <td className="w-plugins-op">
+                        {plugin.noOpt ? <span className="disabled">Option</span> : <a
+                          href={openInModal ? null : url}
+                          target="_blank"
+                          data-name={name}
+                          className="w-plugin-btn"
+                          onClick={openExternal ? null : self.onOpen}
+                        >
+                          Option
+                        </a>}
+                        {hasRules(plugin) ? (
+                          <a
+                            draggable="false"
+                            data-name={name}
+                            onClick={self.showRules}
+                          >
+                            Rules
+                          </a>
+                        ) : (
+                          <span className="disabled">Rules</span>
+                        )}
+                        {isProj ? (
+                          <span className="disabled">Update</span>
+                        ) : (
+                          <a
+                            draggable="false"
+                            className="w-plugin-btn w-plugin-update-btn"
+                            data-name={name}
+                            onClick={self.onShowUpdate}
+                          >
+                            Update
+                          </a>
+                        )}
+                        {(isProj || plugin.notUn) ? (
+                          <span className="disabled">Uninstall</span>
+                        ) : (
+                          <a
+                            draggable="false"
+                            className="w-delete"
+                            data-name={name}
+                            onClick={self.onShowUninstall}
+                          >
+                            Uninstall
+                          </a>
+                        )}
+                        {homepage ? (
+                          <a
+                            href={homepage}
+                            className="w-plugin-btn"
+                            target="_blank"
+                          >
+                            Help
+                          </a>
+                        ) : (
+                          <span className="disabled">Help</span>
+                        )}
+                        {isStr(plugin.rulesUrl) ||
+                        isStr(plugin.valuesUrl) ? (
+                          <a
+                            className="w-plugin-btn"
+                            onClick={function () {
+                              self.syncData(plugin);
+                            }}
+                          >
+                            Sync
+                          </a>
+                        ) : null}
+                      </td>
+                      <td title={plugin.description}>
+                        {plugin.description}
+                      </td>
+                    </tr>
+                  );
+                })
+              ) : (
+                <tr>
+                  <td colSpan="7" className="w-empty">
+                    <a
+                      href="https://github.com/whistle-plugins"
+                      target="_blank"
+                    >
+                      No installed plugins
+                    </a>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+        <Dialog ref="pluginRules" wstyle="w-plugin-rules" closable>
+          <ModalHeader>
+            {plugin.name}
+          </ModalHeader>
+          <div className="modal-body">
+            <div>
+              {renderRules(plugin.rules, 'rules.txt')}
+              {renderRules(plugin._rules, 'reqRules.txt (_rules.txt)')}
+              {renderRules(plugin.resRules, 'resRules.txt')}
+            </div>
+          </div>
+        </Dialog>
+        <Dialog ref="operatePlugin" wstyle="w-plugin-update">
+          <div className="modal-body">
+            <h5>{
+              install ? 'Enter plugin names (space‑separated) and click Install:' : 'Update the following plugins:'
+            }</h5>
+            <textarea
+              ref="textarea"
+              value={cmdMsg || ''}
+              placeholder={install ? 'Enter npm package names (version optional), space‑separated, e.g. whistle.inspect whistle.abc@1.0.0 @scope/whistle.xyz' : null}
+              className={'w-plugin-update-cmd' + (install ? ' w-plugin-install' : '')}
+              maxLength="600"
+              onChange={self.onCmdChange}
+              onKeyDown={util.handleTab}
+            />
+            <a
+              onMouseLeave={self.handleLeave}
+              onClick={self.handleCopy}
+              className={'w-copy-text-with-tips w-plugin-copy-cmd' + (state.copied ? ' w-copied-text' : '')}
+              data-clipboard-text={state.copied ? null : cmdMsg}
+            >{state.copied ? 'Copied' : 'Copy'}</a>
+          </div>
+          <div className="modal-footer">
+            {(registryList.length || registry) ? <label className="w-registry-list">
+              <strong>--registry=</strong>
+              <select className="form-control" value={registry} onChange={self.onRegistry} style={selectStyle}>
+                <option value="">None</option>
+                {
+                  registryList.map(function(url) {
+                    return (
+                      <option key={url} value={url}>{url}</option>
+                    );
+                  })
+                }
+                {registry && registryList.indexOf(registry) === -1 ? <option key={registry} value={registry}>{registry}</option> : null}
+                <option value="+Add">+Add</option>
+              </select>
+            </label> : <label className="w-registry-list">
+              <strong>--registry=</strong>
+              <select className="form-control" value={registry} onChange={self.onRegistry} style={selectStyle}>
+                <option value="">None</option>
+                <option value="+Add">+Add</option>
+              </select>
+            </label>}
+            <DismissBtn />
+            {dataCenter.whistleId ? <button
+              type="button"
+              className="btn btn-warning"
+              data-dismiss="modal"
+              onClick={self.showService}
+            >
+              <Icon name="gift" />
+              Plugins
+            </button> : null}
+            <button
+              type="button"
+              className="btn btn-primary"
+              data-dismiss="modal"
+              onClick={self.execCmd}
+              disabled={disabledBtn}
+            >
+              {install ? 'Install' : 'Update'}
+            </button>
+          </div>
+        </Dialog>
+        <PluginsMgr ref="pluginsMgr" />
+      </div>
+    );
+  }
+});
+
+function getPluginInfo(plugin) {
+  if (!plugin) {
+    return '';
+  }
+  var copyText = [];
+  copyText.push('Name: ' + plugin.moduleName);
+  copyText.push('Version: ' + plugin.version);
+  if (plugin.homepage) {
+    copyText.push('Homepage: ' + plugin.homepage);
+  }
+  return copyText.join('\n');
+}
+
+var Tabs = React.createClass({
+  componentDidMount: function () {
+    var self = this;
+    var tabPanel = self.refs.tabPanel;
+    var wrapper = tabPanel.parentNode;
+    var timer;
+
+    function resizeHandler() {
+      clearTimeout(timer);
+      timer = setTimeout(_resizeHandler, 60);
+    }
+
+    function _resizeHandler() {
+      if (self.props.hide) {
+        return;
+      }
+      var height = wrapper.offsetHeight;
+      if (height) {
+        tabPanel.style.width = wrapper.offsetWidth + 'px';
+        tabPanel.style.height = height + 'px';
+      }
+    }
+    self._resizeHandler = resizeHandler;
+    resizeHandler();
+    $(globalWin).on('resize', resizeHandler);
+  },
+  shouldComponentUpdate: function (nextProps) {
+    return !this.props.hide || !nextProps.hide;
+  },
+  componentDidUpdate: function (prevProps) {
+    if (prevProps.hide && !this.props.hide) {
+      this._resizeHandler();
+    }
+  },
+  onClose: function (e) {
+    var onClose = this.props.onClose;
+    onClose && onClose(e);
+    e.stopPropagation();
+  },
+  onContextMenu: function(e) {
+    preventBlur(e);
+    var target = $(e.target);
+    var row = target.closest('.w-plugins-item');
+    var active;
+    if (!row.length) {
+      active = target.parent().hasClass('active');
+      row = target.closest('.w-plugins-tab');
+    }
+    var name = row.attr('data-name') || '';
+    var props = this.props;
+    var plugin = props.plugins[name + ':'];
+    var disabledPlugins = props.disabledPlugins || {};
+    var disabled = !plugin;
+    var copyText;
+    var isProj = disabled || plugin.isProj;
+    this._curPlugin = plugin;
+    if (plugin) {
+      copyText = getPluginInfo(plugin);
+    } else if (name === 'Plugins') {
+      copyText = getPluginList(props.plugins).map(getPluginInfo).join('\n\n');
+    }
+    CTX_MENU_LIST[0].disabled = !copyText;
+    CTX_MENU_LIST[0].copyText = copyText;
+    CTX_MENU_LIST[1].name = name && disabledPlugins[name] ? 'Enable' : 'Disable';
+    CTX_MENU_LIST[1].disabled = disabled || props.ndp || props.disabledAllPlugins;
+    CTX_MENU_LIST[2].disabled = disabled || plugin.noOpt || active;
+    CTX_MENU_LIST[3].disabled = disabled || !hasRules(plugin);
+    CTX_MENU_LIST[4].disabled = isProj;
+    CTX_MENU_LIST[5].disabled = isProj || plugin.notUn;
+    CTX_MENU_LIST[8].disabled = plugin && !plugin.homepage;
+    var pluginItem = CTX_MENU_LIST[7];
+    pluginItem.maxHeight = 280;
+    util.addPluginMenus(
+      pluginItem,
+      dataCenter.getPluginsMenus(),
+      7,
+      disabled,
+      null,
+      plugin && getSimplePluginName(plugin)
+    );
+    var data = util.getMenuPosition(e, 110, 250 + (pluginItem.hide ? 0 : 30));
+    data.list = CTX_MENU_LIST;
+    this.refs.contextMenu.show(data);
+  },
+  onClickContextMenu: function(action, _, parentAction, name) {
+    var plugin = this._curPlugin;
+    var props = this.props;
+    switch (parentAction || action) {
+    case 'Option':
+      return trigger('openPluginOption', plugin);
+    case 'Rules':
+      return trigger('showPluginRules', plugin);
+    case 'Disable':
+      return trigger('disablePlugin', [plugin, true]);
+    case 'Enable':
+      return trigger('disablePlugin', [plugin, false]);
+    case 'Update':
+      return trigger('showInstallPlugin', plugin);
+    case 'Uninstall':
+      return trigger('showUninstallPlugin', plugin);
+    case 'Help':
+      return globalWin.open((plugin && plugin.homepage) || util.getDocUrl('extensions/usage.html'));
+    case 'Install':
+      return trigger('showInstallPlugins');
+    case 'Plugins':
+      iframes.fork(action, {
+        port: dataCenter.getPort(),
+        type: 'plugins',
+        name: name,
+        plugin: plugin,
+        plugins: getPluginList(props.plugins),
+        getRegistryList: this.getRegistryList
+      });
+      return;
+    }
+  },
+  render: function () {
+    var self = this;
+    var props = self.props;
+    var tabs = props.tabs || [];
+    var activeName = 'Home';
+    var disabled = props.disabledAllPlugins;
+    var active = props.active;
+    if (active && active != activeName) {
+      for (var i = 0, len = tabs.length; i < len; i++) {
+        var tab = tabs[i];
+        if (tab.name == active) {
+          activeName = tab.name;
+          break;
+        }
+      }
+    }
+
+    return (
+      <div
+        className="w-nav-tabs fill v-box"
+        style={{
+          display: props.hide ? 'none' : '',
+          paddingTop: disabled ? 0 : null
+        }}
+        onContextMenu={self.onContextMenu}
+      >
+        {disabled ? (
+          <div className="w-record-status mb-5">
+            All plugins are currently disabled
+            <button className="btn btn-primary" onClick={enableAllPlugins}>
+              Enable
+            </button>
+          </div>
+        ) : null}
+        <ul className="nav nav-tabs">
+          <li
+            className={
+              'w-nav-normal-tab' + (activeName == 'Home' ? ' active' : '')
+            }
+            data-name="Home"
+            onClick={props.onActive}
+          >
+            <a draggable="false" data-name="Plugins" className="w-plugins-tab">
+              <Icon name="th-large" />
+              Plugins
+            </a>
+          </li>
+          {tabs.map(function (tab) {
+            var disd;
+            var favicon;
+            var tabName = tab.name;
+            if (util.pluginIsDisabled(props, tabName)) {
+              disd = true;
+            } else {
+              favicon = util.getPluginIcon(dataCenter.getPlugin(tabName + ':'));
+            }
+            return (
+              <li key={tabName} className={activeName == tabName ? ' active' : ''}>
+                <a
+                  data-name={tabName}
+                  title={tabName}
+                  onClick={props.onActive}
+                  draggable="false"
+                  className={'w-plugins-tab' + (disd ? ' w-plugin-tab-disabled' : '')}
+                >
+                  {disd ? (
+                    <Icon data-name={tabName} name="ban-circle" />
+                  ) : (favicon ? <img src={favicon} /> : null)}
+                  {tabName}
+                  <span
+                    data-name={tabName}
+                    className="w-close-icon"
+                    onClick={self.onClose}
+                  >
+                    &times;
+                  </span>
+                </a>
+              </li>
+            );
+          })}
+        </ul>
+        <div className="fill v-box w-nav-tab-panel w-fix-drag">
+          <div ref="tabPanel" className="fill v-box">
+            <Home
+              data={props}
+              hide={activeName != 'Home'}
+              onChange={props.onChange}
+              onOpen={props.onOpen}
+            />
+            {tabs.map(function (tab) {
+              var tabName = tab.name;
+              return (
+                <LazyInit key={tabName} inited={activeName == tabName}>
+                  <iframe
+                    style={{ display: activeName == tabName ? '' : 'none' }}
+                    src={tab.url}
+                    onLoad={dataCenter.handleIframeLoad}
+                  />
+                </LazyInit>
+              );
+            })}
+          </div>
+        </div>
+        <ContextMenu onClick={this.onClickContextMenu} ref="contextMenu" />
+      </div>
+    );
+  }
+});
+
+module.exports = Tabs;

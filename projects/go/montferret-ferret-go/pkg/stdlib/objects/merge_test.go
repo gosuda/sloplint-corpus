@@ -1,0 +1,290 @@
+package objects_test
+
+import (
+	"context"
+	"testing"
+
+	"github.com/MontFerret/ferret/v2/pkg/runtime"
+	"github.com/MontFerret/ferret/v2/pkg/stdlib/objects"
+
+	. "github.com/smartystreets/goconvey/convey"
+)
+
+func TestMerge(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("When not enough arguments", t, func() {
+		obj, err := objects.Merge(callCtx)
+
+		So(err, ShouldBeError)
+		So(compareValues(obj, runtime.None), ShouldEqual, 0)
+	})
+
+	Convey("When wrong type of arguments", t, func() {
+		obj, err := objects.Merge(callCtx, runtime.NewInt(0))
+
+		So(err, ShouldBeError)
+		So(compareValues(obj, runtime.None), ShouldEqual, 0)
+
+		obj, err = objects.Merge(callCtx, runtime.NewObject(), runtime.NewInt(0))
+
+		So(err, ShouldBeError)
+		So(compareValues(obj, runtime.None), ShouldEqual, 0)
+	})
+
+	Convey("When array contains non-objects", t, func() {
+		arr := runtime.NewArrayWith(runtime.NewObject(), runtime.NewInt(0))
+		obj, err := objects.Merge(callCtx, arr)
+
+		So(err, ShouldBeError)
+		So(compareValues(obj, runtime.None), ShouldEqual, 0)
+	})
+
+	Convey("Merged object should be independent of source objects", t, func() {
+		obj1 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+			},
+		)
+		obj2 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop3": runtime.NewInt(3),
+			},
+		)
+
+		result := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+				"prop3": runtime.NewInt(3),
+			},
+		)
+
+		merged, err := objects.Merge(callCtx, obj1, obj2)
+
+		So(err, ShouldBeNil)
+		So(compareValues(merged, result), ShouldEqual, 0)
+
+		// Modify original objects to ensure independence
+		obj1.Set(context.Background(), runtime.NewString("newProp"), runtime.NewString("newVal"))
+		obj2.Set(context.Background(), runtime.NewString("newProp2"), runtime.NewString("newVal2"))
+
+		// Merged object should remain unchanged
+		So(compareValues(merged, result), ShouldEqual, 0)
+	})
+}
+
+func TestMergeObjects(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("Merge single object", t, func() {
+		obj1 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+			},
+		)
+		result := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+			},
+		)
+
+		merged, err := objects.Merge(callCtx, obj1)
+
+		So(err, ShouldBeNil)
+		So(compareValues(merged, result), ShouldEqual, 0)
+	})
+
+	Convey("Merge two objects", t, func() {
+		obj1 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+			},
+		)
+		obj2 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop3": runtime.NewInt(3),
+			},
+		)
+
+		result := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+				"prop3": runtime.NewInt(3),
+			},
+		)
+
+		merged, err := objects.Merge(callCtx, obj1, obj2)
+
+		So(err, ShouldBeNil)
+		So(compareValues(merged, result), ShouldEqual, 0)
+	})
+
+	Convey("When keys are repeated", t, func() {
+		obj1 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+			},
+		)
+		obj2 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(2), // Same key, different value
+			},
+		)
+
+		// Later objects should overwrite earlier ones
+		result := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(2), // Should be the value from obj2
+				"prop2": runtime.NewString("str"),
+			},
+		)
+
+		merged, err := objects.Merge(callCtx, obj1, obj2)
+
+		So(err, ShouldBeNil)
+		So(compareValues(merged, result), ShouldEqual, 0)
+	})
+
+	Convey("Merge empty objects", t, func() {
+		obj1 := runtime.NewObject()
+		obj2 := runtime.NewObject()
+		result := runtime.NewObject()
+
+		merged, err := objects.Merge(callCtx, obj1, obj2)
+
+		So(err, ShouldBeNil)
+		So(compareValues(merged, result), ShouldEqual, 0)
+	})
+
+	Convey("Merge objects with complex values", t, func() {
+		arr := runtime.NewArrayWith(runtime.NewInt(1), runtime.NewInt(2))
+		nestedObj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"nested": runtime.NewString("value"),
+			},
+		)
+
+		obj1 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"array": arr,
+			},
+		)
+		obj2 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"object": nestedObj,
+			},
+		)
+
+		merged, err := objects.Merge(callCtx, obj1, obj2)
+		mergedObj := merged.(*runtime.Object)
+
+		So(err, ShouldBeNil)
+
+		// Check that array is present
+		arrVal, _ := mergedObj.Get(context.Background(), runtime.NewString("array"))
+		arrResult := arrVal.(*runtime.Array)
+		arrLength, _ := arrResult.Length(context.Background())
+		So(arrLength, ShouldEqual, 2)
+
+		// Check that object is present
+		objVal, _ := mergedObj.Get(context.Background(), runtime.NewString("object"))
+		objResult := objVal.(*runtime.Object)
+		nestedVal, _ := objResult.Get(context.Background(), runtime.NewString("nested"))
+		So(compareValues(nestedVal, runtime.NewString("value")), ShouldEqual, 0)
+
+		// Verify independence - modify original array
+		arr.Append(context.Background(), runtime.NewInt(3))
+
+		// Merged array should not be affected
+		mergedArrLength, _ := arrResult.Length(context.Background())
+		So(mergedArrLength, ShouldEqual, 2)
+	})
+}
+
+func TestMergeArray(t *testing.T) {
+	callCtx := runtime.NewDirectCallContext(context.Background())
+	Convey("Merge array", t, func() {
+		obj1 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+			},
+		)
+		obj2 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop3": runtime.NewInt(3),
+			},
+		)
+
+		objArr := runtime.NewArrayWith(obj1, obj2)
+		result := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"prop1": runtime.NewInt(1),
+				"prop2": runtime.NewString("str"),
+				"prop3": runtime.NewInt(3),
+			},
+		)
+
+		merged, err := objects.Merge(callCtx, objArr)
+
+		So(err, ShouldBeNil)
+		So(compareValues(merged, result), ShouldEqual, 0)
+	})
+
+	Convey("Merge empty array", t, func() {
+		objArr := runtime.NewArray(0)
+		result := runtime.NewObject()
+
+		merged, err := objects.Merge(callCtx, objArr)
+
+		So(err, ShouldBeNil)
+		So(compareValues(merged, result), ShouldEqual, 0)
+	})
+
+	Convey("When there is not object element inside the array", t, func() {
+		objArr := runtime.NewArrayWith(
+			runtime.NewObject(),
+			runtime.NewInt(0),
+		)
+
+		obj, err := objects.Merge(callCtx, objArr)
+
+		So(err, ShouldBeError)
+		So(compareValues(obj, runtime.None), ShouldEqual, 0)
+	})
+
+	Convey("Merge with empty objects", t, func() {
+		obj1 := runtime.NewObject()
+		obj2 := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"key": runtime.NewString("value"),
+			},
+		)
+
+		merged, err := objects.Merge(callCtx, obj1, obj2)
+		mergedObj := merged.(*runtime.Object)
+
+		So(err, ShouldBeNil)
+
+		val, _ := mergedObj.Get(context.Background(), runtime.NewString("key"))
+		So(compareValues(val, runtime.NewString("value")), ShouldEqual, 0)
+	})
+
+	Convey("MergeRecursive with identical objects", t, func() {
+		obj := runtime.NewObjectWith(
+			map[string]runtime.Value{
+				"key": runtime.NewString("value"),
+			},
+		)
+
+		merged, err := objects.MergeDeep(callCtx, obj, obj)
+
+		So(err, ShouldBeNil)
+		So(compareValues(merged, obj), ShouldEqual, 0)
+	})
+}

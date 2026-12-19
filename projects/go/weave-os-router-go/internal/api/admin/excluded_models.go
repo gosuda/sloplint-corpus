@@ -1,0 +1,113 @@
+package admin
+
+import (
+	"errors"
+	"net/http"
+	"sort"
+
+	"weave-os/router/internal/auth"
+	"weave-os/router/internal/observability"
+	"weave-os/router/internal/router"
+	"weave-os/router/internal/router/catalog"
+
+	"github.com/gin-gonic/gin"
+)
+
+type ExclusionOverrideSource interface {
+	HasExcludedModelsOverride() bool
+	ExcludedModelsOverride() []string
+}
+
+type deployedModelDTO = catalog.ModelListing
+
+type excludedModelsResponse struct {
+	Available         []deployedModelDTO `json:"available"`
+	Excluded          []string           `json:"excluded"`
+	EnvOverrideActive bool               `json:"env_override_active"`
+}
+
+type updateExcludedModelsRequest struct {
+	Excluded []string `json:"excluded"`
+}
+
+func entriesToDTO(entries []router.DeployedEntry) []deployedModelDTO {
+	out := make([]deployedModelDTO, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, catalog.NewModelListing(e.Model, e.Provider))
+	}
+	catalog.SortListing(out)
+	return out
+}
+
+func GetExcludedModelsHandler(authSvc *auth.Service, override ExclusionOverrideSource) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		installation, ok := resolveInstallation(c, authSvc)
+		if !ok {
+			return
+		}
+
+		out := fullCatalogDTO()
+
+		envActive := override != nil && override.HasExcludedModelsOverride()
+		var excluded []string
+		if envActive {
+			excluded = override.ExcludedModelsOverride()
+		} else {
+			excluded = append([]string{}, installation.ExcludedModels...)
+			sort.Strings(excluded)
+		}
+		if excluded == nil {
+			excluded = []string{}
+		}
+
+		c.JSON(http.StatusOK, excludedModelsResponse{
+			Available:         out,
+			Excluded:          excluded,
+			EnvOverrideActive: envActive,
+		})
+	}
+}
+
+func UpdateExcludedModelsHandler(authSvc *auth.Service, override ExclusionOverrideSource) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		log := observability.FromGin(c)
+		installation, ok := resolveInstallation(c, authSvc)
+		if !ok {
+			return
+		}
+		if override != nil && override.HasExcludedModelsOverride() {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error": "Exclusion list is pinned by ROUTER_EXCLUDED_MODELS; clear the env var to edit.",
+			})
+			return
+		}
+
+		var req updateExcludedModelsRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Invalid request body."})
+			return
+		}
+
+		allowed := make(map[string]struct{})
+		for _, e := range fullCatalogDTO() {
+			allowed[e.Model] = struct{}{}
+		}
+
+		stored, err := authSvc.SetInstallationExcludedModels(c.Request.Context(), installation.ExternalID, installation.ID, req.Excluded, allowed)
+		if err != nil {
+			if errors.Is(err, auth.ErrUnknownModel) {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+			log.Error("Failed to update excluded models", "err", err, "installation_id", installation.ID)
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "Failed to update excluded models."})
+			return
+		}
+
+		sort.Strings(stored)
+		c.JSON(http.StatusOK, excludedModelsResponse{
+			Available: fullCatalogDTO(),
+			Excluded:  stored,
+		})
+	}
+}

@@ -1,0 +1,1542 @@
+const std = @import("std");
+const limits_mod = @import("../../core/limits.zig");
+const wayland = @import("wayland.zig");
+const interface_mod = @import("../interface.zig");
+const linux_window = @import("window.zig");
+const LinuxWindow = linux_window.Window;
+const window_registry = @import("../window_registry.zig");
+const WindowId = window_registry.WindowId;
+const WindowRegistry = window_registry.WindowRegistry;
+const linux_input = @import("input.zig");
+const input = @import("../../input/events.zig");
+const clipboard = @import("clipboard.zig");
+const CursorSurface = @import("cursor_surface.zig").CursorSurface;
+const linux_backend = @import("../linux_backend.zig");
+
+const fractional_scale_manager_name = wayland.WP_FRACTIONAL_SCALE_MANAGER_V1_INTERFACE_NAME;
+
+fn compositorVersionMax() u32 {
+    const surface_version = wayland.tableVersion(&wayland.wl_surface_interface);
+    const version = @min(wayland.compositor_version_max, surface_version);
+    std.debug.assert(version >= 1);
+    std.debug.assert(version <= surface_version);
+    return version;
+}
+
+fn seatVersionMax() u32 {
+    const version = @min(
+        wayland.seat_version_max,
+        wayland.tableVersion(&wayland.wl_pointer_interface),
+        wayland.tableVersion(&wayland.wl_keyboard_interface),
+        wayland.tableVersion(&wayland.wl_touch_interface),
+    );
+    std.debug.assert(version >= 1);
+    std.debug.assert(version <= wayland.seat_version_max);
+    return version;
+}
+
+const registry_listener = wayland.RegistryListener{
+    .global = LinuxPlatform.registryGlobal,
+    .global_remove = LinuxPlatform.registryGlobalRemove,
+};
+
+const output_listener = wayland.OutputListener{
+    .geometry = LinuxPlatform.outputGeometry,
+    .mode = LinuxPlatform.outputMode,
+    .done = LinuxPlatform.outputDone,
+    .scale = LinuxPlatform.outputScale,
+    .name = LinuxPlatform.outputName,
+    .description = LinuxPlatform.outputDescription,
+};
+
+const wm_base_listener = wayland.XdgWmBaseListener{
+    .ping = LinuxPlatform.xdgWmBasePing,
+};
+
+const seat_listener = wayland.SeatListener{
+    .capabilities = LinuxPlatform.seatCapabilities,
+    .name = LinuxPlatform.seatName,
+};
+
+const pointer_listener = wayland.PointerListener{
+    .enter = LinuxPlatform.pointerEnter,
+    .leave = LinuxPlatform.pointerLeave,
+    .motion = LinuxPlatform.pointerMotion,
+    .button = LinuxPlatform.pointerButton,
+    .axis = LinuxPlatform.pointerAxis,
+    .frame = LinuxPlatform.pointerFrame,
+    .axis_source = LinuxPlatform.pointerAxisSource,
+    .axis_stop = LinuxPlatform.pointerAxisStop,
+    .axis_discrete = LinuxPlatform.pointerAxisDiscrete,
+    .axis_value120 = LinuxPlatform.pointerAxisValue120,
+    .axis_relative_direction = LinuxPlatform.pointerAxisRelativeDirection,
+};
+
+const keyboard_listener = wayland.KeyboardListener{
+    .keymap = LinuxPlatform.keyboardKeymap,
+    .enter = LinuxPlatform.keyboardEnter,
+    .leave = LinuxPlatform.keyboardLeave,
+    .key = LinuxPlatform.keyboardKey,
+    .modifiers = LinuxPlatform.keyboardModifiers,
+    .repeat_info = LinuxPlatform.keyboardRepeatInfo,
+};
+
+const touch_listener = wayland.TouchListener{
+    .down = LinuxPlatform.touchDown,
+    .up = LinuxPlatform.touchUp,
+    .motion = LinuxPlatform.touchMotion,
+    .frame = LinuxPlatform.touchFrame,
+    .cancel = LinuxPlatform.touchCancel,
+    .shape = LinuxPlatform.touchShape,
+    .orientation = LinuxPlatform.touchOrientation,
+};
+
+const text_input_listener = wayland.ZwpTextInputV3Listener{
+    .enter = LinuxPlatform.textInputEnter,
+    .leave = LinuxPlatform.textInputLeave,
+    .preedit_string = LinuxPlatform.textInputPreeditString,
+    .commit_string = LinuxPlatform.textInputCommitString,
+    .delete_surrounding_text = LinuxPlatform.textInputDeleteSurroundingText,
+    .done = LinuxPlatform.textInputDone,
+};
+
+fn nowMs() u64 {
+    return @intCast(linux_window.awakeTimeMs());
+}
+
+pub const LinuxPlatform = struct {
+    running: bool = false,
+
+    display: ?*wayland.Display = null,
+
+    window_registry: WindowRegistry,
+
+    registry: ?*wayland.Registry = null,
+    compositor: ?*wayland.Compositor = null,
+    xdg_wm_base: ?*wayland.XdgWmBase = null,
+    decoration_manager: ?*wayland.ZxdgDecorationManagerV1 = null,
+    seat: ?*wayland.Seat = null,
+    pointer: ?*wayland.Pointer = null,
+    keyboard: ?*wayland.Keyboard = null,
+    touch: ?*wayland.Touch = null,
+    text_input_manager: ?*wayland.ZwpTextInputManagerV3 = null,
+    text_input: ?*wayland.ZwpTextInputV3 = null,
+    viewporter: ?*wayland.WpViewporter = null,
+    fractional_scale_manager: ?*wayland.WpFractionalScaleManagerV1 = null,
+    shm: ?*wayland.Shm = null,
+    cursor_shape_manager: ?*wayland.WpCursorShapeManagerV1 = null,
+    cursor_shape_device: ?*wayland.WpCursorShapeDeviceV1 = null,
+    cursor_surface: CursorSurface = .{},
+    output: ?*wayland.Output = null,
+
+    refresh_rate_mhz: i32 = 60000,
+
+    clipboard_state: *clipboard.ClipboardState = clipboard.getState(),
+
+    pointer_x: f64 = 0,
+    pointer_y: f64 = 0,
+    pointer_buttons: u32 = 0,
+    last_key_serial: u32 = 0,
+    last_pointer_serial: u32 = 0,
+    pointer_enter_serial: ?u32 = null,
+    cursor_shape: ?interface_mod.CursorShape = null,
+    modifier_alt: bool = false,
+    modifier_ctrl: bool = false,
+    modifier_shift: bool = false,
+    modifier_super: bool = false,
+    key_repeat: linux_input.KeyRepeat = .{},
+
+    active_window: ?*LinuxWindow = null,
+
+    touch_window: ?*LinuxWindow = null,
+
+    scale_factor: i32 = 1,
+
+    ime_preedit_text: ImeText = .{},
+    ime_commit_text: ImeText = .{},
+    ime_delete_before: u32 = 0,
+    ime_delete_after: u32 = 0,
+    ime_serial: u32 = 0,
+
+    const Self = @This();
+
+    pub fn registerWindow(self: *Self, window: *anyopaque) !WindowId {
+        std.debug.assert(@intFromPtr(window) != 0);
+        std.debug.assert(self.window_registry.count() < WindowRegistry.window_count_max);
+
+        const id = try self.window_registry.register(window);
+        std.debug.assert(id.isValid());
+        return id;
+    }
+
+    pub fn unregisterWindow(self: *Self, id: WindowId) void {
+        std.debug.assert(id.isValid());
+        _ = self.window_registry.unregister(id);
+        std.debug.assert(!self.window_registry.contains(id));
+    }
+
+    pub fn setActiveWindowId(self: *Self, id: ?WindowId) void {
+        self.window_registry.setActiveWindow(id);
+        self.active_window = if (id) |window_id|
+            self.window_registry.getTyped(LinuxWindow, window_id)
+        else
+            null;
+
+        if (id != null) std.debug.assert(self.active_window != null);
+        if (id == null) std.debug.assert(self.active_window == null);
+    }
+
+    pub fn reelectActiveWindow(self: *Self) void {
+        std.debug.assert(self.window_registry.count() <= WindowRegistry.window_count_max);
+
+        var scanned: u32 = 0;
+        var chosen: ?WindowId = null;
+        var ids = self.window_registry.iterator();
+        while (ids.next()) |id| {
+            std.debug.assert(scanned < WindowRegistry.window_count_max);
+            scanned += 1;
+            std.debug.assert(id.isValid());
+
+            const window = self.window_registry.getTyped(LinuxWindow, id.*) orelse continue;
+            if (window.isClosed()) continue;
+
+            chosen = id.*;
+            break;
+        }
+
+        self.setActiveWindowId(chosen);
+        std.debug.assert(scanned <= self.window_registry.count());
+    }
+
+    pub fn initInPlace(self: *Self) !void {
+        std.debug.assert(@intFromPtr(self) != 0);
+
+        self.* = Self{
+            .window_registry = .init(),
+        };
+
+        self.display = wayland.wl_display_connect(null) orelse {
+            return error.FailedToConnectToDisplay;
+        };
+        errdefer {
+            wayland.wl_display_disconnect(self.display.?);
+            self.display = null;
+        }
+
+        self.registry = wayland.wl_display_get_registry(self.display.?) orelse {
+            return error.FailedToGetRegistry;
+        };
+        errdefer {
+            wayland.registryDestroy(self.registry.?);
+            self.registry = null;
+        }
+
+        try self.setupListeners();
+        self.loadCursorSurface();
+
+        std.debug.assert(self.compositor != null);
+        std.debug.assert(self.xdg_wm_base != null);
+        std.debug.assert(!self.running);
+    }
+
+    fn loadCursorSurface(self: *Self) void {
+        std.debug.assert(self.compositor != null);
+        std.debug.assert(self.cursor_surface.surface == null);
+        if (self.cursor_shape_manager != null) return;
+
+        const shm = self.shm orelse {
+            std.log.warn("cursor: no wl_shm; keeping the compositor's cursor", .{});
+            return;
+        };
+        self.cursor_surface.load(.{
+            .compositor = self.compositor.?,
+            .shm = shm,
+            .output_scale = self.scale_factor,
+        });
+    }
+
+    fn setupListeners(self: *Self) !void {
+        std.debug.assert(self.display != null);
+        std.debug.assert(self.registry != null);
+
+        _ = wayland.registryAddListener(self.registry.?, &registry_listener, self);
+
+        _ = wayland.wl_display_roundtrip(self.display.?);
+
+        _ = wayland.wl_display_roundtrip(self.display.?);
+
+        if (self.compositor == null) {
+            return error.MissingCompositor;
+        }
+        if (self.xdg_wm_base == null) {
+            return error.MissingXdgWmBase;
+        }
+
+        _ = wayland.xdgWmBaseAddListener(self.xdg_wm_base.?, &wm_base_listener, self);
+
+        if (self.clipboard_state.data_device_manager != null and self.seat != null) {
+            self.clipboard_state.setupDataDevice(self.seat.?, self.display.?);
+        }
+    }
+
+    pub fn deinit(self: *Self) void {
+        if (self.display == null) return;
+
+        self.clipboard_state.deinit();
+        self.destroySeatObjects();
+
+        _ = wayland.wl_display_flush(self.display.?);
+        self.destroyGlobals();
+
+        _ = wayland.wl_display_flush(self.display.?);
+
+        wayland.wl_display_disconnect(self.display.?);
+        self.display = null;
+    }
+
+    fn destroySeatObjects(self: *Self) void {
+        std.debug.assert(self.display != null);
+        if (self.text_input) |ti| {
+            wayland.zwpTextInputV3Destroy(ti);
+            self.text_input = null;
+        }
+        if (self.text_input_manager) |tim| {
+            wayland.zwpTextInputManagerV3Destroy(tim);
+            self.text_input_manager = null;
+        }
+
+        if (self.cursor_shape_device) |device| {
+            wayland.cursorShapeDeviceDestroy(device);
+            self.cursor_shape_device = null;
+        }
+        if (self.keyboard) |kb| {
+            wayland.keyboardDestroy(kb);
+            self.keyboard = null;
+        }
+        if (self.pointer) |ptr| {
+            wayland.pointerDestroy(ptr);
+            self.pointer = null;
+        }
+        std.debug.assert(self.pointer == null);
+        std.debug.assert(self.keyboard == null);
+    }
+
+    fn destroyGlobals(self: *Self) void {
+        std.debug.assert(self.display != null);
+        std.debug.assert(self.pointer == null);
+        if (self.seat) |seat| {
+            wayland.seatDestroy(seat);
+            self.seat = null;
+        }
+        if (self.decoration_manager) |dm| {
+            wayland.zxdgDecorationManagerV1Destroy(dm);
+            self.decoration_manager = null;
+        }
+        if (self.cursor_shape_manager) |manager| {
+            wayland.cursorShapeManagerDestroy(manager);
+            self.cursor_shape_manager = null;
+        }
+        if (self.fractional_scale_manager) |manager| {
+            wayland.fractionalScaleManagerDestroy(manager);
+            self.fractional_scale_manager = null;
+        }
+        self.cursor_surface.deinit();
+        if (self.xdg_wm_base) |wm| {
+            wayland.xdgWmBaseDestroy(wm);
+            self.xdg_wm_base = null;
+        }
+        if (self.output) |output| {
+            wayland.outputDestroy(output);
+            self.output = null;
+        }
+        if (self.shm) |shm| {
+            wayland.shmDestroy(shm);
+            self.shm = null;
+        }
+        if (self.compositor) |comp| {
+            wayland.compositorDestroy(comp);
+            self.compositor = null;
+        }
+        if (self.registry) |reg| {
+            wayland.registryDestroy(reg);
+            self.registry = null;
+        }
+        std.debug.assert(self.compositor == null);
+        std.debug.assert(self.registry == null);
+    }
+
+    pub fn getDisplay(self: *Self) ?*anyopaque {
+        return @ptrCast(self.display);
+    }
+
+    pub fn getCompositor(self: *Self) ?*wayland.Compositor {
+        return self.compositor;
+    }
+
+    pub fn getXdgWmBase(self: *Self) ?*wayland.XdgWmBase {
+        return self.xdg_wm_base;
+    }
+
+    pub fn getDecorationManager(self: *Self) ?*wayland.ZxdgDecorationManagerV1 {
+        return self.decoration_manager;
+    }
+
+    pub fn getShm(self: *Self) ?*wayland.Shm {
+        return self.shm;
+    }
+
+    pub fn getViewporter(self: *Self) ?*wayland.WpViewporter {
+        return self.viewporter;
+    }
+
+    pub fn getFractionalScaleManager(self: *Self) ?*wayland.WpFractionalScaleManagerV1 {
+        return self.fractional_scale_manager;
+    }
+
+    pub fn getScaleFactor(self: *const Self) f64 {
+        return @floatFromInt(self.scale_factor);
+    }
+
+    fn ensureCursorShapeDevice(self: *Self) void {
+        if (self.cursor_shape_device != null) std.debug.assert(self.pointer != null);
+        if (self.cursor_shape_device != null) std.debug.assert(self.cursor_shape_manager != null);
+        if (self.cursor_shape_device != null) return;
+
+        const manager = self.cursor_shape_manager orelse return;
+        const pointer = self.pointer orelse return;
+        self.cursor_shape_device = wayland.cursorShapeManagerGetPointer(manager, pointer);
+        std.debug.assert(self.cursor_shape_manager != null);
+        std.debug.assert(self.pointer != null);
+    }
+
+    pub fn setCursorShape(self: *Self, shape: interface_mod.CursorShape) void {
+        if (self.cursor_shape_device != null) std.debug.assert(self.pointer != null);
+        if (self.cursor_shape_device != null) std.debug.assert(self.cursor_shape_manager != null);
+        if (self.cursor_shape == shape) return;
+        const serial = self.pointer_enter_serial orelse return;
+
+        if (self.cursor_shape_device) |device| {
+            const protocol_shape: u32 = switch (shape) {
+                .default => 1,
+                .text => 9,
+                .pointer => 4,
+                .resize_left_right => 30,
+                .resize_up_down => 31,
+            };
+            wayland.cursorShapeDeviceSetShape(device, serial, protocol_shape);
+        } else {
+            const pointer = self.pointer orelse return;
+            if (!self.cursor_surface.show(pointer, serial, shape)) return;
+        }
+        self.cursor_shape = shape;
+    }
+
+    fn registryGlobal(
+        data: ?*anyopaque,
+        registry: *wayland.Registry,
+        name: u32,
+        iface: [*:0]const u8,
+        version: u32,
+    ) callconv(.c) void {
+        const self: *Self = @ptrCast(@alignCast(data));
+        const interface_name = std.mem.span(iface);
+
+        if (std.mem.eql(u8, interface_name, wayland.WL_COMPOSITOR_INTERFACE_NAME)) {
+            self.compositor = @ptrCast(@alignCast(wayland.registryBind(
+                registry,
+                name,
+                &wayland.wl_compositor_interface,
+                .{ .advertised = version, .supported_max = compositorVersionMax() },
+            )));
+        } else if (std.mem.eql(u8, interface_name, wayland.XDG_WM_BASE_INTERFACE_NAME)) {
+            self.xdg_wm_base = @ptrCast(@alignCast(wayland.registryBind(
+                registry,
+                name,
+                &wayland.xdg_wm_base_interface,
+                .{ .advertised = version, .supported_max = 6 },
+            )));
+        } else if (std.mem.eql(u8, interface_name, wayland.ZXDG_DECORATION_MANAGER_V1_INTERFACE_NAME)) {
+            self.decoration_manager = @ptrCast(@alignCast(wayland.registryBind(
+                registry,
+                name,
+                &wayland.zxdg_decoration_manager_v1_interface,
+                .{ .advertised = version, .supported_max = 1 },
+            )));
+        } else if (std.mem.eql(u8, interface_name, wayland.WL_SEAT_INTERFACE_NAME)) {
+            self.bindSeat(registry, name, version);
+        } else if (std.mem.eql(u8, interface_name, wayland.ZWP_TEXT_INPUT_MANAGER_V3_INTERFACE_NAME)) {
+            self.bindTextInputManager(registry, name, version);
+        } else if (std.mem.eql(u8, interface_name, wayland.WP_VIEWPORTER_INTERFACE_NAME)) {
+            self.viewporter = wayland.bindViewporter(registry, name, version);
+        } else if (std.mem.eql(u8, interface_name, fractional_scale_manager_name)) {
+            self.fractional_scale_manager = wayland.bindFractionalScaleManager(
+                registry,
+                name,
+                version,
+            );
+        } else if (std.mem.eql(u8, interface_name, wayland.WL_SHM_INTERFACE_NAME)) {
+            self.shm = wayland.bindShm(registry, name, version);
+        } else if (std.mem.eql(u8, interface_name, wayland.WP_CURSOR_SHAPE_MANAGER_V1_INTERFACE_NAME)) {
+            self.bindCursorShapeManager(registry, name, version);
+        } else if (std.mem.eql(u8, interface_name, wayland.WL_OUTPUT_INTERFACE_NAME)) {
+            if (self.output == null) self.bindOutput(registry, name, version);
+        } else if (std.mem.eql(u8, interface_name, clipboard.WL_DATA_DEVICE_MANAGER_INTERFACE_NAME)) {
+            self.clipboard_state.bindManager(registry, name, version);
+        }
+    }
+
+    fn bindSeat(self: *Self, registry: *wayland.Registry, name: u32, version: u32) void {
+        self.seat = @ptrCast(@alignCast(wayland.registryBind(
+            registry,
+            name,
+            &wayland.wl_seat_interface,
+            .{ .advertised = version, .supported_max = seatVersionMax() },
+        )));
+
+        if (self.seat) |seat| {
+            _ = wayland.seatAddListener(seat, &seat_listener, self);
+        }
+    }
+
+    fn bindTextInputManager(
+        self: *Self,
+        registry: *wayland.Registry,
+        name: u32,
+        version: u32,
+    ) void {
+        self.text_input_manager = @ptrCast(@alignCast(wayland.registryBind(
+            registry,
+            name,
+            &wayland.zwp_text_input_manager_v3_interface,
+            .{ .advertised = version, .supported_max = 1 },
+        )));
+
+        const manager = self.text_input_manager orelse return;
+        const seat = self.seat orelse return;
+        if (self.text_input != null) return;
+        self.text_input = wayland.zwpTextInputManagerV3GetTextInput(manager, seat);
+        if (self.text_input) |ti| {
+            wayland.zwpTextInputV3AddListener(ti, &text_input_listener, self);
+        }
+    }
+
+    fn bindCursorShapeManager(
+        self: *Self,
+        registry: *wayland.Registry,
+        name: u32,
+        version: u32,
+    ) void {
+        self.cursor_shape_manager = @ptrCast(@alignCast(wayland.registryBind(
+            registry,
+            name,
+            &wayland.wp_cursor_shape_manager_v1_interface,
+            .{ .advertised = version, .supported_max = 2 },
+        )));
+        self.ensureCursorShapeDevice();
+    }
+
+    fn bindOutput(self: *Self, registry: *wayland.Registry, name: u32, version: u32) void {
+        std.debug.assert(self.output == null);
+        self.output = @ptrCast(@alignCast(wayland.registryBind(
+            registry,
+            name,
+            wayland.getOutputInterface(),
+            .{ .advertised = version, .supported_max = 4 },
+        )));
+        if (self.output) |output| {
+            _ = wayland.outputAddListener(output, &output_listener, self);
+        }
+    }
+
+    fn registryGlobalRemove(
+        data: ?*anyopaque,
+        registry: *wayland.Registry,
+        name: u32,
+    ) callconv(.c) void {
+        _ = data;
+        _ = registry;
+        _ = name;
+    }
+
+    fn outputGeometry(
+        data: ?*anyopaque,
+        output: *wayland.Output,
+        x: i32,
+        y: i32,
+        physical_width: i32,
+        physical_height: i32,
+        subpixel: i32,
+        make: [*:0]const u8,
+        model: [*:0]const u8,
+        transform: i32,
+    ) callconv(.c) void {
+        _ = data;
+        _ = output;
+        _ = x;
+        _ = y;
+        _ = physical_width;
+        _ = physical_height;
+        _ = subpixel;
+        _ = make;
+        _ = model;
+        _ = transform;
+    }
+
+    fn outputMode(
+        data: ?*anyopaque,
+        output: *wayland.Output,
+        flags: u32,
+        width: i32,
+        height: i32,
+        refresh: i32,
+    ) callconv(.c) void {
+        _ = output;
+        _ = width;
+        _ = height;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        const WL_OUTPUT_MODE_CURRENT: u32 = 0x1;
+        if ((flags & WL_OUTPUT_MODE_CURRENT) != 0 and refresh > 0) {
+            self.refresh_rate_mhz = refresh;
+            std.debug.print("Display refresh rate: {}mHz ({d:.1}Hz)\n", .{
+                refresh,
+                @as(f64, @floatFromInt(refresh)) / 1000.0,
+            });
+        }
+    }
+
+    fn outputScale(
+        data: ?*anyopaque,
+        output: *wayland.Output,
+        factor: i32,
+    ) callconv(.c) void {
+        _ = output;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        if (factor > 0) {
+            self.scale_factor = factor;
+        }
+    }
+
+    fn outputDone(
+        data: ?*anyopaque,
+        output: *wayland.Output,
+    ) callconv(.c) void {
+        _ = data;
+        _ = output;
+    }
+
+    fn outputName(
+        data: ?*anyopaque,
+        output: *wayland.Output,
+        name: [*:0]const u8,
+    ) callconv(.c) void {
+        _ = data;
+        _ = output;
+        _ = name;
+    }
+
+    fn outputDescription(
+        data: ?*anyopaque,
+        output: *wayland.Output,
+        description: [*:0]const u8,
+    ) callconv(.c) void {
+        _ = data;
+        _ = output;
+        _ = description;
+    }
+
+    fn xdgWmBasePing(
+        data: ?*anyopaque,
+        xdg_wm_base: *wayland.XdgWmBase,
+        serial: u32,
+    ) callconv(.c) void {
+        _ = data;
+        wayland.xdgWmBasePong(xdg_wm_base, serial);
+    }
+
+    fn seatName(
+        data: ?*anyopaque,
+        seat: *wayland.Seat,
+        name: [*:0]const u8,
+    ) callconv(.c) void {
+        _ = data;
+        _ = seat;
+        _ = name;
+    }
+
+    fn seatCapabilities(
+        data: ?*anyopaque,
+        seat: *wayland.Seat,
+        caps: wayland.SeatCapability,
+    ) callconv(.c) void {
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        if (caps.pointer and self.pointer == null) {
+            self.pointer = wayland.seatGetPointer(seat);
+            if (self.pointer) |ptr| {
+                _ = wayland.pointerAddListener(ptr, &pointer_listener, self);
+            }
+            self.ensureCursorShapeDevice();
+        } else if (!caps.pointer and self.pointer != null) {
+            if (self.cursor_shape_device) |device| {
+                wayland.cursorShapeDeviceDestroy(device);
+                self.cursor_shape_device = null;
+            }
+            wayland.pointerDestroy(self.pointer.?);
+            self.pointer = null;
+            self.pointer_enter_serial = null;
+            self.cursor_shape = null;
+        }
+
+        if (caps.keyboard and self.keyboard == null) {
+            self.keyboard = wayland.seatGetKeyboard(seat);
+            if (self.keyboard) |kb| {
+                _ = wayland.keyboardAddListener(kb, &keyboard_listener, self);
+            }
+        } else if (!caps.keyboard and self.keyboard != null) {
+            wayland.keyboardDestroy(self.keyboard.?);
+            self.keyboard = null;
+        }
+
+        if (caps.touch and self.touch == null) {
+            std.debug.print("touch: seat advertises touch capability, acquiring device\n", .{});
+            self.touch = wayland.seatGetTouch(seat);
+            if (self.touch) |t| {
+                _ = wayland.touchAddListener(t, &touch_listener, self);
+            }
+        } else if (!caps.touch and self.touch != null) {
+            wayland.touchDestroy(self.touch.?);
+            self.touch = null;
+        }
+
+        if (self.text_input_manager != null and self.text_input == null) {
+            self.text_input = wayland.zwpTextInputManagerV3GetTextInput(self.text_input_manager.?, seat);
+            if (self.text_input) |ti| {
+                wayland.zwpTextInputV3AddListener(ti, &text_input_listener, self);
+            }
+        }
+    }
+
+    fn pointerEnter(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        serial: u32,
+        surface: *wayland.Surface,
+        surface_x: wayland.Fixed,
+        surface_y: wayland.Fixed,
+    ) callconv(.c) void {
+        _ = pointer;
+        _ = surface;
+        const self: *Self = @ptrCast(@alignCast(data));
+        self.last_pointer_serial = serial;
+        self.pointer_enter_serial = serial;
+        self.pointer_x = wayland.fixedToDouble(surface_x);
+        self.pointer_y = wayland.fixedToDouble(surface_y);
+        self.cursor_shape = null;
+        self.setCursorShape(.default);
+
+        if (self.active_window) |window| {
+            const modifiers = linux_input.modifiersFromFlags(
+                self.modifier_shift,
+                self.modifier_ctrl,
+                self.modifier_alt,
+                self.modifier_super,
+            );
+            const event = linux_input.mouseEnteredEvent(self.pointer_x, self.pointer_y, modifiers);
+            _ = window.handleInput(event);
+        }
+    }
+
+    fn pointerLeave(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        serial: u32,
+        surface: *wayland.Surface,
+    ) callconv(.c) void {
+        _ = pointer;
+        _ = serial;
+        _ = surface;
+        const self: *Self = @ptrCast(@alignCast(data));
+        self.pointer_enter_serial = null;
+        self.cursor_shape = null;
+        self.cancelPointerGesture();
+
+        if (self.active_window) |window| {
+            const modifiers = linux_input.modifiersFromFlags(
+                self.modifier_shift,
+                self.modifier_ctrl,
+                self.modifier_alt,
+                self.modifier_super,
+            );
+            const event = linux_input.mouseExitedEvent(self.pointer_x, self.pointer_y, modifiers);
+            _ = window.handleInput(event);
+        }
+    }
+
+    fn pointerMotion(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        time: u32,
+        surface_x: wayland.Fixed,
+        surface_y: wayland.Fixed,
+    ) callconv(.c) void {
+        _ = pointer;
+        _ = time;
+        const self: *Self = @ptrCast(@alignCast(data));
+        self.pointer_x = wayland.fixedToDouble(surface_x);
+        self.pointer_y = wayland.fixedToDouble(surface_y);
+
+        if (self.active_window) |window| {
+            const modifiers = linux_input.modifiersFromFlags(
+                self.modifier_shift,
+                self.modifier_ctrl,
+                self.modifier_alt,
+                self.modifier_super,
+            );
+
+            const event = if (window.pressed_button) |button|
+                linux_input.mouseDraggedEvent(self.pointer_x, self.pointer_y, button, modifiers)
+            else
+                linux_input.mouseMovedEvent(self.pointer_x, self.pointer_y, modifiers);
+
+            _ = window.handleInput(event);
+        }
+    }
+
+    fn pointerButton(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        serial: u32,
+        time: u32,
+        button: u32,
+        state: wayland.PointerButtonState,
+    ) callconv(.c) void {
+        _ = pointer;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        self.last_pointer_serial = serial;
+
+        self.clipboard_state.updateSerial(serial);
+
+        const button_bit = pointerButtonBit(button);
+
+        const modifiers = linux_input.modifiersFromFlags(
+            self.modifier_shift,
+            self.modifier_ctrl,
+            self.modifier_alt,
+            self.modifier_super,
+        );
+
+        if (state == .pressed) {
+            self.pointer_buttons |= button_bit;
+
+            if (self.active_window) |window| {
+                const handled = self.pointerButtonPressed(window, time, button, modifiers);
+
+                if (!handled and !window.has_server_decorations and button == wayland.BTN_LEFT) {
+                    self.startPointerMoveOrResize(window);
+                }
+            }
+        } else {
+            self.pointer_buttons &= ~button_bit;
+
+            if (self.active_window) |window| {
+                const event = linux_input.mouseUpEvent(
+                    self.pointer_x,
+                    self.pointer_y,
+                    button,
+                    modifiers,
+                );
+                _ = window.handleInput(event);
+            }
+        }
+    }
+
+    fn pointerButtonBit(button: u32) u32 {
+        return switch (button) {
+            wayland.BTN_LEFT => 1,
+            wayland.BTN_RIGHT => 2,
+            wayland.BTN_MIDDLE => 4,
+            else => 0,
+        };
+    }
+
+    fn pointerButtonPressed(
+        self: *Self,
+        window: *LinuxWindow,
+        time: u32,
+        button: u32,
+        modifiers: input.Modifiers,
+    ) bool {
+        std.debug.assert(self.active_window == window);
+        const click_count = window.click_tracker.recordClick(
+            time,
+            self.pointer_x,
+            self.pointer_y,
+            button,
+        );
+
+        const event = linux_input.mouseDownEvent(
+            self.pointer_x,
+            self.pointer_y,
+            button,
+            click_count,
+            modifiers,
+        );
+        return window.handleInput(event);
+    }
+
+    fn startPointerMoveOrResize(self: *Self, window: *LinuxWindow) void {
+        std.debug.assert(!window.has_server_decorations);
+        const border_width: f64 = 8.0;
+        const title_bar_height: f64 = 32.0;
+
+        if (window.getResizeEdge(self.pointer_x, self.pointer_y, border_width)) |edge| {
+            window.startResize(edge);
+        } else if (window.isInTitleBar(self.pointer_y, title_bar_height)) {
+            window.startMove();
+        }
+    }
+
+    fn pointerAxis(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        time: u32,
+        axis: wayland.PointerAxis,
+        value: wayland.Fixed,
+    ) callconv(.c) void {
+        _ = pointer;
+        _ = time;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        const delta = wayland.fixedToDouble(value);
+
+        if (self.active_window) |window| {
+            const modifiers = linux_input.modifiersFromFlags(
+                self.modifier_shift,
+                self.modifier_ctrl,
+                self.modifier_alt,
+                self.modifier_super,
+            );
+
+            const delta_x: f64 = if (axis == .horizontal_scroll) delta else 0;
+            const delta_y: f64 = if (axis == .vertical_scroll) delta else 0;
+
+            const event = linux_input.scrollEvent(
+                self.pointer_x,
+                self.pointer_y,
+                delta_x,
+                delta_y,
+                modifiers,
+            );
+            _ = window.handleInput(event);
+        }
+    }
+
+    fn pointerFrame(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+    ) callconv(.c) void {
+        _ = data;
+        _ = pointer;
+    }
+
+    fn pointerAxisSource(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        axis_source: wayland.PointerAxisSource,
+    ) callconv(.c) void {
+        _ = data;
+        _ = pointer;
+        _ = axis_source;
+    }
+
+    fn pointerAxisStop(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        time: u32,
+        axis: wayland.PointerAxis,
+    ) callconv(.c) void {
+        _ = data;
+        _ = pointer;
+        _ = time;
+        _ = axis;
+    }
+
+    fn pointerAxisDiscrete(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        axis: wayland.PointerAxis,
+        discrete: i32,
+    ) callconv(.c) void {
+        _ = data;
+        _ = pointer;
+        _ = axis;
+        _ = discrete;
+    }
+
+    fn pointerAxisValue120(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        axis: wayland.PointerAxis,
+        value120: i32,
+    ) callconv(.c) void {
+        _ = data;
+        _ = pointer;
+        _ = axis;
+        _ = value120;
+    }
+
+    fn pointerAxisRelativeDirection(
+        data: ?*anyopaque,
+        pointer: *wayland.Pointer,
+        axis: wayland.PointerAxis,
+        direction: wayland.PointerAxisRelativeDirection,
+    ) callconv(.c) void {
+        _ = data;
+        _ = pointer;
+        _ = axis;
+        _ = direction;
+    }
+
+    fn touchDown(
+        data: ?*anyopaque,
+        touch: *wayland.Touch,
+        serial: u32,
+        time: u32,
+        surface: *wayland.Surface,
+        id: i32,
+        x: wayland.Fixed,
+        y: wayland.Fixed,
+    ) callconv(.c) void {
+        _ = touch;
+        _ = serial;
+        const self: *Self = @ptrCast(@alignCast(data));
+        const px = wayland.fixedToDouble(x);
+        const py = wayland.fixedToDouble(y);
+        std.debug.print("touch: down id={d} pos=({d:.1},{d:.1})\n", .{ id, px, py });
+
+        var iter = self.window_registry.iterator();
+        while (iter.next()) |window_id| {
+            const window = self.window_registry.getTyped(LinuxWindow, window_id.*) orelse continue;
+            if (window.wl_surface == surface) {
+                self.touch_window = window;
+                break;
+            }
+        }
+        if (self.touch_window == null) {
+            std.debug.print("touch: surface lookup failed, using active_window\n", .{});
+            self.touch_window = self.active_window;
+        }
+
+        if (self.touch_window) |window| {
+            const event = linux_input.touchDownEvent(id, px, py, time);
+            _ = window.handleInput(event);
+        } else {
+            std.debug.print("touch: no window to dispatch to\n", .{});
+        }
+    }
+
+    fn touchUp(
+        data: ?*anyopaque,
+        touch: *wayland.Touch,
+        serial: u32,
+        time: u32,
+        id: i32,
+    ) callconv(.c) void {
+        _ = touch;
+        _ = serial;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        if (self.touch_window) |window| {
+            const event = linux_input.touchUpEvent(id, 0, 0, time);
+            _ = window.handleInput(event);
+        }
+    }
+
+    fn touchMotion(
+        data: ?*anyopaque,
+        touch: *wayland.Touch,
+        time: u32,
+        id: i32,
+        x: wayland.Fixed,
+        y: wayland.Fixed,
+    ) callconv(.c) void {
+        _ = touch;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        if (self.touch_window) |window| {
+            const event = linux_input.touchMovedEvent(
+                id,
+                wayland.fixedToDouble(x),
+                wayland.fixedToDouble(y),
+                time,
+            );
+            _ = window.handleInput(event);
+        }
+    }
+
+    fn touchFrame(
+        data: ?*anyopaque,
+        touch: *wayland.Touch,
+    ) callconv(.c) void {
+        _ = data;
+        _ = touch;
+    }
+
+    fn touchCancel(
+        data: ?*anyopaque,
+        touch: *wayland.Touch,
+    ) callconv(.c) void {
+        _ = touch;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        if (self.touch_window) |window| {
+            _ = window.handleInput(linux_input.touchCancelledEvent());
+        }
+        self.touch_window = null;
+    }
+
+    fn touchShape(
+        data: ?*anyopaque,
+        touch: *wayland.Touch,
+        id: i32,
+        major: wayland.Fixed,
+        minor: wayland.Fixed,
+    ) callconv(.c) void {
+        _ = data;
+        _ = touch;
+        _ = id;
+        _ = major;
+        _ = minor;
+    }
+
+    fn touchOrientation(
+        data: ?*anyopaque,
+        touch: *wayland.Touch,
+        id: i32,
+        orientation: wayland.Fixed,
+    ) callconv(.c) void {
+        _ = data;
+        _ = touch;
+        _ = id;
+        _ = orientation;
+    }
+
+    fn keyboardEnter(
+        data: ?*anyopaque,
+        keyboard: *wayland.Keyboard,
+        _: u32,
+        surface: *wayland.Surface,
+        keys: *anyopaque,
+    ) callconv(.c) void {
+        _ = keyboard;
+        _ = surface;
+        _ = keys;
+        const self: *Self = @ptrCast(@alignCast(data));
+        self.key_repeat.clear();
+    }
+
+    fn keyboardLeave(
+        data: ?*anyopaque,
+        keyboard: *wayland.Keyboard,
+        _: u32,
+        surface: *wayland.Surface,
+    ) callconv(.c) void {
+        _ = keyboard;
+        _ = surface;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        self.key_repeat.clear();
+        if (self.active_window) |window| {
+            window.click_tracker.reset();
+        }
+        self.cancelPointerGesture();
+    }
+
+    fn cancelPointerGesture(self: *Self) void {
+        if (self.pointer_buttons == 0) return;
+        self.pointer_buttons = 0;
+        std.debug.assert(self.pointer_buttons == 0);
+        const window = self.active_window orelse return;
+        _ = window.handleInput(.pointer_cancelled);
+        std.debug.assert(window.pressed_button == null);
+    }
+
+    fn keyboardKeymap(
+        data: ?*anyopaque,
+        keyboard: *wayland.Keyboard,
+        _: wayland.KeyboardKeymapFormat,
+        fd: i32,
+        _: u32,
+    ) callconv(.c) void {
+        _ = data;
+        _ = keyboard;
+        _ = std.c.close(fd);
+    }
+
+    fn keyboardRepeatInfo(
+        data: ?*anyopaque,
+        keyboard: *wayland.Keyboard,
+        rate: i32,
+        delay: i32,
+    ) callconv(.c) void {
+        _ = keyboard;
+        const self: *Self = @ptrCast(@alignCast(data));
+        self.key_repeat.configure(rate, delay);
+    }
+
+    fn keyboardKey(
+        data: ?*anyopaque,
+        keyboard: *wayland.Keyboard,
+        serial: u32,
+        time: u32,
+        key: u32,
+        state: wayland.KeyState,
+    ) callconv(.c) void {
+        _ = keyboard;
+        _ = time;
+        const self: *Self = @ptrCast(@alignCast(data));
+        self.last_key_serial = serial;
+
+        self.clipboard_state.updateSerial(serial);
+
+        const modifiers = linux_input.modifiersFromFlags(
+            self.modifier_shift,
+            self.modifier_ctrl,
+            self.modifier_alt,
+            self.modifier_super,
+        );
+
+        if (state == .pressed) {
+            const press = self.key_repeat.press(key, nowMs());
+            const is_repeat = press == .synthesized;
+
+            if (self.active_window) |window| {
+                const event = linux_input.keyDownEvent(key, modifiers, is_repeat);
+                const handled = window.handleInput(event);
+
+                if (!handled and !is_repeat) {
+                    if (self.closeOnShortcut(window, key)) return;
+                }
+
+                if (!self.modifier_ctrl and !self.modifier_alt and !self.modifier_super) {
+                    self.sendKeyText(window, key);
+                }
+            }
+        } else {
+            self.key_repeat.release(key, nowMs());
+            if (self.active_window) |window| {
+                const event = linux_input.keyUpEvent(key, modifiers);
+                _ = window.handleInput(event);
+            }
+        }
+    }
+
+    pub fn keyRepeatTimeoutMs(self: *const Self) ?u32 {
+        return self.key_repeat.timeoutMs(nowMs());
+    }
+
+    pub fn fireKeyRepeat(self: *Self) void {
+        const now_ms = nowMs();
+        const key = self.key_repeat.fire(now_ms) orelse return;
+        std.debug.assert(self.key_repeat.timeoutMs(now_ms).? > 0);
+        const window = self.active_window orelse return self.key_repeat.clear();
+        if (window.hasMarkedText()) return self.key_repeat.stop();
+        std.debug.assert(linux_input.repeats(key));
+        const modifiers = linux_input.modifiersFromFlags(
+            self.modifier_shift,
+            self.modifier_ctrl,
+            self.modifier_alt,
+            self.modifier_super,
+        );
+        _ = window.handleInput(linux_input.keyDownEvent(key, modifiers, true));
+        if (!self.modifier_ctrl and !self.modifier_alt and !self.modifier_super) {
+            self.sendKeyText(window, key);
+        }
+    }
+
+    fn closeOnShortcut(self: *Self, window: *LinuxWindow, key: u32) bool {
+        std.debug.assert(self.active_window == window);
+        if (key == linux_input.evdev.KEY_F4 and self.modifier_alt) {
+            std.debug.print("Alt+F4 pressed - closing window\n", .{});
+            window.close();
+            return true;
+        }
+
+        if (key == linux_input.evdev.KEY_Q and self.modifier_ctrl) {
+            std.debug.print("Ctrl+Q pressed - closing window\n", .{});
+            window.close();
+            return true;
+        }
+        return false;
+    }
+
+    fn sendKeyText(self: *Self, window: *LinuxWindow, key: u32) void {
+        std.debug.assert(!self.modifier_ctrl);
+        std.debug.assert(!self.modifier_alt);
+        if (linux_input.evdevKeyToChar(key, self.modifier_shift)) |char| {
+            var char_buf: [1]u8 = .{char};
+            const text_event = linux_input.textInputEvent(&char_buf);
+            _ = window.handleInput(text_event);
+        }
+    }
+
+    fn keyboardModifiers(
+        data: ?*anyopaque,
+        keyboard: *wayland.Keyboard,
+        serial: u32,
+        mods_depressed: u32,
+        mods_latched: u32,
+        mods_locked: u32,
+        group: u32,
+    ) callconv(.c) void {
+        _ = keyboard;
+        _ = serial;
+        _ = mods_latched;
+        _ = mods_locked;
+        _ = group;
+        const self: *Self = @ptrCast(@alignCast(data));
+
+        self.modifier_shift = (mods_depressed & linux_input.xkb_mod.SHIFT) != 0;
+        self.modifier_ctrl = (mods_depressed & linux_input.xkb_mod.CTRL) != 0;
+        self.modifier_alt = (mods_depressed & linux_input.xkb_mod.ALT) != 0;
+        self.modifier_super = (mods_depressed & linux_input.xkb_mod.SUPER) != 0;
+
+        if (self.active_window) |window| {
+            const modifiers = linux_input.modifiersFromFlags(
+                self.modifier_shift,
+                self.modifier_ctrl,
+                self.modifier_alt,
+                self.modifier_super,
+            );
+            const event = linux_input.modifiersChangedEvent(modifiers);
+            _ = window.handleInput(event);
+        }
+    }
+
+    fn textInputEnter(
+        data: ?*anyopaque,
+        text_input: *wayland.ZwpTextInputV3,
+        surface: *wayland.Surface,
+    ) callconv(.c) void {
+        _ = text_input;
+        _ = surface;
+
+        const self: *Self = @ptrCast(@alignCast(data orelse return));
+
+        if (self.active_window) |window| {
+            window.ime_active = true;
+        }
+    }
+
+    fn textInputLeave(
+        data: ?*anyopaque,
+        text_input: *wayland.ZwpTextInputV3,
+        surface: *wayland.Surface,
+    ) callconv(.c) void {
+        _ = text_input;
+        _ = surface;
+
+        const self: *Self = @ptrCast(@alignCast(data orelse return));
+
+        if (self.active_window) |window| {
+            window.ime_active = false;
+            window.clearMarkedText();
+        }
+    }
+
+    fn textInputPreeditString(
+        data: ?*anyopaque,
+        text_input: *wayland.ZwpTextInputV3,
+        text: ?[*:0]const u8,
+        cursor_begin: i32,
+        cursor_end: i32,
+    ) callconv(.c) void {
+        _ = text_input;
+
+        const self: *Self = @ptrCast(@alignCast(data orelse return));
+
+        _ = cursor_begin;
+        _ = cursor_end;
+
+        self.ime_preedit_text.set(text);
+    }
+
+    fn textInputCommitString(
+        data: ?*anyopaque,
+        text_input: *wayland.ZwpTextInputV3,
+        text: ?[*:0]const u8,
+    ) callconv(.c) void {
+        _ = text_input;
+
+        const self: *Self = @ptrCast(@alignCast(data orelse return));
+
+        self.ime_commit_text.set(text);
+    }
+
+    fn textInputDeleteSurroundingText(
+        data: ?*anyopaque,
+        text_input: *wayland.ZwpTextInputV3,
+        before_length: u32,
+        after_length: u32,
+    ) callconv(.c) void {
+        _ = text_input;
+
+        const self: *Self = @ptrCast(@alignCast(data orelse return));
+
+        self.ime_delete_before = before_length;
+        self.ime_delete_after = after_length;
+    }
+
+    fn textInputDone(
+        data: ?*anyopaque,
+        text_input: *wayland.ZwpTextInputV3,
+        serial: u32,
+    ) callconv(.c) void {
+        _ = text_input;
+        _ = serial;
+
+        const self: *Self = @ptrCast(@alignCast(data orelse return));
+
+        const window = self.active_window orelse return;
+
+        if (self.ime_delete_before > 0 or self.ime_delete_after > 0) {
+            self.ime_delete_before = 0;
+            self.ime_delete_after = 0;
+        }
+
+        if (self.ime_commit_text.get()) |commit_text| {
+            window.clearMarkedText();
+            const event = linux_input.textInputEvent(commit_text);
+            _ = window.handleInput(event);
+            self.ime_commit_text.clear();
+        }
+
+        if (self.ime_preedit_text.get()) |preedit_text| {
+            window.setMarkedText(preedit_text);
+            const event = linux_input.compositionEvent(window.marked_text);
+            _ = window.handleInput(event);
+            self.ime_preedit_text.clear();
+        } else if (self.ime_commit_text.get() == null) {
+            if (window.hasMarkedText()) {
+                window.clearMarkedText();
+                const event = linux_input.compositionEvent("");
+                _ = window.handleInput(event);
+            }
+        }
+    }
+
+    pub fn quit(self: *Self) void {
+        self.running = false;
+        std.debug.assert(!self.running);
+    }
+
+    pub fn lockRenderThreads(self: *Self) void {
+        std.debug.assert(self.window_registry.count() <= WindowRegistry.window_count_max);
+    }
+
+    pub fn unlockRenderThreads(self: *Self) void {
+        std.debug.assert(self.window_registry.count() <= WindowRegistry.window_count_max);
+    }
+
+    pub fn enableTextInput(self: *Self) void {
+        if (self.text_input) |ti| {
+            wayland.zwpTextInputV3Enable(ti);
+            wayland.zwpTextInputV3Commit(ti);
+        }
+    }
+
+    pub fn disableTextInput(self: *Self) void {
+        if (self.text_input) |ti| {
+            wayland.zwpTextInputV3Disable(ti);
+            wayland.zwpTextInputV3Commit(ti);
+        }
+    }
+
+    pub fn setImeCursorRect(self: *Self, x: i32, y: i32, width: i32, height: i32) void {
+        if (self.text_input) |ti| {
+            wayland.zwpTextInputV3SetCursorRectangle(ti, x, y, width, height);
+            wayland.zwpTextInputV3Commit(ti);
+        }
+    }
+};
+
+const ImeText = struct {
+    bytes: [bytes_max]u8 = undefined,
+    len: u16 = 0,
+    present: bool = false,
+
+    const bytes_max = 4000;
+
+    comptime {
+        std.debug.assert(bytes_max <= std.math.maxInt(u16));
+        std.debug.assert(bytes_max >= limits_mod.TextLimits.ceiling.preedit_bytes_max);
+    }
+
+    fn set(self: *ImeText, text: ?[*:0]const u8) void {
+        const source = std.mem.span(text orelse {
+            self.clear();
+            return;
+        });
+        const len = codepointPrefixLen(source, bytes_max);
+        if (len < source.len) {
+            std.log.warn("IME string of {d} bytes cut to {d} (buffer {d})", .{
+                source.len,
+                len,
+                bytes_max,
+            });
+        }
+        @memcpy(self.bytes[0..len], source[0..len]);
+        self.len = @intCast(len);
+        self.present = true;
+        std.debug.assert(self.len <= bytes_max);
+    }
+
+    fn get(self: *const ImeText) ?[]const u8 {
+        if (!self.present) return null;
+        std.debug.assert(self.len <= bytes_max);
+        return self.bytes[0..self.len];
+    }
+
+    fn clear(self: *ImeText) void {
+        self.len = 0;
+        self.present = false;
+    }
+};
+
+fn codepointPrefixLen(text: []const u8, len_max: usize) usize {
+    if (text.len <= len_max) return text.len;
+    var len = len_max;
+    var steps: u8 = 0;
+    while (steps < 3 and len > 0 and (text[len] & 0xC0) == 0x80) : (steps += 1) {
+        len -= 1;
+    }
+    std.debug.assert(len <= len_max);
+    return len;
+}
+
+test "IME strings survive libwayland freeing the event's argument buffer" {
+    var source = "nihongo".*;
+    var text: ImeText = .{};
+    text.set(@ptrCast(&source));
+    @memset(source[0 .. source.len - 1], 0xA5);
+    try std.testing.expectEqualStrings("nihongo", text.get().?);
+    text.set(null);
+    try std.testing.expectEqual(@as(?[]const u8, null), text.get());
+}
+
+test "an IME string past the buffer is cut on a codepoint boundary" {
+    const limit = ImeText.bytes_max;
+    var long: [limit + 3:0]u8 = undefined;
+    @memset(long[0 .. limit - 1], 'a');
+    @memcpy(long[limit - 1 ..][0..3], "か");
+    long[limit + 2] = 0;
+    var text: ImeText = .{};
+    text.set(&long);
+    try std.testing.expectEqual(@as(usize, limit - 1), text.get().?.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text.get().?));
+    try std.testing.expectEqual(@as(usize, limit), codepointPrefixLen(long[0..limit], limit));
+    try std.testing.expectEqual(@as(usize, 0), codepointPrefixLen("か", 2));
+}

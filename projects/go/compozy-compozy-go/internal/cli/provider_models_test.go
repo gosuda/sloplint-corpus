@@ -1,0 +1,455 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/compozy/compozy/internal/api/contract"
+)
+
+func TestProviderModelsCommands(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Should list structured JSON with model source status fields", func(t *testing.T) {
+		t.Parallel()
+
+		available := true
+		client := &stubClient{
+			listProviderModelsFn: func(_ context.Context, query ProviderModelListQuery) (ProviderModelListRecord, error) {
+				if got, want := query.ProviderID, "codex"; got != want {
+					t.Fatalf("ProviderID = %q, want %q", got, want)
+				}
+				if got, want := query.SourceID, "config"; got != want {
+					t.Fatalf("SourceID = %q, want %q", got, want)
+				}
+				if got, want := query.View, providerModelViewCurated; got != want {
+					t.Fatalf("View = %q, want %q", got, want)
+				}
+				if !query.Refresh || !query.IncludeStale {
+					t.Fatalf("query = %#v, want refresh and include-stale", query)
+				}
+				return ProviderModelListRecord{
+					Models: []ProviderModelRecord{
+						{
+							ProviderID:        "codex",
+							ModelID:           "gpt-5.4",
+							Available:         &available,
+							AvailabilityState: "available_live",
+							Stale:             true,
+							Sources: []contract.ModelCatalogSourceRefPayload{
+								{SourceID: "config", SourceKind: "config", Stale: true},
+							},
+						},
+					},
+				}, nil
+			},
+		}
+
+		stdout, _, err := executeRootCommand(
+			t,
+			newTestDeps(t, client),
+			"provider",
+			"models",
+			"list",
+			"codex",
+			"--source",
+			"config",
+			"--refresh",
+			"--include-stale",
+			"-o",
+			"json",
+		)
+		if err != nil {
+			t.Fatalf("provider models list error = %v", err)
+		}
+		var record ProviderModelListRecord
+		if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+			t.Fatalf("json.Unmarshal(list) error = %v", err)
+		}
+		if len(record.Models) != 1 || record.Models[0].Sources[0].SourceID != "config" || !record.Models[0].Stale {
+			t.Fatalf("record = %#v, want model with source and stale fields", record)
+		}
+	})
+
+	t.Run("Should request the complete view with list all", func(t *testing.T) {
+		t.Parallel()
+
+		client := &stubClient{
+			listProviderModelsFn: func(
+				_ context.Context,
+				query ProviderModelListQuery,
+			) (ProviderModelListRecord, error) {
+				if got, want := query.View, providerModelViewAll; got != want {
+					t.Fatalf("View = %q, want %q", got, want)
+				}
+				return ProviderModelListRecord{Models: []ProviderModelRecord{
+					{ProviderID: "codex", ModelID: "gpt-5.6-sol", Curated: true},
+					{ProviderID: "codex", ModelID: "gpt-5.6-legacy", Deprecated: true},
+				}}, nil
+			},
+		}
+
+		stdout, _, err := executeRootCommand(
+			t,
+			newTestDeps(t, client),
+			"provider",
+			"models",
+			"list",
+			"codex",
+			"--all",
+			"-o",
+			"json",
+		)
+		if err != nil {
+			t.Fatalf("provider models list --all error = %v", err)
+		}
+		var record ProviderModelListRecord
+		if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+			t.Fatalf("json.Unmarshal(list all) error = %v", err)
+		}
+		if got, want := len(record.Models), 2; got != want {
+			t.Fatalf("model count = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("Should curate a model with explicit true and false flags", func(t *testing.T) {
+		t.Parallel()
+
+		client := &stubClient{
+			curateProviderModelFn: func(
+				_ context.Context,
+				providerID string,
+				request ProviderModelCurationRequest,
+			) (ProviderModelCurationRecord, error) {
+				if providerID != "codex" || request.ModelID != "gpt-5.6-sol" {
+					t.Fatalf("curation identity = %q/%q", providerID, request.ModelID)
+				}
+				if request.Hidden == nil || *request.Hidden || request.Featured == nil || !*request.Featured ||
+					request.Deprecated == nil || *request.Deprecated || request.DefaultReasoningEffort == nil ||
+					*request.DefaultReasoningEffort != "max" || request.DefaultSpeed == nil ||
+					*request.DefaultSpeed != contract.Speed("fast") {
+					t.Fatalf(
+						"curation request = %#v, want hidden=false featured=true deprecated=false max fast",
+						request,
+					)
+				}
+				maxEffort := contract.ReasoningEffort("max")
+				return ProviderModelCurationRecord{
+					Model: contract.ProviderModelPayload{
+						ProviderID:             "codex",
+						ModelID:                "gpt-5.6-sol",
+						Curated:                true,
+						Featured:               true,
+						DefaultReasoningEffort: &maxEffort,
+					},
+					Apply: contract.SettingsApplyResponse{
+						Applied:          true,
+						Lifecycle:        contract.SettingsApplyLifecycle("live"),
+						ActiveGeneration: 2,
+					},
+					DefaultSpeed: contract.Speed("fast"),
+				}, nil
+			},
+		}
+
+		stdout, _, err := executeRootCommand(
+			t,
+			newTestDeps(t, client),
+			"provider",
+			"models",
+			"set",
+			"codex",
+			"gpt-5.6-sol",
+			"--hidden=false",
+			"--featured=true",
+			"--deprecated=false",
+			"--default-effort=max",
+			"--default-speed=fast",
+			"-o",
+			"json",
+		)
+		if err != nil {
+			t.Fatalf("provider models set error = %v", err)
+		}
+		var record ProviderModelCurationRecord
+		if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+			t.Fatalf("json.Unmarshal(curation) error = %v", err)
+		}
+		if !record.Model.Curated || !record.Model.Featured || !record.Apply.Applied ||
+			record.DefaultSpeed != contract.Speed("fast") {
+			t.Fatalf("curation record = %#v, want featured curated applied model", record)
+		}
+	})
+
+	t.Run("Should render active_generation in curation toon output", func(t *testing.T) {
+		t.Parallel()
+
+		client := &stubClient{
+			curateProviderModelFn: func(
+				_ context.Context,
+				_ string,
+				_ ProviderModelCurationRequest,
+			) (ProviderModelCurationRecord, error) {
+				return ProviderModelCurationRecord{
+					Model: contract.ProviderModelPayload{
+						ProviderID: "codex",
+						ModelID:    "gpt-5.6-sol",
+						Curated:    true,
+					},
+					Apply: contract.SettingsApplyResponse{
+						Applied:          true,
+						Lifecycle:        contract.SettingsApplyLifecycle("live"),
+						ActiveGeneration: 2,
+					},
+				}, nil
+			},
+		}
+
+		stdout, _, err := executeRootCommand(
+			t,
+			newTestDeps(t, client),
+			"provider",
+			"models",
+			"set",
+			"codex",
+			"gpt-5.6-sol",
+			"--featured=true",
+			"-o",
+			"toon",
+		)
+		if err != nil {
+			t.Fatalf("provider models set toon error = %v", err)
+		}
+		if !strings.Contains(stdout, "active_generation") || !strings.Contains(stdout, "2") {
+			t.Fatalf("curation toon = %q, want active_generation field with value 2", stdout)
+		}
+	})
+
+	t.Run("Should refresh and print source statuses", func(t *testing.T) {
+		t.Parallel()
+
+		client := &stubClient{
+			refreshProviderModelsFn: func(
+				_ context.Context,
+				providerID string,
+				request ProviderModelRefreshRequest,
+			) (ProviderModelRefreshRecord, error) {
+				if got, want := providerID, "codex"; got != want {
+					t.Fatalf("providerID = %q, want %q", got, want)
+				}
+				if got, want := request.SourceID, "models_dev"; got != want {
+					t.Fatalf("SourceID = %q, want %q", got, want)
+				}
+				if !request.Force || request.RequestID != "req-1" {
+					t.Fatalf("request = %#v, want force request req-1", request)
+				}
+				return ProviderModelRefreshRecord{
+					Sources: []ProviderModelSourceStatusRecord{
+						{
+							ProviderID:   "codex",
+							SourceID:     "models_dev",
+							SourceKind:   "models_dev",
+							RefreshState: "succeeded",
+							RowCount:     2,
+						},
+					},
+				}, nil
+			},
+		}
+
+		stdout, _, err := executeRootCommand(
+			t,
+			newTestDeps(t, client),
+			"provider",
+			"models",
+			"refresh",
+			"codex",
+			"--source",
+			"models_dev",
+			"--force",
+			"--request-id",
+			"req-1",
+			"-o",
+			"json",
+		)
+		if err != nil {
+			t.Fatalf("provider models refresh error = %v", err)
+		}
+		var record ProviderModelRefreshRecord
+		if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+			t.Fatalf("json.Unmarshal(refresh) error = %v", err)
+		}
+		if len(record.Sources) != 1 || record.Sources[0].RefreshState != "succeeded" {
+			t.Fatalf("record = %#v, want source status", record)
+		}
+	})
+
+	t.Run("Should separate sign-in guidance from diagnostic status", func(t *testing.T) {
+		t.Parallel()
+		source := ProviderModelSourceStatusRecord{
+			ProviderID:    "cursor",
+			SourceID:      "provider_live:cursor",
+			RefreshState:  "failed",
+			FailureReason: "auth_required",
+			LastError:     "discovery command failed: exit status 1: Authentication required",
+		}
+		client := &stubClient{providerModelStatusFn: func(context.Context, string) (ProviderModelStatusRecord, error) {
+			return ProviderModelStatusRecord{Sources: []ProviderModelSourceStatusRecord{source}}, nil
+		}}
+		human, _, err := executeRootCommand(t, newTestDeps(t, client), "provider", "models", "status", "cursor")
+		if err != nil || !strings.Contains(human, "Sign in to update") || strings.Contains(human, "exit status") {
+			t.Fatalf("human status = %q, error = %v", human, err)
+		}
+		structured, _, err := executeRootCommand(
+			t,
+			newTestDeps(t, client),
+			"provider",
+			"models",
+			"status",
+			"cursor",
+			"-o",
+			"json",
+		)
+		if err != nil || !strings.Contains(structured, "auth_required") ||
+			!strings.Contains(structured, "exit status") {
+			t.Fatalf("structured status = %q, error = %v", structured, err)
+		}
+	})
+
+	t.Run("Should show status for provider", func(t *testing.T) {
+		t.Parallel()
+
+		client := &stubClient{
+			providerModelStatusFn: func(_ context.Context, providerID string) (ProviderModelStatusRecord, error) {
+				if got, want := providerID, "codex"; got != want {
+					t.Fatalf("providerID = %q, want %q", got, want)
+				}
+				return ProviderModelStatusRecord{
+					Sources: []ProviderModelSourceStatusRecord{
+						{ProviderID: "codex", SourceID: "config", RefreshState: "succeeded", RowCount: 1},
+					},
+				}, nil
+			},
+		}
+
+		stdout, _, err := executeRootCommand(
+			t,
+			newTestDeps(t, client),
+			"provider",
+			"models",
+			"status",
+			"codex",
+			"-o",
+			"json",
+		)
+		if err != nil {
+			t.Fatalf("provider models status error = %v", err)
+		}
+		var record ProviderModelStatusRecord
+		if err := json.Unmarshal([]byte(stdout), &record); err != nil {
+			t.Fatalf("json.Unmarshal(status) error = %v", err)
+		}
+		if len(record.Sources) != 1 || record.Sources[0].SourceID != "config" {
+			t.Fatalf("record = %#v, want config status", record)
+		}
+	})
+
+	t.Run("Should surface daemon service unavailable errors", func(t *testing.T) {
+		t.Parallel()
+
+		client := &stubClient{
+			listProviderModelsFn: func(context.Context, ProviderModelListQuery) (ProviderModelListRecord, error) {
+				return ProviderModelListRecord{}, errors.New("model catalog service unavailable")
+			},
+		}
+
+		_, _, err := executeRootCommand(t, newTestDeps(t, client), "provider", "models", "list", "-o", "json")
+		if err == nil {
+			t.Fatal("provider models list error = nil, want service unavailable")
+		}
+		if !strings.Contains(err.Error(), "model catalog service unavailable") {
+			t.Fatalf("provider models list error = %v, want service unavailable", err)
+		}
+	})
+}
+
+// UT-043: provider command output preserves usage semantics and rejects invalid waits.
+func TestProviderUsageRendering(t *testing.T) {
+	t.Run("Should render usage table values and statuses", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 10, 20, 22, 10, 0, 0, time.UTC)
+		measured, resets, percent := now.Add(-time.Minute), now.Add(50*time.Hour), 72.0
+		envelope := contract.ProviderUsageEnvelope{Enabled: true, Targets: []contract.ProviderUsageTarget{
+			{ProviderID: "codex", ProviderName: "Codex", Status: "ok", MeasuredAt: &measured,
+				Windows: []contract.ProviderUsageWindow{{Label: "Weekly", UsedPercent: &percent, ResetsAt: &resets}}},
+			{ProviderID: "cursor", ProviderName: "Cursor", Status: "signed_out"},
+			{ProviderID: "pi", ProviderName: "Pi", Status: "unsupported"},
+		}}
+		output := renderProviderUsage(envelope, now)
+		for _, want := range []string{"TIGHTEST WINDOW", "Codex", "72%", "2d 2h", "1m ago", "signed_out", "unsupported", providerUsageExperimental} {
+			if !strings.Contains(output, want) {
+				t.Fatalf("missing %q in %s", want, output)
+			}
+		}
+	})
+	t.Run("Should render the consent command for each Keychain provider", func(t *testing.T) {
+		t.Parallel()
+		consent := &contract.ProviderUsageError{Action: "allow_keychain"}
+		agyConsent := &contract.ProviderUsageError{Action: "allow_keychain", Message: "Needs credential access"}
+		envelope := contract.ProviderUsageEnvelope{Enabled: true, Targets: []contract.ProviderUsageTarget{
+			{ProviderID: "claude", ProviderName: "Claude Code", Status: "needs_consent", Error: consent},
+			{ProviderID: "agy", ProviderName: "Google Antigravity", Status: "needs_consent", Error: agyConsent},
+		}}
+		output := renderProviderUsage(envelope, time.Date(2026, 10, 20, 22, 10, 0, 0, time.UTC))
+		for _, want := range []string{
+			"Claude Code: Needs Keychain access. Allow it with: " +
+				"compozy config set provider_usage.providers.claude.keychain_access true",
+			"Google Antigravity: Needs credential access. Allow it with: " +
+				"compozy config set provider_usage.providers.agy.keychain_access true",
+		} {
+			if !strings.Contains(output, want) {
+				t.Fatalf("missing %q in %s", want, output)
+			}
+		}
+	})
+	t.Run("Should show Antigravity keyring recovery in the usage table", func(t *testing.T) {
+		t.Parallel()
+		const message = "Check D-Bus and Secret Service on the daemon host."
+		envelope := contract.ProviderUsageEnvelope{Enabled: true, Targets: []contract.ProviderUsageTarget{
+			{ProviderID: "agy", ProviderName: "Google Antigravity", Status: "error",
+				Error: &contract.ProviderUsageError{Code: "provider_unavailable", Message: message, Action: "retry"}},
+		}}
+		output := renderProviderUsage(envelope, time.Date(2026, 10, 20, 22, 10, 0, 0, time.UTC))
+		if !strings.Contains(output, message) {
+			t.Fatalf("missing %q in %s", message, output)
+		}
+	})
+	t.Run("Should render the disabled feature message", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 10, 20, 22, 10, 0, 0, time.UTC)
+		if got := renderProviderUsage(
+			contract.ProviderUsageEnvelope{},
+			now,
+		); got != "Provider usage is turned off. Enable it with: compozy config set provider_usage.enabled true" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("Should reject waits beyond thirty seconds", func(t *testing.T) {
+		t.Parallel()
+		cmd := newProviderUsageAction(commandDeps{}, true)
+		if err := cmd.Flags().Set("wait", "90s"); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.RunE(
+			cmd,
+			nil,
+		); err == nil ||
+			err.Error() != "--wait must be between 0s and 30s (invalid_request)" {
+			t.Fatalf("invalid wait: %v", err)
+		}
+	})
+}

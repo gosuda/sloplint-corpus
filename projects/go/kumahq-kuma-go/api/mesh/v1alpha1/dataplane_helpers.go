@@ -1,0 +1,486 @@
+package v1alpha1
+
+import (
+	"encoding"
+	"fmt"
+	"net"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/pkg/errors"
+)
+
+const (
+	KumaIOPrefix    = "kuma.io/"
+	K8sKumaIOPrefix = "k8s.kuma.io/"
+)
+
+// DefaultOutboundAddress is the address an outbound listener is bound to when
+// the Dataplane does not set one explicitly.
+const DefaultOutboundAddress = "127.0.0.1"
+
+const (
+	KubeNamespaceTag = "k8s.kuma.io/namespace"
+	// KDSSyncLabel a label that controls properties of the KDS sync.
+	// currently only disabled/enabled is supported
+	KDSSyncLabel = "kuma.io/kds-sync"
+)
+
+// IsReservedLabelKey reports whether k belongs to a Kuma-reserved label namespace.
+func IsReservedLabelKey(k string) bool {
+	return strings.HasPrefix(k, KumaIOPrefix) || strings.HasPrefix(k, K8sKumaIOPrefix)
+}
+
+const (
+	KubernetesEnvironment = "kubernetes"
+	UniversalEnvironment  = "universal"
+)
+
+const (
+	ServiceUnknown = "unknown"
+
+	// Locality related tags
+	ZoneTag = "kuma.io/zone"
+
+	// EnvTag defines whether a zone is universal or Kubernetes
+	EnvTag = "kuma.io/env"
+
+	MeshTag = "kuma.io/mesh"
+
+	// UnifiedNameTag is the io.kuma.tags listener key filled when tags are empty
+	// so listenerTags keeps matching: the destination KRI on an outbound, the
+	// contextual self-reference on an inbound.
+	UnifiedNameTag = "kuma.io/unified-name"
+
+	// Optional tag that has a reserved meaning in Kuma.
+	// If absent, Kuma will treat application's protocol as opaque TCP.
+	ProtocolTag = "kuma.io/protocol"
+	// Used for Service-less dataplanes
+	TCPPortReserved = 49151 // IANA Reserved
+
+	// DisplayName is a standard label that can be used to easier recognize policy name.
+	// On Kubernetes, Kuma resource name contains namespace. Display name is original name without namespace.
+	// The name contains hash when the resource is synced from global to zone. In this case, display name is original name from originated CP.
+	DisplayName = "kuma.io/display-name"
+
+	// ResourceOriginLabel is a standard label that has information about the origin of the resource.
+	// It can be either "global" or "zone".
+	ResourceOriginLabel = "kuma.io/origin"
+
+	// EffectLabel is a standard label that configures what effect the policy has on the DPPs. The only supported value
+	// at this moment is "shadow". When effect is "shadow" the policy doesn't change the DPPs configs, but could be
+	// observed using the Inspect API.
+	EffectLabel = "kuma.io/effect"
+
+	// PolicyRoleLabel is a standard label that reflects the role of the policy. The value is automatically set by the
+	// Kuma CP based on the policy spec. Supported values are "producer", "consumer", "system" and "workload-owner".
+	PolicyRoleLabel = "kuma.io/policy-role"
+
+	// ManagedByLabel is used when a MeshService is auto-generated
+	ManagedByLabel = "kuma.io/managed-by"
+
+	// DeletionGracePeriodStartedLabel is used when generating MeshServices on
+	// universal, it's here to avoid import cycles
+	DeletionGracePeriodStartedLabel string = "kuma.io/deletion-grace-period-started-at"
+
+	// ListenerZoneIngressLabel is auto-computed when a Dataplane has at least one ZoneIngress listener.
+	ListenerZoneIngressLabel = "kuma.io/listener-zoneingress"
+
+	// ListenerZoneEgressLabel is auto-computed when a Dataplane has at least one ZoneEgress listener.
+	ListenerZoneEgressLabel = "kuma.io/listener-zoneegress"
+)
+
+type ResourceOrigin string
+
+const (
+	UnknownResourceOrigin ResourceOrigin = ""
+	GlobalResourceOrigin  ResourceOrigin = "global"
+	ZoneResourceOrigin    ResourceOrigin = "zone"
+)
+
+var originOrder = map[ResourceOrigin]int{
+	GlobalResourceOrigin:  1,
+	UnknownResourceOrigin: 2,
+	ZoneResourceOrigin:    3,
+}
+
+// Compare recreates the following comparison table:
+//
+// origin_1 | origin_2 | has_more_priority
+// ---------|----------|-------------
+// Global   | Zone     | origin_2
+// Global   | Unknown  | origin_2
+// Zone     | Global   | origin_1
+// Zone     | Unknown  | origin_1
+// Unknown  | Global   | origin_1
+// Unknown  | Zone     | origin_2
+//
+// If we assign numbers to origins like Global=1, Zone=3, Unknown=2, then we can compare them as numbers
+// and get the same result as in the table above.
+func (o ResourceOrigin) Compare(other ResourceOrigin) int {
+	return originOrder[o] - originOrder[other]
+}
+
+func (o ResourceOrigin) IsValid() error {
+	switch o {
+	case GlobalResourceOrigin, ZoneResourceOrigin:
+		return nil
+	default:
+		return errors.Errorf("unknown resource origin %q", o)
+	}
+}
+
+type PolicyRole string
+
+const (
+	SystemPolicyRole        PolicyRole = "system"
+	ProducerPolicyRole      PolicyRole = "producer"
+	ConsumerPolicyRole      PolicyRole = "consumer"
+	WorkloadOwnerPolicyRole PolicyRole = "workload-owner"
+)
+
+var roleOrder = map[PolicyRole]int{
+	SystemPolicyRole:        1,
+	ProducerPolicyRole:      2,
+	ConsumerPolicyRole:      3,
+	WorkloadOwnerPolicyRole: 4,
+}
+
+func (r PolicyRole) Compare(o PolicyRole) int {
+	return roleOrder[r] - roleOrder[o]
+}
+
+type ProxyType string
+
+const DataplaneProxyType ProxyType = "dataplane"
+
+type InboundInterface struct {
+	DataplaneIP   string
+	DataplanePort uint32
+	WorkloadIP    string
+	WorkloadPort  uint32
+	InboundName   string
+}
+
+// We need to implement TextMarshaler because InboundInterface is used
+// as a key for maps that are JSON encoded for logging.
+var _ encoding.TextMarshaler = InboundInterface{}
+
+func (i InboundInterface) MarshalText() ([]byte, error) {
+	return []byte(i.String()), nil
+}
+
+func (i InboundInterface) String() string {
+	return fmt.Sprintf("%s:%d:%d", i.DataplaneIP, i.DataplanePort, i.WorkloadPort)
+}
+
+func (i *InboundInterface) IsServiceLess() bool {
+	return i.DataplanePort == TCPPortReserved
+}
+
+type OutboundInterface struct {
+	DataplaneIP   string
+	DataplanePort uint32
+}
+
+// We need to implement TextMarshaler because OutboundInterface is used
+// as a key for maps that are JSON encoded for logging.
+var _ encoding.TextMarshaler = OutboundInterface{}
+
+func (i OutboundInterface) MarshalText() ([]byte, error) {
+	return []byte(i.String()), nil
+}
+
+func (i OutboundInterface) String() string {
+	return net.JoinHostPort(i.DataplaneIP,
+		strconv.FormatUint(uint64(i.DataplanePort), 10))
+}
+
+func BackendRefFilter(outbound *Dataplane_Networking_Outbound) bool {
+	return outbound.BackendRef != nil
+}
+
+func (n *Dataplane_Networking) GetOutbounds(filters ...func(*Dataplane_Networking_Outbound) bool) []*Dataplane_Networking_Outbound {
+	var result []*Dataplane_Networking_Outbound
+	for _, outbound := range n.GetOutbound() {
+		add := true
+		for _, filter := range filters {
+			if !filter(outbound) {
+				add = false
+			}
+		}
+		if add {
+			result = append(result, outbound)
+		}
+	}
+	return result
+}
+
+func (n *Dataplane_Networking) GetOutboundInterfaces() []OutboundInterface {
+	if n == nil {
+		return nil
+	}
+	ofaces := make([]OutboundInterface, len(n.Outbound))
+	for i, outbound := range n.Outbound {
+		ofaces[i] = n.ToOutboundInterface(outbound)
+	}
+	return ofaces
+}
+
+func (n *Dataplane_Networking) ToOutboundInterface(outbound *Dataplane_Networking_Outbound) OutboundInterface {
+	oface := OutboundInterface{
+		DataplanePort: outbound.Port,
+	}
+	if outbound.Address != "" {
+		oface.DataplaneIP = outbound.Address
+	} else {
+		oface.DataplaneIP = DefaultOutboundAddress
+	}
+	return oface
+}
+
+func (n *Dataplane_Networking) GetInboundInterfaces() []InboundInterface {
+	if n == nil {
+		return nil
+	}
+	ifaces := make([]InboundInterface, len(n.Inbound))
+	for i, inbound := range n.Inbound {
+		ifaces[i] = n.ToInboundInterface(inbound)
+	}
+	return ifaces
+}
+
+func (n *Dataplane_Networking) GetInboundForPort(port uint32) *Dataplane_Networking_Inbound {
+	for _, inbound := range n.Inbound {
+		if port == inbound.Port {
+			return inbound
+		}
+	}
+	return nil
+}
+
+// InboundsSelectedBySectionName returns the list of inbound interfaces selected by sectionName. It returns all inbounds if
+// sectionName is empty
+func (n *Dataplane_Networking) InboundsSelectedBySectionName(sectionName string) []InboundInterface {
+	var selectedInbounds []InboundInterface
+	for _, inbound := range n.Inbound {
+		if sectionName == "" || inbound.GetSectionName() == sectionName {
+			selectedInbounds = append(selectedInbounds, n.ToInboundInterface(inbound))
+		}
+	}
+	return selectedInbounds
+}
+
+// ListenersSelectedBySectionName returns the list of embedded zone-proxy listeners selected by
+// sectionName. It returns all listeners if sectionName is empty.
+func (n *Dataplane_Networking) ListenersSelectedBySectionName(sectionName string) []*Dataplane_Networking_Listener {
+	var selected []*Dataplane_Networking_Listener
+	for _, l := range n.Listeners {
+		if sectionName == "" || l.GetSectionName() == sectionName {
+			selected = append(selected, l)
+		}
+	}
+	return selected
+}
+
+func (n *Dataplane_Networking) ToInboundInterface(inbound *Dataplane_Networking_Inbound) InboundInterface {
+	iface := InboundInterface{
+		DataplanePort: inbound.Port,
+	}
+	if inbound.Address != "" {
+		iface.DataplaneIP = inbound.Address
+	} else {
+		iface.DataplaneIP = n.Address
+	}
+	if inbound.ServiceAddress != "" {
+		iface.WorkloadIP = inbound.ServiceAddress
+	} else {
+		iface.WorkloadIP = iface.DataplaneIP
+	}
+	if inbound.ServicePort != 0 {
+		iface.WorkloadPort = inbound.ServicePort
+	} else {
+		iface.WorkloadPort = inbound.Port
+	}
+	iface.InboundName = inbound.GetSectionName()
+	return iface
+}
+
+func (n *Dataplane_Networking) GetHealthyInbounds() []*Dataplane_Networking_Inbound {
+	var inbounds []*Dataplane_Networking_Inbound
+	for _, inbound := range n.GetInbound() {
+		if inbound.GetState() != Dataplane_Networking_Inbound_Ready {
+			continue
+		}
+		if inbound.Health != nil && !inbound.Health.Ready {
+			continue
+		}
+		inbounds = append(inbounds, inbound)
+	}
+	return inbounds
+}
+
+// GetSectionName returns either inbound name or stringified port value
+func (d *Dataplane_Networking_Inbound) GetSectionName() string {
+	if d == nil {
+		return ""
+	}
+	if d.Name != "" {
+		return d.Name
+	}
+	return strconv.Itoa(int(d.Port))
+}
+
+// GetSectionName returns either listener name or stringified port value.
+func (l *Dataplane_Networking_Listener) GetSectionName() string {
+	if l == nil {
+		return ""
+	}
+	if l.Name != "" {
+		return l.Name
+	}
+	return strconv.Itoa(int(l.Port))
+}
+
+const MatchAllTag = "*"
+
+type TagSelector map[string]string
+
+func (s TagSelector) Matches(tags map[string]string) bool {
+	if len(s) == 0 {
+		return true
+	}
+	for tag, value := range s {
+		inboundVal, exist := tags[tag]
+		if !exist {
+			return false
+		}
+		if value != inboundVal && value != MatchAllTag {
+			return false
+		}
+	}
+	return true
+}
+
+func (s TagSelector) MatchesFuzzy(tags map[string]string) bool {
+	if len(s) == 0 {
+		return true
+	}
+	for tag, value := range s {
+		inboundVal, exist := tags[tag]
+		if !exist {
+			return false
+		}
+		if !strings.Contains(inboundVal, value) && value != MatchAllTag {
+			return false
+		}
+	}
+	return true
+}
+
+func (s TagSelector) Equal(other TagSelector) bool {
+	return len(s) == 0 && len(other) == 0 || len(s) == len(other) && reflect.DeepEqual(s, other)
+}
+
+// Set of tags that only allows a single value per key.
+// Set of tags that allows multiple values per key.
+type MultiValueTagSet map[string]map[string]bool
+
+func (t MultiValueTagSet) Keys() []string {
+	keys := make([]string, 0, len(t))
+	for key := range t {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (t MultiValueTagSet) Values(key string) []string {
+	if t == nil {
+		return nil
+	}
+	var result []string
+	for value := range t[key] {
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
+}
+
+func MultiValueTagSetFrom(data map[string][]string) MultiValueTagSet {
+	set := MultiValueTagSet{}
+	for tagName, values := range data {
+		for _, value := range values {
+			m, ok := set[tagName]
+			if !ok {
+				m = map[string]bool{}
+			}
+			m[value] = true
+			set[tagName] = m
+		}
+	}
+	return set
+}
+
+func (t MultiValueTagSet) String() string {
+	var tags []string
+	for tag := range t {
+		tags = append(tags, fmt.Sprintf("%s=%s", tag, strings.Join(t.Values(tag), ",")))
+	}
+	sort.Strings(tags)
+	return strings.Join(tags, " ")
+}
+
+// TagSelectorRank helps to decide which of 2 selectors is more specific.
+type TagSelectorRank struct {
+	// Number of tags that match by the exact value.
+	ExactMatches int
+	// Number of tags that match by a wildcard ('*').
+	WildcardMatches int
+}
+
+func (r TagSelectorRank) CombinedWith(other TagSelectorRank) TagSelectorRank {
+	return TagSelectorRank{
+		ExactMatches:    r.ExactMatches + other.ExactMatches,
+		WildcardMatches: r.WildcardMatches + other.WildcardMatches,
+	}
+}
+
+func (r TagSelectorRank) CompareTo(other TagSelectorRank) int {
+	thisTotal := r.ExactMatches + r.WildcardMatches
+	otherTotal := other.ExactMatches + other.WildcardMatches
+	if thisTotal == otherTotal {
+		return r.ExactMatches - other.ExactMatches
+	}
+	return thisTotal - otherTotal
+}
+
+// HasZoneProxyListeners returns true when the Networking contains at least one
+// embedded zone proxy listener (ZoneIngress or ZoneEgress type).
+func (n *Dataplane_Networking) HasZoneProxyListeners() bool {
+	for _, l := range n.GetListeners() {
+		if l.Type == Dataplane_Networking_Listener_ZoneIngress || l.Type == Dataplane_Networking_Listener_ZoneEgress {
+			return true
+		}
+	}
+	return false
+}
+
+// IsZoneProxyOnly returns true when the Dataplane has zone proxy listeners but
+// no regular inbounds, meaning it acts exclusively as a zone proxy.
+func (n *Dataplane_Networking) IsZoneProxyOnly() bool {
+	return n.HasZoneProxyListeners() && len(n.GetInbound()) == 0
+}
+
+// GetReadyZoneEgressListeners returns all listeners of type ZoneEgress in Ready state.
+func (n *Dataplane_Networking) GetReadyZoneEgressListeners() []*Dataplane_Networking_Listener {
+	var result []*Dataplane_Networking_Listener
+	for _, l := range n.GetListeners() {
+		if l.Type == Dataplane_Networking_Listener_ZoneEgress && l.State == Dataplane_Networking_Listener_Ready {
+			result = append(result, l)
+		}
+	}
+	return result
+}

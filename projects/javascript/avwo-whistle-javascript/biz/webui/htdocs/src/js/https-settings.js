@@ -1,0 +1,155 @@
+var React = require('react');
+var CertsInfoDialog = require('./certs-info-dialog');
+var QRCodeImg = require('./qrcode');
+var dataCenter = require('./data-center');
+var storage = require('./storage');
+var util = require('./util');
+var Icon = require('./icon');
+var HelpIcon = require('./help-icon');
+var CloseBtn = require('./close-btn');
+var Dialog = require('./dialog');
+
+function getCAType(type) {
+  if (type === 'crt' || type === 'pem') {
+    return type;
+  }
+  return 'cer';
+}
+
+var HttpsSettings = React.createClass({
+  getInitialState: function() {
+    return {
+      caType: getCAType(storage.get('caType'))
+    };
+  },
+  selectCAType: function(e) {
+    var caType = getCAType(e.target.value);
+    this.setState({ caType: caType });
+    storage.set('caType', caType);
+  },
+  selectCAUrl: function(e) {
+    this.setState({ caFullUrl: e.target.value });
+  },
+  show: function() {
+    this.refs.dialog.show();
+  },
+  showCustomCerts: function () {
+    var self = this;
+    if (self.loadingCerts) {
+      return;
+    }
+    self.loadingCerts = true;
+    dataCenter.certs.all(function (data, xhr) {
+      self.loadingCerts = false;
+      if (!data) {
+        return util.showSysErr(xhr);
+      }
+      self.refs.certsInfo.show(data.certs, data.dir);
+    });
+  },
+  shouldComponentUpdate: util.scuDlg,
+  componentDidMount: function() {
+    util.on('showCustomCerts', this.showCustomCerts);
+  },
+  render: function() {
+    var self = this;
+    var props = self.props;
+    var multiEnv = props.multiEnv;
+    var state = self.state;
+    var caType = state.caType;
+    var caFullUrl = state.caFullUrl;
+    var caUrl = 'cgi-bin/rootca';
+    var caShortUrl = 'http://rootca.pro/';
+
+    if (caType !== 'cer') {
+      caUrl += '?type=' + caType;
+      caShortUrl += caType;
+    }
+
+    return (
+      <Dialog ref="dialog" wstyle="w-https-dialog" closable>
+          <div className="modal-body">
+            <CloseBtn />
+            <div style={{marginBottom: 10}}>
+              <HelpIcon docsUrl="gui/https.html" />
+              <select className="w-rootca-type" value={caType} onChange={self.selectCAType}>
+                <option value="crt">rootCA.crt</option>
+                <option value="cer">rootCA.cer</option>
+                <option value="pem">rootCA.pem</option>
+              </select>
+              <a
+                style={{lineHeight: '30px'}}
+                title={caShortUrl}
+                href={caUrl}
+                target="dlFrame"
+              >
+                Download RootCA
+              </a>
+            </div>
+            <div className="w-rootca-url-wrap">
+              <select className="w-rootca-url" value={caFullUrl} onChange={self.selectCAUrl}>
+                <option value="">{caShortUrl} (Set proxy first)</option>
+                {props.caUrlList.map(function (url) {
+                  url = url[0] === 'h' ? url : 'http://' + url + ':' + props.port;
+                  url += '/cgi-bin/rootca' + (caType === 'cer' ? '' : '?type=' + caType);
+                  return <option value={url}>{url}</option>;
+                })}
+              </select>
+              <Icon title="Copy Root CA URL" name="copy" className="w-copy-text-with-tips" data-clipboard-text={caFullUrl || caShortUrl} />
+            </div>
+            <a
+              href={caUrl}
+              target="dlFrame"
+            >
+              <QRCodeImg url={caFullUrl || caShortUrl + props.caHash} />
+            </a>
+            <div className="w-https-settings">
+              <p>
+                <label
+                  title={
+                    multiEnv
+                      ? 'Use \'domain enable://capture\' in Rules to enable HTTPS'
+                      : null
+                  }
+                >
+                  <input
+                    disabled={multiEnv}
+                    checked={props.interceptHttpsConnects}
+                    onChange={props.onEnableHttps}
+                    type="checkbox"
+                    className="w-vm"
+                  />
+                  <span className="w-vm w-mrl-5">
+                    Enable HTTPS (Capture Tunnel Traffic)
+                  </span>
+                </label>
+              </p>
+              <p>
+                <label>
+                  <input
+                    checked={props.enableHttp2}
+                    onChange={props.onEnableHttp2}
+                    type="checkbox"
+                    className="w-vm"
+                  />
+                <span className="w-vm w-mrl-5">
+                  Enable HTTP/2
+                </span>
+                </label>
+              </p>
+              <a
+                draggable="false"
+                style={dataCenter.certStyle}
+                onClick={self.showCustomCerts}
+              >
+                Custom Certs Settings
+              </a>
+              <CertsInfoDialog ref="certsInfo" />
+            </div>
+          </div>
+        </Dialog>
+    );
+  }
+});
+
+module.exports = HttpsSettings;

@@ -1,0 +1,56 @@
+package session
+
+import (
+	"encoding/base64"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestStashGetServesOnlyStashedFiles(t *testing.T) {
+	d, sp := startTestDaemon(t)
+	sess := makeSessionWithWindow(t, d, "work")
+	c := dialLink(t, sp)
+
+	src := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(src, []byte("hello across"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	put, err := d.stash.put(sess.ID, src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := result(t, c.call(t, fmt.Sprintf(`{"id":1,"verb":"stash-get","params":{"session":"work","path":%q}}`, put.Entry.Path)))
+	got, _ := base64.StdEncoding.DecodeString(res["content"].(string))
+	if string(got) != "hello across" {
+		t.Fatalf("ASSERTION: stash-get did not hand back the bytes: %q", got)
+	}
+
+	secret := filepath.Join(t.TempDir(), "id_ed25519")
+	if err := os.WriteFile(secret, []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resp := c.call(t, fmt.Sprintf(`{"id":2,"verb":"stash-get","params":{"session":"work","path":%q}}`, secret))
+	mustRefuse(t, resp, ErrVerbInvalidParams, "stash-get served a file outside the stash")
+	other := makeSessionWithWindow(t, d, "other")
+	put2, err := d.stash.put(other.ID, src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp = c.call(t, fmt.Sprintf(`{"id":3,"verb":"stash-get","params":{"session":"work","path":%q}}`, put2.Entry.Path))
+	mustRefuse(t, resp, ErrVerbInvalidParams, "stash-get served another session's file")
+}
+
+func TestStashTransferIsBounded(t *testing.T) {
+	d, sp := startTestDaemon(t)
+	makeSessionWithWindow(t, d, "work")
+	c := dialLink(t, sp)
+	big := base64.StdEncoding.EncodeToString(make([]byte, stashTransferMaxBytes+1))
+	resp := c.call(t, fmt.Sprintf(`{"id":1,"verb":"stash-put","params":{"session":"work","path":"x:/big.bin","content":%q}}`, big))
+	mustRefuse(t, resp, ErrVerbInvalidParams, "content past the transfer cap was stored")
+	list := result(t, c.call(t, `{"id":2,"verb":"stash-list","params":{"session":"work"}}`))
+	if n, _ := list["total"].(float64); n != 0 {
+		t.Fatalf("ASSERTION: the refused content left %v file(s) in the store", n)
+	}
+}

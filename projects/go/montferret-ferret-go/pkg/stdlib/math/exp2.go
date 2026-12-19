@@ -1,0 +1,18 @@
+package math
+
+import (
+	"math"
+
+	"github.com/MontFerret/ferret/v2/pkg/runtime"
+)
+
+// exp2 returns 2 raised to the power of value.
+// @param number {Int | Float} Input number.
+// @return {Float} 2 raised to the power of value.
+func Exp2(_ runtime.CallContext, arg runtime.Value) (runtime.Value, error) {
+	if err := runtime.ValidateArgValue(arg, 0, runtime.AssertNumber); err != nil {
+		return runtime.None, err
+	}
+
+	return runtime.NewFloat(math.Exp2(toFloat(arg))), nil
+}

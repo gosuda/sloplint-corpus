@@ -1,0 +1,142 @@
+package listeners
+
+import (
+	envoy_tls "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+
+	core_meta "github.com/kumahq/kuma/v3/pkg/core/metadata"
+	core_xds "github.com/kumahq/kuma/v3/pkg/core/xds"
+	envoy_common "github.com/kumahq/kuma/v3/pkg/xds/envoy"
+	v3 "github.com/kumahq/kuma/v3/pkg/xds/envoy/listeners/v3"
+	envoy_routes "github.com/kumahq/kuma/v3/pkg/xds/envoy/routes"
+	"github.com/kumahq/kuma/v3/pkg/xds/envoy/tags"
+)
+
+func GrpcStats() FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.GrpcStatsConfigurer{})
+}
+
+func StaticEndpoints(ipv6Enabled bool, virtualHostName string, paths []*envoy_common.StaticEndpointPath) FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.StaticEndpointsConfigurer{
+		VirtualHostName: virtualHostName,
+		Paths:           paths,
+		IPv6Enabled:     ipv6Enabled,
+	})
+}
+
+func DirectResponse(virtualHostName string, endpoints []v3.DirectResponseEndpoints, internalAddresses []core_xds.InternalAddress, ipv6Enabled bool) FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.DirectResponseConfigurer{
+		VirtualHostName:   virtualHostName,
+		Endpoints:         endpoints,
+		InternalAddresses: internalAddresses,
+		IPv6Enabled:       ipv6Enabled,
+	})
+}
+
+func ServerSideStaticMTLS(mtlsCerts core_xds.ServerSideMTLSCerts, cipherSuites []string) FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.ServerSideStaticMTLSConfigurer{
+		MTLSCerts:    mtlsCerts,
+		CipherSuites: cipherSuites,
+	})
+}
+
+func ServerSideStaticTLS(tlsCerts core_xds.ServerSideTLSCertPaths, cipherSuites []string) FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.ServerSideStaticTLSConfigurer{
+		CertPath:     tlsCerts.CertPath,
+		KeyPath:      tlsCerts.KeyPath,
+		CipherSuites: cipherSuites,
+	})
+}
+
+func HttpConnectionManager(statsName string, forwardClientCertDetails bool, internalAddresses []core_xds.InternalAddress, ipv6Enabled bool) FilterChainBuilderOpt {
+	hcmConfigurer := &v3.HttpConnectionManagerConfigurer{
+		StatsName:                statsName,
+		ForwardClientCertDetails: forwardClientCertDetails,
+		InternalAddresses:        internalAddresses,
+		IPv6Enabled:              ipv6Enabled,
+	}
+
+	return AddFilterChainConfigurer(hcmConfigurer)
+}
+
+type splitAdapter struct {
+	clusterName string
+	weight      uint32
+	lbMetadata  tags.Tags
+
+	hasExternalService bool
+}
+
+func (s *splitAdapter) ClusterName() string      { return s.clusterName }
+func (s *splitAdapter) Weight() uint32           { return s.weight }
+func (s *splitAdapter) LBMetadata() tags.Tags    { return s.lbMetadata }
+func (s *splitAdapter) HasExternalService() bool { return s.hasExternalService }
+
+func DownstreamTlsContext(downstreamTlsContext *envoy_tls.DownstreamTlsContext) FilterChainBuilderOpt {
+	if downstreamTlsContext == nil {
+		return FilterChainBuilderOptFunc(nil)
+	}
+	return AddFilterChainConfigurer(&v3.DownstreamTlsContextConfigurer{Config: downstreamTlsContext})
+}
+
+func TcpProxyDeprecated(statsName string, clusters ...envoy_common.Cluster) FilterChainBuilderOpt {
+	var splits []envoy_common.Split
+	for _, cluster := range clusters {
+		splits = append(splits, &splitAdapter{
+			clusterName:        cluster.Name(),
+			lbMetadata:         cluster.Tags(),
+			hasExternalService: cluster.IsExternalService(),
+			weight:             1,
+		})
+	}
+	return AddFilterChainConfigurer(&v3.TcpProxyConfigurer{
+		StatsName:   statsName,
+		Splits:      splits,
+		UseMetadata: false,
+	})
+}
+
+func TcpProxyDeprecatedWithMetadata(statsName string, clusters ...envoy_common.Cluster) FilterChainBuilderOpt {
+	var splits []envoy_common.Split
+	for _, cluster := range clusters {
+		splits = append(splits, &splitAdapter{
+			clusterName:        cluster.Name(),
+			lbMetadata:         cluster.Tags(),
+			hasExternalService: cluster.IsExternalService(),
+			weight:             1,
+		})
+	}
+	return AddFilterChainConfigurer(&v3.TcpProxyConfigurer{
+		StatsName:   statsName,
+		Splits:      splits,
+		UseMetadata: true,
+	})
+}
+
+func TCPProxy(statsName string, splits ...envoy_common.Split) FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.TcpProxyConfigurer{
+		StatsName:   statsName,
+		Splits:      splits,
+		UseMetadata: true,
+	})
+}
+
+func HttpStaticRoute(builder *envoy_routes.RouteConfigurationBuilder) FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.HttpStaticRouteConfigurer{
+		Builder: builder,
+	})
+}
+
+func HttpInboundRoute(routeConfigName string, virtualHostName string, cluster envoy_common.Cluster) FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.HttpInboundRouteConfigurer{
+		RouteConfigName: routeConfigName,
+		VirtualHostName: virtualHostName,
+		Cluster:         cluster,
+	})
+}
+
+func Timeout(timeout envoy_common.Timeouts, protocol core_meta.Protocol) FilterChainBuilderOpt {
+	return AddFilterChainConfigurer(&v3.TimeoutConfigurer{
+		Conf:     timeout,
+		Protocol: protocol,
+	})
+}

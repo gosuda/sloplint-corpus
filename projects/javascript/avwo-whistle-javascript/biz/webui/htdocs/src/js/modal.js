@@ -1,0 +1,189 @@
+var React = require('react');
+var ReactDOM = require('react-dom');
+var Dialog = require('./dialog');
+var CloseBtn = require('./close-btn');
+var ModalHeader = require('./modal-header');
+var util = require('./util');
+
+var isFunc = util.isFunc;
+var notEStr = util.notEStr;
+var globalWin = window;
+var GLOBAL_VAR =
+  '__WHISTLE_MODAL_' +
+  Date.now() +
+  '_' +
+  Math.floor(Math.random() * 1000) +
+  '_';
+var flag = 0;
+
+function getFlag() {
+  if (++flag > 100) {
+    flag = 0;
+  }
+  return flag;
+}
+
+function removeWinField(name) {
+  try {
+    delete globalWin[name];
+  } catch (e) {
+    globalWin[name] = undefined;
+  }
+}
+
+function createModal(options, callback, gVarName) {
+  var container = document.createElement('div');
+  var fullCustom = options.fullCustom;
+  document.body.appendChild(container);
+  if (options.methods) {
+    globalWin[gVarName] = options.methods;
+  }
+  ReactDOM.render(
+    <Dialog
+      width={options.width}
+      height={options.height}
+      fullCustom={fullCustom}
+      closable={!fullCustom}
+      wclassName="w-dialog-for-plugin"
+      customRef={function (d) {
+        document.body.removeChild(container);
+        initModal(d, options, gVarName);
+        callback(d);
+      }}
+      onClose={options.onClose}
+      onShow={options.onShow}
+    >
+      {fullCustom ? (
+        <CloseBtn />
+      ) : (
+        <ModalHeader />
+      )}
+      <div className="modal-body"></div>
+    </Dialog>,
+    container
+  );
+}
+
+function addEvents(html, gVarName) {
+  if (!notEStr(html)) {
+    return html;
+  }
+  return html.replace(/\s(on[a-z]+=)"([^"]+)"/g, function (all, name, handle) {
+    var index = handle.indexOf('(');
+    var args;
+    if (index === -1) {
+      args = '(event)';
+    } else {
+      args = handle.substring(index);
+      handle = handle.substring(0, index);
+    }
+    handle = gVarName + '[\'' + handle + '\']' + args;
+    return ' ' + name + '"' + handle + '"';
+  });
+}
+
+function updateCtn(con, html, name) {
+  var elem = con.find('.modal-content>.modal-' + name + ':first');
+  if (html != null) {
+    elem.html(html);
+  } else if (html === false || html === null) {
+    elem.hide();
+  }
+}
+
+function initModal(dialog, options, gVarName) {
+  options = options || '';
+  var title = options.title;
+  var body = addEvents(options.body, gVarName);
+  var footer = addEvents(options.footer, gVarName);
+  var con = dialog.container;
+  var headerElem = con.find('.modal-content>.modal-header:first');
+  if (!notEStr(title)) {
+    if (title === false || title === '') {
+      headerElem.hide();
+    }
+  } else {
+    headerElem.show().find('h4').html(title);
+  }
+  updateCtn(con, body, 'body');
+  updateCtn(con, footer, 'footer');
+}
+
+exports.show = function (options) {
+  var destroyed, dialog;
+  var onClose = options.onClose;
+  var gVarName = GLOBAL_VAR + getFlag();
+  options.onClose = function () {
+    removeWinField(gVarName);
+    dialog && dialog.destroy();
+    dialog = null;
+    if (isFunc(onClose)) {
+      onClose.call(options);
+    }
+  };
+  createModal(
+    options,
+    function (d) {
+      dialog = d;
+      if (destroyed) {
+        d.hide();
+      } else {
+        d.show();
+      }
+    },
+    gVarName
+  );
+  return function () {
+    if (!destroyed && dialog) {
+      destroyed = true;
+      dialog.hide();
+    }
+  };
+};
+
+exports.create = function (options) {
+  var destroyed, dialog;
+  var onClose = options.onClose;
+  var gVarName = GLOBAL_VAR + getFlag();
+  options.onClose = function () {
+    removeWinField(gVarName);
+    if (destroyed) {
+      dialog && dialog.destroy();
+      dialog = null;
+    }
+    if (isFunc(onClose)) {
+      onClose.call(options);
+    }
+  };
+  createModal(
+    options,
+    function (d) {
+      dialog = d;
+      if (destroyed) {
+        d.destroy();
+      }
+    },
+    gVarName
+  );
+  return {
+    show: function (options) {
+      if (dialog) {
+        if (options && options.methods) {
+          globalWin[gVarName] = options.methods;
+        }
+        dialog.show();
+        initModal(dialog, options, gVarName);
+      }
+    },
+    hide: function (destroy) {
+      destroyed = destroy;
+      if (dialog) {
+        if (dialog.container.is(':visible')) {
+          dialog.hide();
+        } else if (destroyed) {
+          dialog.destroy();
+        }
+      }
+    }
+  };
+};

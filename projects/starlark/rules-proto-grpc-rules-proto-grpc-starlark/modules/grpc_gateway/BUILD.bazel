@@ -1,0 +1,50 @@
+load("@rules_proto_grpc//:defs.bzl", "proto_plugin")
+
+proto_plugin(
+    name = "plugin",
+    empty_template = "empty.template",
+    exclusions = [
+        "google/api",
+        "google/protobuf",
+    ],
+    options = ["paths=source_relative"],
+    outputs = ["{protopath}.pb.gw.go"],
+    separate_options_flag = True,
+    tool = "@grpc_ecosystem_grpc_gateway//protoc-gen-grpc-gateway",
+    visibility = ["//visibility:public"],
+)
+
+proto_plugin(
+    name = "openapiv2_plugin",
+    exclusions = [
+        "google/api",
+        "google/protobuf",
+    ],
+    outputs = ["{protopath}.swagger.json"],
+    quirks = [
+        "QUIRK_DIRECT_MODE",
+    ],
+    separate_options_flag = True,
+    tool = "@grpc_ecosystem_grpc_gateway//protoc-gen-openapiv2",
+    visibility = ["//visibility:public"],
+)
+
+proto_plugin(
+    name = "openapiv2_combined_plugin",
+    out = "{name}.swagger.json",
+    exclusions = [
+        "google/api",
+        "google/protobuf",
+    ],
+    options = [
+        "allow_merge=true",
+        "merge_file_name={name}",
+    ],
+    quirks = [
+        "QUIRK_DIRECT_MODE",
+        "QUIRK_OUT_PASS_ROOT",
+    ],
+    separate_options_flag = True,
+    tool = "@grpc_ecosystem_grpc_gateway//protoc-gen-openapiv2",
+    visibility = ["//visibility:public"],
+)

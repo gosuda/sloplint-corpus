@@ -1,0 +1,111 @@
+package v1alpha1
+
+import (
+	"fmt"
+
+	envoy_endpoint "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
+
+	mesh_proto "github.com/kumahq/kuma/v3/api/mesh/v1alpha1"
+	core_xds "github.com/kumahq/kuma/v3/pkg/core/xds"
+	api "github.com/kumahq/kuma/v3/pkg/plugins/policies/meshloadbalancingstrategy/api/v1alpha1"
+	"github.com/kumahq/kuma/v3/pkg/xds/envoy/endpoints/v3"
+	envoy_metadata "github.com/kumahq/kuma/v3/pkg/xds/envoy/metadata/v3"
+)
+
+const defaultOverprovisioningFactor uint32 = 200
+
+func NewEndpoints(
+	existingEndpoints []*envoy_endpoint.LocalityLbEndpoints,
+	podLabels map[string]string,
+	conf *api.Conf,
+	localZone string,
+) []*envoy_endpoint.LocalityLbEndpoints {
+	localPriorityGroups, crossZonePriorityGroups := GetLocalityGroups(conf, podLabels, localZone)
+	var endpointsList []core_xds.Endpoint
+	for _, localityLbEndpoint := range existingEndpoints {
+		for _, lbEndpoint := range localityLbEndpoint.LbEndpoints {
+			ed := createEndpoint(lbEndpoint, localZone)
+			zoneName := ed.Tags[mesh_proto.ZoneTag]
+
+			if zoneName == localZone {
+				configureLocalZoneEndpointLocality(localPriorityGroups, &ed, localZone)
+				endpointsList = append(endpointsList, ed)
+			} else if configureCrossZoneEndpointLocality(crossZonePriorityGroups, &ed, zoneName) {
+				endpointsList = append(endpointsList, ed)
+			}
+		}
+	}
+	return endpoints.ToLocalityLbEndpoints(endpointsList)
+}
+
+func createEndpoint(lbEndpoint *envoy_endpoint.LbEndpoint, localZone string) core_xds.Endpoint {
+	endpoint := core_xds.Endpoint{}
+	endpoint.Weight = lbEndpoint.LoadBalancingWeight.GetValue()
+	// When inbound tags are absent, resource labels are folded into the
+	// envoy.lb metadata at topology time, so ExtractLbTags returns the full
+	// affinity identity regardless of the source (tags or labels). The zone tag
+	// read on line 36 relies on that same merge for label-only endpoints.
+	endpoint.Tags = envoy_metadata.ExtractLbTags(lbEndpoint.Metadata)
+	address := lbEndpoint.GetEndpoint().GetAddress()
+	if address.GetSocketAddress() != nil {
+		endpoint.Target = address.GetSocketAddress().GetAddress()
+		endpoint.Port = address.GetSocketAddress().GetPortValue()
+	}
+	if address.GetPipe() != nil {
+		endpoint.UnixDomainPath = address.GetPipe().GetPath()
+	}
+	endpoint.Locality = &core_xds.Locality{
+		Zone:     localZone,
+		Weight:   1,
+		Priority: 0,
+	}
+	return endpoint
+}
+
+func configureCrossZoneEndpointLocality(crossZonePriorityGroups []CrossZoneLbGroup, endpoint *core_xds.Endpoint, zoneName string) bool {
+	for _, zoneRule := range crossZonePriorityGroups {
+		switch zoneRule.Type {
+		case api.Any:
+			endpoint.Locality = &core_xds.Locality{
+				Zone:     zoneName,
+				Priority: zoneRule.Priority,
+			}
+			return true
+		case api.AnyExcept:
+			if _, ok := zoneRule.Zones[zoneName]; ok {
+				continue
+			} else {
+				endpoint.Locality = &core_xds.Locality{
+					Zone:     zoneName,
+					Priority: zoneRule.Priority,
+				}
+				return true
+			}
+		case api.Only:
+			if _, ok := zoneRule.Zones[zoneName]; ok {
+				endpoint.Locality = &core_xds.Locality{
+					Zone:     zoneName,
+					Priority: zoneRule.Priority,
+				}
+				return true
+			}
+		default:
+		}
+	}
+	return false
+}
+
+func configureLocalZoneEndpointLocality(localPriorityGroups []LocalLbGroup, endpoint *core_xds.Endpoint, localZone string) {
+	for _, localRule := range localPriorityGroups {
+		val, ok := endpoint.Tags[localRule.Key]
+		if ok && val == localRule.Value {
+			endpoint.Locality = &core_xds.Locality{
+				Zone:     localZone,
+				SubZone:  fmt.Sprintf("%s=%s", localRule.Key, val),
+				Weight:   localRule.Weight,
+				Priority: 0,
+			}
+			break
+		}
+	}
+}

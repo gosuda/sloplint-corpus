@@ -1,0 +1,210 @@
+//go:build mage
+
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/compozy/compozy/internal/codegen/storeschema"
+)
+
+func Codegen() error {
+	ctx := context.Background()
+	if err := storeschema.GenerateAtlas(ctx, "."); err != nil {
+		return err
+	}
+	if err := storeschema.GenerateSQLC(ctx, "."); err != nil {
+		return err
+	}
+	if err := runCommandInDir(ctx, ".", "go", "run", "./cmd/compozy-codegen", "host-api"); err != nil {
+		return err
+	}
+	// Bundled manifest generators compile their providers against the Go SDK.
+	if err := runCommandInDir(ctx, ".", "go", "run", "./cmd/compozy-codegen", "sdk-contracts-go"); err != nil {
+		return fmt.Errorf("generate Go SDK contracts: %w", err)
+	}
+	if err := runCommandInDir(ctx, ".", "go", "generate", "./extensions/swarm", "./extensions/spec-cycle"); err != nil {
+		return err
+	}
+	if err := OpenDesignGenerate(); err != nil {
+		return err
+	}
+	if err := runCommandInDir(context.Background(), ".", "go", "run", "./cmd/compozy-codegen", "all"); err != nil {
+		return err
+	}
+	if err := CLIDocs(); err != nil {
+		return err
+	}
+	if err := SyncFontSizeClasses(); err != nil {
+		return err
+	}
+	if err := SyncLucideIcons(); err != nil {
+		return err
+	}
+	if err := SyncEmojibase(); err != nil {
+		return err
+	}
+	if err := SyncMCPOAuthPageAssets(); err != nil {
+		return err
+	}
+	return SyncDesignMD()
+}
+
+func CodegenCheck() error {
+	ctx := context.Background()
+	if err := DepsCheck(); err != nil {
+		return err
+	}
+	if err := storeschema.CheckAtlas(ctx, "."); err != nil {
+		return err
+	}
+	if err := storeschema.CheckSQLC(ctx, "."); err != nil {
+		return err
+	}
+	if err := runCommandInDir(
+		ctx,
+		"extensions/swarm",
+		"go",
+		"run",
+		"scripts/generate-manifest.go",
+		"--check",
+	); err != nil {
+		return err
+	}
+	if err := runCommandInDir(
+		ctx, "extensions/spec-cycle", "go", "run", "scripts/generate-manifest.go", "--check",
+	); err != nil {
+		return err
+	}
+	if err := OpenDesignCheck(); err != nil {
+		return err
+	}
+	if err := runCommandInDir(
+		context.Background(),
+		".",
+		"go",
+		"run",
+		"./cmd/compozy-codegen",
+		"host-api",
+		"--check",
+	); err != nil {
+		return err
+	}
+	if err := runCommandInDir(context.Background(), ".", "go", "run", "./cmd/compozy-codegen", "check"); err != nil {
+		return err
+	}
+	if err := runCommandInDir(context.Background(), ".", "go", "run", "./cmd/compozy-manifest-check"); err != nil {
+		return err
+	}
+	if err := CLIDocsCheck(); err != nil {
+		return err
+	}
+	if err := MigrationGuideCheck(); err != nil {
+		return err
+	}
+	if err := SyncFontSizeClassesCheck(); err != nil {
+		return err
+	}
+	if err := SyncLucideIconsCheck(); err != nil {
+		return err
+	}
+	if err := SyncEmojibaseCheck(); err != nil {
+		return err
+	}
+	if err := SyncMCPOAuthPageAssetsCheck(); err != nil {
+		return err
+	}
+	if err := SyncDesignMDCheck(); err != nil {
+		return err
+	}
+	return markCodegenChecked()
+}
+
+// OpenDesignGenerate refreshes the bundled extension from its local sources.
+func OpenDesignGenerate() error {
+	return runCommandInDir(context.Background(), ".", "go", "generate", "./extensions/open-design")
+}
+
+// OpenDesignCheck verifies bundled artifacts without modifying the working tree.
+func OpenDesignCheck() error {
+	if err := runCommandInDir(
+		context.Background(), "extensions/open-design", "bun", "scripts/build-lint.ts", "--check",
+	); err != nil {
+		return err
+	}
+	return runCommandInDir(
+		context.Background(), "extensions/open-design", "go", "run", "scripts/generate-manifest.go", "--check",
+	)
+}
+
+// MigrationGuideCheck verifies parity between the root and site migration guides.
+func MigrationGuideCheck() error {
+	if err := runCommandInDir(
+		context.Background(),
+		".",
+		"bash",
+		"scripts/verify-migration-guide-parity.sh",
+	); err != nil {
+		return fmt.Errorf("check migration guide parity: %w", err)
+	}
+	return nil
+}
+
+// SyncFontSizeClasses refreshes the generated tailwind-merge font-size class group.
+func SyncFontSizeClasses() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", fontSizeSyncScriptPath, "--write")
+}
+
+// SyncFontSizeClassesCheck verifies the generated tailwind-merge font-size class group.
+func SyncFontSizeClassesCheck() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", fontSizeSyncScriptPath, "--check")
+}
+
+// SyncLucideIcons refreshes the Lucide icon allowlist embedded by internal/profile.
+func SyncLucideIcons() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", lucideIconsSyncScriptPath, "--write")
+}
+
+// SyncLucideIconsCheck verifies the Lucide icon allowlist embedded by internal/profile.
+func SyncLucideIconsCheck() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", lucideIconsSyncScriptPath, "--check")
+}
+
+// SyncEmojibase mirrors picker Emojibase JSON into web/public for native serving.
+func SyncEmojibase() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", emojibaseSyncScriptPath, "--write")
+}
+
+// SyncEmojibaseCheck verifies the mirrored Emojibase JSON in web/public.
+func SyncEmojibaseCheck() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", emojibaseSyncScriptPath, "--check")
+}
+
+// SyncMCPOAuthPageAssets mirrors the tokens, fonts and brand images the MCP OAuth callback page embeds.
+func SyncMCPOAuthPageAssets() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", oauthPageSyncScriptPath, "--write")
+}
+
+// SyncMCPOAuthPageAssetsCheck verifies the MCP OAuth callback page's embedded assets.
+func SyncMCPOAuthPageAssetsCheck() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", oauthPageSyncScriptPath, "--check")
+}
+
+// SyncDesignMD refreshes generated DESIGN.md token frontmatter and tables.
+func SyncDesignMD() error {
+	return runCommandInDir(context.Background(), ".", "bun", "run", designSyncScriptPath, "--write")
+}
+
+// SyncDesignMDCheck verifies generated DESIGN.md token frontmatter and tables.
+func SyncDesignMDCheck() error {
+	return runCommandInDir(
+		context.Background(),
+		".",
+		"bun",
+		"run",
+		designSyncScriptPath,
+		"--check",
+		"--audit-site",
+	)
+}

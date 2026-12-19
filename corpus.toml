@@ -5789,5 +5789,9 @@ sha256 = "e773f8853313f3b9075314a2bc2975b5e0b31200090e85b951c692bdea1f4ca7"
 
 [[part]]
 path = "manifests/003-sapientropic-h0mework-lean.toml"
-sha256 = "6380c104fa8d37526daa056c62504de5c96de7d26ae101f5194f855428bbe4e4"
+sha256 = "b8ae887ae14feb860ac4c7b6df8c02f9d4fd3f86794f42564bb5941d98ee95cc"
+
+[[part]]
+path = "manifests/004-tnelson-forge-racket.toml"
+sha256 = "d5e904a1c356fcb5dfc260dc976f73a92350a37ff6de05611c8db76ab6f0a452"
 

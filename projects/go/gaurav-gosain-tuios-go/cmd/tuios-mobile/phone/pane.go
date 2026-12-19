@@ -1,0 +1,850 @@
+package phone
+
+import (
+	"math"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/Gaurav-Gosain/mygo/ui"
+	"tuios.dev/vt"
+
+	"github.com/Gaurav-Gosain/tuios/internal/appui"
+	"github.com/Gaurav-Gosain/tuios/internal/appui/termview"
+	dc "github.com/Gaurav-Gosain/tuios/internal/daemonclient"
+)
+
+type windowRow = dc.WindowRow
+
+func windowTitle(w dc.WindowRow) string {
+	switch {
+	case w.DisplayName != "":
+		return w.DisplayName
+	case w.Title != "":
+		return w.Title
+	}
+	return w.ID
+}
+
+func (a *App) pane(r Route) Pane {
+	k := r.key()
+	if p := a.panes[k]; p != nil {
+		return p
+	}
+	p := a.B.OpenPane(r.Machine, r.Session, r.Window, a.redraw)
+	p.Term().SetPalette(TermPalette(a.Style()))
+	a.panes[k] = p
+	return p
+}
+
+func (a *App) closeUnused() {
+	keep := map[string]bool{}
+	for _, r := range a.stack {
+		keep[r.key()] = true
+	}
+	for _, k := range a.stageKeys {
+		keep[k] = true
+	}
+	if a.find != nil && !keep[a.find.pane] {
+		a.find = nil
+	}
+	for k, p := range a.panes {
+		if !keep[k] {
+			p.Close()
+			delete(a.panes, k)
+		}
+	}
+}
+
+func (a *App) agentOf(machine, session, window string) (*dc.Agent, *dc.AttentionItem) {
+	for _, m := range a.snap.Machines {
+		if m.Name != machine {
+			continue
+		}
+		var ag *dc.Agent
+		for i := range m.State.Agents {
+			x := m.State.Agents[i]
+			if x.Session == session && x.Window == window {
+				ag = &x
+			}
+		}
+		for i := range m.State.Items {
+			it := m.State.Items[i]
+			if it.Session == session && it.Window == window && appui.NeedsItem(&it) {
+				return ag, &it
+			}
+		}
+		return ag, nil
+	}
+	return nil, nil
+}
+
+func (a *App) paneScreen(c *ui.Context, s *Style, r Route, alone bool) {
+	p := a.pane(r)
+	ag, it := a.agentOf(r.Machine, r.Session, r.Window)
+	sub := []string{r.Session, r.Machine}
+	harness := r.Harness
+	if ag != nil && ag.Harness != "" {
+		harness = ag.Harness
+	}
+	if hn := harnessName(harness); hn != "" {
+		sub = append(sub, hn)
+	}
+	ui.Row(c.Key("pane-header")).Padding(8, 12, 8, 4).Gap(10).AlignItems(ui.Center).Shrink(0).Children(func() {
+		if alone {
+			if s.IconButton(c.Key("back"), "chevron-left", "Back", 44, false).Clicked() {
+				a.Back()
+			}
+		} else {
+			ui.Box(c).Width(8)
+		}
+		s.Tile(c, harness, appui.PhoneTile, nil, s.Ground)
+		ui.Column(c).Grow(1).Basis(0).Children(func() {
+			s.Txt(c, r.Title, fontHeader, s.Text).SingleLine().Ellipsis("...")
+			s.Txt(c, strings.Join(sub, " · "), fontSubhead, s.Text2).SingleLine().Ellipsis("...")
+		})
+		s.IconButton(c.Key("menu"), "ellipsis", "Pane menu", 44, true).PopoverMenuButton(func(m *ui.Menu) {
+			if m.Item("Messages").Chosen() {
+				a.Open(Route{Kind: routeThread, Machine: r.Machine, Session: r.Session, Window: r.Window, Title: r.Title, Harness: harness}, false)
+			}
+			if l := a.lastPane; l != nil && l.key() != r.key() {
+				if m.Item("Last pane: " + l.Title).Chosen() {
+					a.openLastPane(*l)
+				}
+			}
+			if n := a.nextNeed(r); n != nil {
+				if m.Item("Next agent that needs you").Chosen() {
+					a.openInPlace(Route{Kind: routePane, Machine: n.Machine, Session: n.Session(), Window: n.Window(), Title: n.Name(), Harness: n.Harness()})
+				}
+			}
+			if ag != nil && m.Item("Checkpoints").Chosen() {
+				a.Open(Route{Kind: routeCheckpoints, Machine: r.Machine, Session: r.Session, Window: r.Window, Title: r.Title, Harness: harness}, false)
+			}
+			label := "Show the key bar"
+			if a.keyBarShown() {
+				label = "Hide the key bar"
+			}
+			if m.Item(label).Chosen() {
+				a.runAction(r, actionKeyBar)
+			}
+			if m.Item("Find in pane").Chosen() {
+				a.openFind(r)
+			}
+			if l := a.link; l.url != "" && l.key == r.key() && p.Term().HasSelection() {
+				if m.Item("Open the link").Chosen() {
+					c.OpenURL(l.url)
+				}
+			}
+			if m.Item("Copy the selection").Chosen() {
+				a.copySelection(p)
+			}
+			if m.Item("Paste").Chosen() {
+				a.pasteInto(c, p)
+			}
+			if m.Item("Larger text").Chosen() {
+				a.runAction(r, actionFontBigger)
+			}
+			if m.Item("Smaller text").Chosen() {
+				a.runAction(r, actionFontSmaller)
+			}
+			if m.Item("Rename the pane").Chosen() {
+				a.renamePane(r, r.Title)
+			}
+			if m.Item("Close the pane").Chosen() {
+				a.closePane(r, r.Title)
+			}
+			if !alone && m.Item("Close").Chosen() {
+				a.Back()
+			}
+		}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
+	})
+	if e := p.Err(); e != "" {
+		s.Txt(c, e, s.Type.Meta, s.Need).PaddingX(20).Wrap()
+	}
+	if a.find != nil && a.find.pane == r.key() {
+		a.findBar(c, s, p)
+	}
+	a.flush = alone
+	a.terminal(c.Key("term-"+r.key()), s, r, p)
+	a.flush = false
+	if it != nil && appui.Answerable(it) && !a.tabletopOn() {
+		row := Row{Machine: r.Machine, Agent: ag, Item: it, Since: it.Since}
+		if ag != nil {
+			row.State = ag.State
+		}
+		a.floatingCard(c, s, row, false)
+	}
+	if a.keyBarShown() && !a.tabletopOn() {
+		a.keyBar(c, s, p, r)
+	}
+}
+
+func (a *App) floatingCard(c *ui.Context, s *Style, r Row, narrow bool) {
+	title, cmd := Decision(r.Item)
+	if (a.lay.Regions > 1 || a.lay.Short) && !narrow {
+		a.floatingBar(c, s, r, title, cmd)
+		return
+	}
+	card := ui.Column(c.Key("float")).Margin(0, 12, 12, 12).Padding(18, 20).Gap(10).Radius(appui.FloatRadius).Background(s.Raised).Shrink(0)
+	if s.Dark {
+		card.Border(1, s.Line2)
+	} else {
+		card.Shadow(0, 10, 30, -8, ui.RGBA(20, 20, 30, 0.18)).Border(1, s.Line)
+	}
+	card.Children(func() {
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(10, 10).Radius(5).Background(s.Need)
+			s.Txt(c, title, appui.Font{Size: 20, Line: 26, Weight: 600}, s.Text).Grow(1).Basis(0).SingleLine().Ellipsis("...")
+			s.Txt(c, Age(a.now(), r.Since, false), s.Type.Meta, s.Text3)
+		})
+		if cmd != "" {
+			s.Mono(c, cmd, appui.Font{Size: 14, Line: 20, Weight: 400}, s.Text2).SingleLine().Ellipsis("...")
+		}
+		ui.Row(c).Gap(12).Children(func() {
+			if s.Pill(c.Key("deny"), "Deny", btnSecondary, 44).Grow(1).Basis(0).Clicked() {
+				a.deny(r, "")
+			}
+			label := "Allow"
+			if risky(r.Item) {
+				label = "Review"
+			}
+			if s.Pill(c.Key("allow"), label, btnPrimary, 44).Grow(1).Basis(0).Clicked() {
+				if risky(r.Item) {
+					a.OpenItem(r)
+				} else {
+					a.approve(r, false)
+				}
+			}
+		})
+	})
+	if card.Clicked() {
+		a.OpenItem(r)
+	}
+}
+
+type paneState struct {
+	flush              bool
+	keyText            string
+	hwKeys             bool
+	panX               float32
+	dragX              float32
+	dragY              float32
+	scrollRest         float32
+	fingers            map[uint64][2]float32
+	starts             map[uint64][2]float32
+	pinchFrom          float32
+	gestured           bool
+	cellW              float32
+	cellH              float32
+	cols, rows         int
+	shownFrom, shownTo int
+	offX, offY         float32
+	caret              ui.Rect
+	pressCell          [2]int
+	pressOnly          bool
+	fitCols, fitRows   int
+}
+
+func (a *App) terminal(c *ui.Context, s *Style, r Route, p Pane) bool {
+	t := p.Term()
+	box := ui.Box(c).Grow(1).Basis(0).Margin(0, 8).Focusable().FocusRing(false).ClipX().ClipY()
+	ps := ui.Local(box, "pane", func() paneState { return paneState{fingers: map[uint64][2]float32{}, starts: map[uint64][2]float32{}} })
+	box.Label(frameText(t.Frame(), ps.shownFrom, ps.shownTo))
+	ps.flush = a.flush
+	box.TextCaret(ps.caret)
+	least := minFitCols
+	if a.lay.Width == appui.Expanded {
+		least = wideMinCols
+	}
+	box.Draw(func(pt *ui.Painter, rect ui.Rect) {
+		a.drawTerm(pt, rect, s, t, ps)
+		fitPane(p, ps, least)
+	})
+	box.ObserveInput(func(ev ui.InputEvent) { a.termInput(r, p, ps, ev) })
+	clicked := box.Clicked()
+	if clicked || a.focusTerm {
+		a.focusTerm = false
+		box.Focus()
+	}
+	if box.Focused() {
+		a.termFocus = true
+	}
+	a.termGestures(box, r, p, ps)
+	box.ContextMenu(func(m *ui.Menu) {
+		if m.Item("Copy").Chosen() {
+			a.copySelection(p)
+		}
+		if m.Item("Paste").Chosen() {
+			a.pasteInto(c, p)
+		}
+		if m.Item("Find in pane").Chosen() {
+			a.openFind(r)
+		}
+		if m.Item("Messages").Chosen() {
+			a.Open(Route{Kind: routeThread, Machine: r.Machine, Session: r.Session, Window: r.Window, Title: r.Title, Harness: r.Harness}, false)
+		}
+	})
+	return clicked
+}
+
+const termMinSize = 7.5
+
+func (a *App) drawTerm(pt *ui.Painter, rect ui.Rect, s *Style, t *termview.Term, ps *paneState) {
+	f := t.Frame()
+	bg := s.Pane
+	if ps.flush {
+		bg = s.Ground
+	}
+	pt.Fill(rect, bg, 12)
+	if f.Cols <= 0 || f.Rows <= 0 {
+		return
+	}
+	const probe = "MMMMMMMMMM"
+	w10, lh10 := pt.MeasureText(0, ui.Span{Text: probe, Font: MonoFont, Size: 10})
+	if w10 <= 0 || lh10 <= 0 {
+		return
+	}
+	size := float32(13) * a.fontScale
+	pad := float32(10)
+	avail := rect.W - 2*pad
+	ps.fitCols = int(avail / (w10 / 100 * size))
+	ps.fitRows = int((rect.H - 2*pad) / (18.0 / 13.0 * size))
+	if fit := avail / (float32(f.Cols) * w10 / 100); fit < size {
+		size = max(fit, termMinSize*a.fontScale)
+	}
+	cellW := w10 / 100 * size
+	if w, _ := pt.MeasureText(0, ui.Span{Text: probe, Font: MonoFont, Size: size}); w > 0 {
+		cellW = w / float32(len(probe))
+	}
+	cellH := 18.0 / 13.0 * size
+	_, lineH := pt.MeasureText(0, ui.Span{Text: probe, Font: MonoFont, Size: size})
+	th := pt.Theme()
+	strut, mono := ui.Font{Family: th.Font, Size: th.FontSize}.Metrics(), ui.Font{Family: MonoFont, Size: size}.Metrics()
+	baseline := lineH - max(strut.Descent+strut.LineGap/2, mono.Descent+mono.LineGap/2)
+	textY := cellH/2 + (mono.Ascent-mono.Descent)/2 - baseline
+	gridW := cellW * float32(f.Cols)
+	ps.cellW, ps.cellH, ps.cols, ps.rows = cellW, cellH, f.Cols, f.Rows
+	maxPan := max(0, gridW-avail)
+	ps.panX = min(max(ps.panX, 0), maxPan)
+	x := rect.X + pad - ps.panX
+	used := usedRows(f)
+	usedH := cellH * float32(used)
+	overflow := usedH > rect.H-2*pad
+	back := t.Offset() > 0
+	fit := int((rect.H - 2*pad) / cellH)
+	y := rect.Y + pad
+	ps.shownFrom, ps.shownTo = 0, 0
+	if overflow {
+		ps.shownTo = fit
+		if !back {
+			y = rect.Y + rect.H - pad - usedH
+			ps.shownFrom, ps.shownTo = used-fit, used
+		}
+	}
+	ps.offX, ps.offY = x-rect.X, y-rect.Y
+	ps.caret = ui.Rect{X: ps.offX, Y: ps.offY, W: 1, H: cellH}
+	if cur := f.Cursor; cur != nil {
+		ps.caret.X += float32(cur.X) * cellW
+		ps.caret.Y += float32(cur.Y) * cellH
+	}
+	pt.Clip(rect, 12, func() {
+		drawFrame(pt, x, y, f, size, cellW, cellH, textY, s)
+		if overflow {
+			edge, angle := rect, float32(180)
+			edge.H = 40
+			if back {
+				edge.Y, angle = rect.Y+rect.H-edge.H, 0
+			}
+			pt.FillGradient(edge, ui.LinearGradient{Stops: []ui.GradientStop{{At: 0, Color: bg}, {At: 1, Color: ui.Color{R: bg.R, G: bg.G, B: bg.B, A: 0}}}, Angle: angle}, 0)
+		}
+	})
+}
+
+func frameText(f termview.Frame, from, to int) string {
+	var b strings.Builder
+	var row strings.Builder
+	lines := f.Lines
+	if to > 0 && to <= len(lines) && from >= 0 && from < to {
+		lines = lines[from:to]
+	}
+	for i, line := range lines {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		row.Reset()
+		for _, run := range line.Runs {
+			row.WriteString(run.Text)
+		}
+		b.WriteString(strings.TrimRight(row.String(), " "))
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func usedRows(f termview.Frame) int {
+	n := 0
+	if f.Cursor != nil {
+		n = f.Cursor.Y + 1
+	}
+	for i := len(f.Lines) - 1; i >= n; i-- {
+		for _, run := range f.Lines[i].Runs {
+			if run.Bg != nil || strings.TrimSpace(run.Text) != "" {
+				return i + 1
+			}
+		}
+	}
+	return n
+}
+
+const minFitCols, minFitRows = 20, 6
+
+const wideMinCols = 40
+
+func fitPane(p Pane, ps *paneState, least int) {
+	if ps.fitCols >= least && ps.fitRows >= minFitRows {
+		p.Fit(ps.fitCols, ps.fitRows)
+		return
+	}
+	p.Fit(0, 0)
+}
+
+func drawFrame(pt *ui.Painter, x, y float32, f termview.Frame, size, cellW, cellH, textY float32, s *Style) {
+	scale := pt.Scale()
+	if scale <= 0 {
+		scale = 1
+	}
+	snap := func(v float32) float32 { return float32(math.Round(float64(v*scale))) / scale }
+	colX := func(c int) float32 { return snap(x + float32(c)*cellW) }
+	for row, line := range f.Lines {
+		ly := y + float32(row)*cellH
+		y0, y1 := snap(ly), snap(ly+cellH)
+		for _, run := range line.Runs {
+			x0, x1 := colX(run.Col), colX(run.Col+run.Cells)
+			cell := ui.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+			if run.Bg != nil {
+				pt.Fill(cell, col(run.Bg), 0)
+			}
+			if r, n := utf8.DecodeRuneInString(run.Text); n == len(run.Text) && drawn(r) {
+				drawBox(pt, r, cell, col(run.Fg))
+				continue
+			}
+			if strings.TrimLeft(run.Text, " ") == "" {
+				continue
+			}
+			sp := ui.Span{Text: run.Text, Font: MonoFont, Size: size, Color: col(run.Fg), Italic: run.Italic}
+			if run.Bold {
+				sp.Weight = 700
+			}
+			pt.RichText(x0, ly+textY, 0, sp)
+		}
+		if line.SelTo > line.SelFrom {
+			pt.Fill(ui.Rect{X: x + float32(line.SelFrom)*cellW, Y: ly, W: float32(line.SelTo-line.SelFrom) * cellW, H: cellH}, ui.Color{R: s.Accent.R, G: s.Accent.G, B: s.Accent.B, A: 80}, 2)
+		}
+	}
+	if cur := f.Cursor; cur != nil {
+		pt.Fill(ui.Rect{X: x + float32(cur.X)*cellW, Y: y + float32(cur.Y)*cellH, W: max(cellW, 2), H: cellH}, ui.RGBA(0x80, 0x80, 0x88, 0.45), 1)
+	}
+}
+
+func (ps *paneState) cellAt(x, y float32) (int, int) {
+	if ps.cellW <= 0 || ps.cellH <= 0 {
+		return 0, 0
+	}
+	cx := int((x - ps.offX) / ps.cellW)
+	cy := int((y - ps.offY) / ps.cellH)
+	return min(max(cx, 0), ps.cols-1), min(max(cy, 0), ps.rows-1)
+}
+
+func (a *App) termGestures(box ui.Element, r Route, p Pane, ps *paneState) {
+	t := p.Term()
+	touches := box.Touches()
+	for _, tc := range touches {
+		switch tc.Phase {
+		case ui.TouchBegan:
+			ps.starts[tc.ID] = [2]float32{tc.X, tc.Y}
+			ps.fingers[tc.ID] = [2]float32{tc.X, tc.Y}
+			if len(ps.fingers) == 1 {
+				ps.gestured = false
+			}
+			if len(ps.fingers) == 2 {
+				ps.pinchFrom = spread(ps.fingers)
+			}
+		case ui.TouchMoved:
+			ps.fingers[tc.ID] = [2]float32{tc.X, tc.Y}
+			if len(ps.fingers) == 2 && ps.pinchFrom > 0 && !ps.gestured {
+				d := spread(ps.fingers)
+				switch {
+				case d > ps.pinchFrom*1.25:
+					a.paneGesture(r, appui.GesturePinchOut)
+					ps.pinchFrom = d
+				case d < ps.pinchFrom*0.8:
+					a.paneGesture(r, appui.GesturePinchIn)
+					ps.pinchFrom = d
+				}
+			}
+		case ui.TouchEnded, ui.TouchCanceled:
+			if len(ps.fingers) == 2 && !ps.gestured && tc.Phase == ui.TouchEnded {
+				st := ps.starts[tc.ID]
+				dx, dy := tc.X-st[0], tc.Y-st[1]
+				if abs(dx) > 90 && abs(dy) < abs(dx)/2 {
+					ps.gestured = true
+					if dx < 0 {
+						a.paneGesture(r, appui.GestureSwipe2Left)
+					} else {
+						a.paneGesture(r, appui.GestureSwipe2Right)
+					}
+				}
+			}
+			if len(ps.fingers) == 1 && !ps.gestured && tc.Phase == ui.TouchEnded {
+				st := ps.starts[tc.ID]
+				dx, dy := tc.X-st[0], tc.Y-st[1]
+				switch {
+				case st[1] < 28 && dy > 120 && abs(dx) < dy/2:
+					a.paneGesture(r, appui.GestureEdgeDown)
+				case abs(dx) > 110 && abs(dy) < abs(dx)/2 && ps.panX <= 0 && !t.HasSelection():
+					if dx < 0 {
+						a.paneGesture(r, appui.GestureSwipeLeft)
+					} else {
+						a.paneGesture(r, appui.GestureSwipeRight)
+					}
+				}
+			}
+			delete(ps.fingers, tc.ID)
+			delete(ps.starts, tc.ID)
+		}
+	}
+	if box.LongPressed() {
+		if x, y, ok := box.PointerPosition(); ok {
+			cx, cy := ps.cellAt(x, y)
+			at := t.PointAt(cx, cy)
+			t.SelectWord(at)
+			a.link = paneLink{key: r.key(), url: t.LinkAt(at)}
+			ps.gestured = true
+		}
+	}
+	if dx, dy, ok := box.Dragged(); ok && len(touches) <= 1 {
+		if t.HasSelection() && ps.gestured {
+			if x, y, ok := box.PointerPosition(); ok {
+				cx, cy := ps.cellAt(x, y)
+				t.Extend(t.PointAt(cx, cy))
+			}
+		} else if abs(dy) > abs(dx) && ps.cellH > 0 {
+			ps.scrollRest += dy
+			if n := int(ps.scrollRest / ps.cellH); n != 0 {
+				t.ScrollBy(n)
+				ps.scrollRest -= float32(n) * ps.cellH
+			}
+		} else {
+			ps.panX -= dx
+		}
+	}
+	if _, _, ended := box.DragEnded(); ended {
+		ps.scrollRest = 0
+	}
+}
+
+func spread(f map[uint64][2]float32) float32 {
+	var pts [][2]float32
+	for _, p := range f {
+		pts = append(pts, p)
+	}
+	if len(pts) < 2 {
+		return 0
+	}
+	dx, dy := pts[0][0]-pts[1][0], pts[0][1]-pts[1][1]
+	return float32(sqrt(float64(dx*dx + dy*dy)))
+}
+
+func sqrt(v float64) float64 {
+	if v <= 0 {
+		return 0
+	}
+	z := v
+	for range 20 {
+		z = (z + v/z) / 2
+	}
+	return z
+}
+
+func abs(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func (a *App) termInput(r Route, p Pane, ps *paneState, ev ui.InputEvent) {
+	t := p.Term()
+	switch ev.Kind {
+	case ui.InputText:
+		if ev.Text == ps.keyText && ps.keyText != "" {
+			ps.keyText = ""
+			return
+		}
+		ps.keyText = ""
+		if ev.Text != "" && ev.Mods&(ui.Ctrl|ui.Super) == 0 {
+			t.ScrollToBottom()
+			p.Send(t.Text(ev.Text))
+		}
+	case ui.InputKeyDown:
+		if ev.Mods&ui.Super != 0 || chordAction(ev) != "" {
+			return
+		}
+		if k, ok := keyEvent(ev); ok {
+			t.ScrollToBottom()
+			p.Send(t.Key(k))
+			return
+		}
+		if txt := keyText(ev); txt != "" {
+			ps.keyText = txt
+			p.Send(t.Text(txt))
+		}
+	case ui.InputScroll:
+		cx, cy := ps.cellAt(ev.X, ev.Y)
+		lines := int(-ev.DY / 18)
+		if lines == 0 && ev.DY != 0 {
+			lines = 1
+			if ev.DY > 0 {
+				lines = -1
+			}
+		}
+		if t.WantsMouse() {
+			p.Send(t.Wheel(lines, cx, cy))
+			return
+		}
+		t.ScrollBy(lines)
+		a.redraw()
+	case ui.InputPointerDown:
+		if ev.Button == 0 && !isTouch(ev) {
+			cx, cy := ps.cellAt(ev.X, ev.Y)
+			if t.WantsMouse() {
+				p.Send(t.Mouse(vt.MouseClick{X: cx, Y: cy, Button: vt.MouseLeft}))
+				return
+			}
+			if ev.Clicks >= 2 {
+				t.SelectWord(t.PointAt(cx, cy))
+			} else {
+				t.Select(t.PointAt(cx, cy))
+				ps.pressCell, ps.pressOnly = [2]int{cx, cy}, true
+			}
+		}
+	case ui.InputPointerMove:
+		if ev.Button == 0 && !isTouch(ev) && t.HasSelection() {
+			cx, cy := ps.cellAt(ev.X, ev.Y)
+			if ps.pressCell == [2]int{cx, cy} {
+				return
+			}
+			ps.pressOnly = false
+			t.Extend(t.PointAt(cx, cy))
+			a.redraw()
+		}
+	case ui.InputPointerUp:
+		if ps.pressOnly {
+			ps.pressOnly = false
+			t.ClearSelection()
+		}
+		if !isTouch(ev) && t.WantsMouse() {
+			cx, cy := ps.cellAt(ev.X, ev.Y)
+			p.Send(t.Mouse(vt.MouseRelease{X: cx, Y: cy, Button: vt.MouseLeft}))
+		}
+	}
+}
+
+func isTouch(ev ui.InputEvent) bool { return ev.Pointer == ui.PointerTouch }
+
+func keyText(ev ui.InputEvent) string {
+	if ev.Mods&(ui.Ctrl|ui.Alt|ui.Super) != 0 {
+		return ""
+	}
+	switch {
+	case ev.Key >= ui.KeyA && ev.Key <= ui.KeyZ:
+		r := rune('a' + int(ev.Key-ui.KeyA))
+		if ev.Mods&ui.Shift != 0 {
+			r -= 'a' - 'A'
+		}
+		return string(r)
+	case ev.Key >= ui.Key0 && ev.Key <= ui.Key9 && ev.Mods&ui.Shift == 0:
+		return string(rune('0' + int(ev.Key-ui.Key0)))
+	case ev.Key == ui.KeySpace:
+		return " "
+	}
+	return ""
+}
+
+var uiKeys = map[ui.Key]rune{
+	ui.KeyEnter: vt.KeyEnter, ui.KeyBackspace: vt.KeyBackspace, ui.KeyTab: vt.KeyTab, ui.KeyEscape: vt.KeyEscape,
+	ui.KeyUp: vt.KeyUp, ui.KeyDown: vt.KeyDown, ui.KeyRight: vt.KeyRight, ui.KeyLeft: vt.KeyLeft,
+	ui.KeyHome: vt.KeyHome, ui.KeyEnd: vt.KeyEnd, ui.KeyPageUp: vt.KeyPgUp, ui.KeyPageDown: vt.KeyPgDown,
+	ui.KeyDelete: vt.KeyDelete,
+}
+
+func keyEvent(ev ui.InputEvent) (vt.KeyPressEvent, bool) {
+	var mod termview.Mods
+	if ev.Mods&ui.Ctrl != 0 {
+		mod |= termview.ModCtrl
+	}
+	if ev.Mods&ui.Alt != 0 {
+		mod |= termview.ModAlt
+	}
+	if ev.Mods&ui.Shift != 0 {
+		mod |= termview.ModShift
+	}
+	if code, ok := uiKeys[ev.Key]; ok {
+		return vt.KeyPressEvent{Code: code, Mod: mod}, true
+	}
+	if ev.Mods&(ui.Ctrl|ui.Alt) != 0 && ev.Key >= ui.KeyA && ev.Key <= ui.KeyZ {
+		return vt.KeyPressEvent{Code: rune('a' + int(ev.Key-ui.KeyA)), Mod: mod}, true
+	}
+	return vt.KeyPressEvent{}, false
+}
+
+var barIcons = map[string]string{
+	"send:up": "arrow-up", "send:down": "arrow-down", "send:left": "arrow-left", "send:right": "arrow-right",
+	"gui_inbox": "inbox",
+}
+
+func (a *App) keyBar(c *ui.Context, s *Style, p Pane, r Route) {
+	t := p.Term()
+	h := float32(appui.KeyBarHeight)
+	ui.Row(c.Key("keybar")).Height(h).Shrink(0).AlignItems(ui.Center).Padding(0, 8).Gap(keyGap).Border(0, ui.Color{}).Children(func() {
+		keys := ui.Scroll(c.Key("keys")).Grow(1).Basis(0).ScrollbarAxes(true, false).Scrollbars(false)
+		w := keyWidth(keys.LayoutBounds().W, len(a.bar))
+		keys.Children(func() {
+			ui.Row(c).Gap(keyGap).AlignItems(ui.Center).Children(func() {
+				for i, k := range a.bar {
+					latched := k.Kind == termview.LatchMod && t.Latched()&k.Mod != 0
+					b := ui.ButtonBase(c.Key(i)).Height(appui.KeyHeight).Radius(appui.KeyRadius).Center().Label(barLabel(k))
+					if w > 0 {
+						b.Width(w).Shrink(0)
+					} else {
+						b.MinWidth(minKey).PaddingX(12)
+					}
+					if latched {
+						b.Border(1.5, s.Accent)
+					} else {
+						b.Background(s.Fill)
+					}
+					b.Children(func() {
+						if ic, ok := barIcons[k.Entry]; ok {
+							Icon(c, ic, 18, s.Text)
+							return
+						}
+						clr := s.Text
+						if latched {
+							clr = s.Accent
+						}
+						s.Txt(c, barLabel(k), fontKey, clr)
+					})
+					if b.Clicked() {
+						send, action := t.Press(k)
+						if len(send) > 0 {
+							t.ScrollToBottom()
+							p.Send(send)
+						}
+						a.runAction(r, action)
+					}
+				}
+			})
+		})
+		kb := ui.ButtonBase(c.Key("kbd")).Size(52, appui.KeyHeight).Radius(appui.KeyRadius).Background(s.Fill).Center().Label("Keyboard").Children(func() {
+			Icon(c, "keyboard", 20, s.Text)
+		})
+		if kb.Clicked() {
+			a.focusTerm = true
+		}
+	})
+}
+
+const (
+	minKey = 48
+	keyGap = 8
+)
+
+func keyWidth(avail float32, keys int) float32 {
+	if avail <= 0 || keys == 0 {
+		return 0
+	}
+	fit := int((avail + keyGap) / (minKey + keyGap))
+	if fit < 1 {
+		return avail
+	}
+	if fit >= keys {
+		return minKey
+	}
+	return (avail - keyGap*float32(fit-1)) / float32(fit)
+}
+
+func barLabel(k termview.BarKey) string {
+	switch k.Entry {
+	case "gui_inbox":
+		return "Inbox"
+	case "send:ctrl+c":
+		return "^C"
+	}
+	return k.Label
+}
+
+func (a *App) paneReply(c *ui.Context, s *Style, r Route) {
+	ag, _ := a.agentOf(r.Machine, r.Session, r.Window)
+	if ag == nil {
+		return
+	}
+	d := a.draft("reply-" + r.key())
+	ui.Row(c.Key("replyrow")).Margin(8, 12).Height(52).Radius(26).Background(s.Well).Padding(0, 6, 0, 20).AlignItems(ui.Center).Gap(8).Children(func() {
+		in := ui.TextInput(c.Key("reply"), d).Placeholder("Message "+r.Title).PlaceholderColor(s.Text3).Padding(0).Font(UIFont).FontSize(16).
+			TextColor(s.Text).Background(ui.Color{}).Border(0, ui.Color{}).ReturnKey(ui.ReturnSend).Grow(1).Basis(0)
+		send := ui.ButtonBase(c.Key("send")).Size(40, 40).Radius(20).Background(s.Fill2).Center().Label("Send").Children(func() {
+			Icon(c, "arrow-up", 20, s.Text2)
+		}).Clicked()
+		if (in.Submitted() || send) && strings.TrimSpace(*d) != "" {
+			text := *d
+			*d = ""
+			a.reply(Row{Machine: r.Machine, Agent: ag}, text)
+		}
+	})
+}
+
+func (a *App) floatingBar(c *ui.Context, s *Style, r Row, title, cmd string) {
+	if title == "" {
+		title, cmd = Decision(r.Item)
+	}
+	card := ui.Row(c.Key("floatbar")).Margin(0, 12, 12, 12).Padding(14, 14, 14, 20).Gap(12).AlignItems(ui.Center).Radius(appui.FloatRadius).Background(s.Raised).Shrink(0)
+	if s.Dark {
+		card.Border(1, s.Line2)
+	} else {
+		card.Shadow(0, 10, 30, -8, ui.RGBA(20, 20, 30, 0.18)).Border(1, s.Line)
+	}
+	card.Children(func() {
+		ui.Column(c).Grow(1).Basis(0).Gap(4).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Size(8, 8).Radius(4).Background(s.Need)
+				s.Txt(c, title, appui.Font{Size: 17, Line: 22, Weight: 600}, s.Text).SingleLine().Ellipsis("...")
+			})
+			if cmd != "" {
+				s.Mono(c, cmd, appui.Font{Size: 13, Line: 18, Weight: 400}, s.Text2).Wrap().MaxLines(2)
+			}
+		})
+		if s.Pill(c.Key("deny"), "Deny", btnSecondary, 44).Clicked() {
+			a.deny(r, "")
+		}
+		label := "Allow"
+		if risky(r.Item) {
+			label = "Review"
+		}
+		if s.Pill(c.Key("allow"), label, btnPrimary, 44).Clicked() {
+			if risky(r.Item) {
+				a.OpenItem(r)
+			} else {
+				a.approve(r, false)
+			}
+		}
+	})
+	if card.Clicked() {
+		a.OpenItem(r)
+	}
+}
+
+func (a *App) openLastPane(l Route) {
+	if n := len(a.stack); n > 0 && a.stack[n-1].Kind == routePane && a.lay.Regions <= 1 {
+		a.stack = a.stack[:n-1]
+	}
+	a.Open(l, a.lay.Regions > 1)
+}

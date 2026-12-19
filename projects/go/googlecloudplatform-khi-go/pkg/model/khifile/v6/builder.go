@@ -1,0 +1,129 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package khifilev6
+
+import (
+	"context"
+	"fmt"
+	"slices"
+
+	"github.com/GoogleCloudPlatform/khi/pkg/core/inspection/progress"
+	"github.com/GoogleCloudPlatform/khi/pkg/model/id"
+	"github.com/GoogleCloudPlatform/khi/pkg/model/khifile/v6/style"
+)
+
+// Builder orchestrates the accumulators, pools, and final file generation for KHI v6 format.
+type Builder struct {
+	writer           *Writer
+	internPool       *InternPool
+	serverInternPool *InternPool
+	// TimelineAccumulator accumulates timeline paths, events, and revisions.
+	TimelineAccumulator *TimelineAccumulator
+	// LogAccumulator accumulates parsed log entries and streams log chunks.
+	LogAccumulator *LogAccumulator
+	// MetadataAccumulator accumulates inspection metadata items.
+	MetadataAccumulator *MetadataAccumulator
+}
+
+// NewBuilder initializes a new v6 Builder with all necessary accumulators and pools.
+func NewBuilder(gen *id.Generator, writer *Writer) *Builder {
+	internPool := NewInternPool(gen, writer)
+	serverPool := NewServerInternPool(internPool, gen, writer)
+	logAcc := NewLogAccumulator(internPool, serverPool, gen, writer)
+
+	return &Builder{
+		writer:              writer,
+		internPool:          internPool,
+		serverInternPool:    serverPool,
+		TimelineAccumulator: NewTimelineAccumulator(gen, internPool, serverPool, writer),
+		LogAccumulator:      logAcc,
+		MetadataAccumulator: NewMetadataAccumulator(),
+	}
+}
+
+// NewTestBuilder creates a Builder for testing purposes with an in-memory test writer.
+func NewTestBuilder(gen *id.Generator) *Builder {
+	return NewBuilder(gen, MustNewTestWriter())
+}
+
+// Dispose releases accumulators and pools held by the Builder to allow GC to reclaim memory.
+func (b *Builder) Dispose() {
+	if b.LogAccumulator != nil {
+		b.LogAccumulator.Dispose()
+	}
+	if b.internPool != nil {
+		b.internPool.Dispose()
+	}
+	if b.serverInternPool != nil {
+		b.serverInternPool.Dispose()
+	}
+	b.TimelineAccumulator = nil
+	b.LogAccumulator = nil
+	b.internPool = nil
+	b.serverInternPool = nil
+	b.MetadataAccumulator = nil
+}
+
+// Build writes the accumulated metadata, timeline chunks, and flushes remaining log and intern pool chunks.
+func (b *Builder) Build(ctx context.Context) (err error) {
+	defer b.Dispose()
+	defer func() {
+		if closeErr := b.writer.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("failed to close writer: %w", closeErr)
+		}
+	}()
+
+	progress.Report(ctx, 0.1, "Writing timeline style chunk")
+	// 1. Write TimelineStyleChunk directly (no generator needed since it's a single chunk)
+	styleChunk := style.GenerateChunk()
+	if err := b.writer.WriteChunk(ChunkTypeTimelineStyle, styleChunk); err != nil {
+		return fmt.Errorf("failed to write timeline style chunk: %w", err)
+	}
+
+	progress.Report(ctx, 0.2, "Writing metadata chunk")
+	// 2. Write MetadataChunk
+	metadataList := b.MetadataAccumulator.Accumulate()
+	if len(metadataList) > 0 {
+		metadataGen := NewMetadataGenerator(slices.Values(metadataList))
+		defer metadataGen.Close()
+		if err := b.writer.WriteGenerator(metadataGen); err != nil {
+			return fmt.Errorf("failed to write metadata chunk: %w", err)
+		}
+	}
+
+	progress.Report(ctx, 0.4, "Flushing log chunks")
+	// 3. Flush remaining LogChunks
+	if err := b.LogAccumulator.Flush(); err != nil {
+		return fmt.Errorf("failed to flush log accumulator: %w", err)
+	}
+
+	progress.Report(ctx, 0.6, "Writing timeline chunks")
+	// 4. Flush timeline chunks
+	if err := b.TimelineAccumulator.Flush(); err != nil {
+		return fmt.Errorf("failed to flush timeline accumulator: %w", err)
+	}
+
+	progress.Report(ctx, 0.8, "Flushing intern pool chunks")
+	// 5. Flush client and server intern pool chunks
+	if err := b.internPool.Flush(); err != nil {
+		return fmt.Errorf("failed to flush client intern pool: %w", err)
+	}
+	if err := b.serverInternPool.Flush(); err != nil {
+		return fmt.Errorf("failed to flush server intern pool: %w", err)
+	}
+
+	progress.Report(ctx, 1.0, "Done")
+	return nil
+}

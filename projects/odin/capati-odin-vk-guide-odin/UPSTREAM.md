@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/Capati/odin-vk-guide
+rev: 3670cb401cf93ee9355d360b38bd8a0a4fa72b35
+retrieved: 2026-12-19
+spdx: MIT
+subset: tutorial/00_project_setup/core.odin, tutorial/00_project_setup/engine.odin, tutorial/00_project_setup/initializers.odin, tutorial/00_project_setup/main.odin, tutorial/00_project_setup/platform.odin, tutorial/01_initializing_vulkan/engine.odin, tutorial/01_initializing_vulkan/images.odin, tutorial/02_drawing_with_compute/core.odin, tutorial/02_drawing_with_compute/deletion_queue.odin, tutorial/02_drawing_with_compute/descriptors.odin, tutorial/02_drawing_with_compute/images.odin, tutorial/02_drawing_with_compute/pipelines.odin, tutorial/02_drawing_with_compute/platform.odin, tutorial/02_drawing_with_compute/timer.odin, tutorial/03_graphics_pipelines/core.odin, tutorial/03_graphics_pipelines/deletion_queue.odin, tutorial/03_graphics_pipelines/drawing.odin, tutorial/03_graphics_pipelines/engine.odin, tutorial/03_graphics_pipelines/loader.odin, tutorial/03_graphics_pipelines/main.odin, tutorial/03_graphics_pipelines/math.odin, tutorial/03_graphics_pipelines/pipelines.odin, tutorial/03_graphics_pipelines/platform.odin, tutorial/04_textures_and_engine_architecture/core.odin, tutorial/04_textures_and_engine_architecture/deletion_queue.odin, tutorial/04_textures_and_engine_architecture/descriptors2.odin, tutorial/04_textures_and_engine_architecture/drawing.odin, tutorial/04_textures_and_engine_architecture/engine.odin, tutorial/04_textures_and_engine_architecture/images.odin, tutorial/04_textures_and_engine_architecture/loader.odin, tutorial/04_textures_and_engine_architecture/materials.odin, tutorial/04_textures_and_engine_architecture/math.odin, tutorial/05_scene_graph/core.odin, tutorial/05_scene_graph/drawing.odin, tutorial/05_scene_graph/engine.odin, tutorial/05_scene_graph/loader.odin, tutorial/05_scene_graph/scene.odin
+added_by: sloplint-corpus
+reason: Capati/odin-vk-guide odin source for syntax and diagnostic coverage
+modifications: unmodified subset copy

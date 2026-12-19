@@ -1,0 +1,321 @@
+package fileops
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const awkwardName = "-a b\"c';$(touch pwned)`id`\nx.txt"
+
+const shellBaitName = "pwn $(touch pwned) `touch pwned2` ;touch pwned3.txt"
+
+func mustWrite(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("could not write %q: %v", path, err)
+	}
+}
+
+func namesIn(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("could not read %q: %v", dir, err)
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// TestCreatePathRefusesToLeaveTheFolder is the escape guard. Every one of these
+// resolves outside the directory the prompt was opened over, and the operation
+// has to refuse rather than write there.
+func TestCreatePathRefusesToLeaveTheFolder(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(filepath.Dir(dir), "escaped.txt")
+
+	for _, raw := range []string{
+		"..",
+		"../escaped.txt",
+		"a/../../escaped.txt",
+		"/tmp/escaped.txt",
+		"",
+		"   ",
+		".",
+		"./",
+	} {
+		if _, err := Create(dir, raw); err == nil {
+			t.Errorf("Create(%q) was allowed; it must refuse", raw)
+		}
+	}
+	if _, err := os.Lstat(outside); err == nil {
+		t.Fatalf("a refused create still wrote %q", outside)
+	}
+}
+
+func TestCreatePathRefusesAnExistingName(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "keep.txt"), "original")
+
+	if _, err := Create(dir, "keep.txt"); err == nil {
+		t.Fatal("Create overwrote an existing file")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "keep.txt"))
+	if err != nil || string(body) != "original" {
+		t.Errorf("the existing file was changed: %q %v", body, err)
+	}
+
+	if err := os.Mkdir(filepath.Join(dir, "build"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if what, err := Create(dir, "build/"); err == nil {
+		t.Errorf("creating a folder that already exists reported %q", what)
+	}
+	if what, err := Create(dir, "build"); err == nil {
+		t.Errorf("creating a file over an existing folder reported %q", what)
+	}
+}
+
+// TestAnAwkwardNameIsInert runs the whole set over a name built to break a
+// shell, and checks the directory afterwards rather than the return values.
+func TestAnAwkwardNameIsInert(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	dst := filepath.Join(dir, "dst")
+	for _, d := range []string{src, dst} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := Create(src, awkwardName); err != nil {
+		t.Fatalf("creating the awkward name: %v", err)
+	}
+	if got := namesIn(t, src); len(got) != 1 || got[0] != awkwardName {
+		t.Fatalf("src holds %q, want exactly [%q]", got, awkwardName)
+	}
+
+	if _, _, err := Paste(dst, Clipboard{Paths: []string{filepath.Join(src, awkwardName)}}); err != nil {
+		t.Fatalf("copying the awkward name: %v", err)
+	}
+	if got := namesIn(t, dst); len(got) != 1 || got[0] != awkwardName {
+		t.Fatalf("dst holds %q after a copy, want exactly [%q]", got, awkwardName)
+	}
+
+	second := awkwardName + " (renamed)"
+	if _, err := Rename(dst, awkwardName, second); err != nil {
+		t.Fatalf("renaming the awkward name: %v", err)
+	}
+	if got := namesIn(t, dst); len(got) != 1 || got[0] != second {
+		t.Fatalf("dst holds %q after a rename, want exactly [%q]", got, second)
+	}
+
+	if _, err := Delete([]string{filepath.Join(dst, second)}); err != nil {
+		t.Fatalf("deleting the awkward name: %v", err)
+	}
+	if got := namesIn(t, dst); len(got) != 0 {
+		t.Fatalf("dst still holds %q after a delete", got)
+	}
+
+	for _, d := range []string{dir, src, dst} {
+		if _, err := os.Lstat(filepath.Join(d, "pwned")); err == nil {
+			t.Fatalf("a name was interpreted: %q appeared in %q", "pwned", d)
+		}
+	}
+	if got := namesIn(t, src); len(got) != 1 || got[0] != awkwardName {
+		t.Fatalf("src changed under the other operations: %q", got)
+	}
+}
+
+// TestAShellBaitNameIsNotRun is the injection claim on its own, with a name a
+// shell parses cleanly and then obeys. awkwardName above breaks a shell before
+// it gets that far, which proves a different thing: this one proves that a name
+// a shell would run is not run.
+func TestAShellBaitNameIsNotRun(t *testing.T) {
+	dir := t.TempDir()
+
+	if _, err := Create(dir, shellBaitName); err != nil {
+		t.Fatalf("creating the bait name: %v", err)
+	}
+	for _, bait := range []string{"pwned", "pwned2", "pwned3.txt"} {
+		if _, err := os.Lstat(filepath.Join(dir, bait)); err == nil {
+			t.Fatalf("the name was interpreted: %q appeared", bait)
+		}
+	}
+	if got := namesIn(t, dir); len(got) != 1 || got[0] != shellBaitName {
+		t.Fatalf("the folder holds %q, want exactly [%q]", got, shellBaitName)
+	}
+
+	if _, err := Rename(dir, shellBaitName, shellBaitName+" 2"); err != nil {
+		t.Fatalf("renaming the bait name: %v", err)
+	}
+	if _, err := trashPathsPermanentForTest(filepath.Join(dir, shellBaitName+" 2")); err != nil {
+		t.Fatalf("deleting the bait name: %v", err)
+	}
+	for _, bait := range []string{"pwned", "pwned2", "pwned3.txt"} {
+		if _, err := os.Lstat(filepath.Join(dir, bait)); err == nil {
+			t.Fatalf("the name was interpreted: %q appeared", bait)
+		}
+	}
+	if got := namesIn(t, dir); len(got) != 0 {
+		t.Fatalf("the folder holds %q after the delete", got)
+	}
+}
+
+func trashPathsPermanentForTest(path string) (int, error) { return Delete([]string{path}) }
+
+func TestRenameEntryRefusesAnExistingDestination(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "from.txt"), "from")
+	mustWrite(t, filepath.Join(dir, "to.txt"), "to")
+
+	if _, err := Rename(dir, "from.txt", "to.txt"); err == nil {
+		t.Fatal("a rename replaced an existing file")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "to.txt"))
+	if err != nil || string(body) != "to" {
+		t.Errorf("the destination was overwritten: %q %v", body, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "from.txt")); err != nil {
+		t.Errorf("the source went missing after a refused rename: %v", err)
+	}
+}
+
+// TestRenameEntryOnAVanishedTargetSaysSo covers the ordinary race: the listing
+// is a snapshot, and the file it named can be gone by the time the prompt is
+// answered.
+func TestRenameEntryOnAVanishedTargetSaysSo(t *testing.T) {
+	dir := t.TempDir()
+	_, err := Rename(dir, "never-existed.txt", "next.txt")
+	if err == nil {
+		t.Fatal("renaming a missing file was allowed")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the error was %v, want a not-exist error", err)
+	}
+	if got := Explain(err); !strings.Contains(got, "gone") || !strings.Contains(got, "out of date") {
+		t.Errorf("the message is %q; it must say the file is gone and the list is stale", got)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "next.txt")); err == nil {
+		t.Error("a failed rename created the destination anyway")
+	}
+
+	mustWrite(t, filepath.Join(dir, "taken.txt"), "taken")
+	_, err = Rename(dir, "never-existed.txt", "taken.txt")
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("renaming a missing file onto a taken name reported %v, want a not-exist error", err)
+	}
+}
+
+// TestPasteNeverOverwrites is the collision rule, and it is why a paste raises
+// no confirmation: there is no branch in it that destroys anything.
+func TestPasteNeverOverwrites(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+	mustWrite(t, filepath.Join(src, "report.txt"), "new")
+	mustWrite(t, filepath.Join(dst, "report.txt"), "already here")
+
+	done, renamed, err := Paste(dst, Clipboard{Paths: []string{filepath.Join(src, "report.txt")}})
+	if err != nil || done != 1 || renamed != 1 {
+		t.Fatalf("paste returned done=%d renamed=%d err=%v; want 1, 1, nil", done, renamed, err)
+	}
+	body, err := os.ReadFile(filepath.Join(dst, "report.txt"))
+	if err != nil || string(body) != "already here" {
+		t.Fatalf("the file that was already there is now %q (%v)", body, err)
+	}
+	body, err = os.ReadFile(filepath.Join(dst, "report (1).txt"))
+	if err != nil || string(body) != "new" {
+		t.Fatalf("the pasted file did not land as \"report (1).txt\": %q %v", body, err)
+	}
+}
+
+// TestAMoveNeverOverwrites is the same rule on the path where nothing else
+// enforces it: os.Rename replaces its destination without a word, so the free
+// name picked before the move is the only thing standing between a cut and a
+// lost file.
+func TestAMoveNeverOverwrites(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+	mustWrite(t, filepath.Join(src, "report.txt"), "moved in")
+	mustWrite(t, filepath.Join(dst, "report.txt"), "already here")
+
+	done, renamed, err := Paste(dst, Clipboard{
+		Paths: []string{filepath.Join(src, "report.txt")},
+		Move:  true,
+	})
+	if err != nil || done != 1 || renamed != 1 {
+		t.Fatalf("move returned done=%d renamed=%d err=%v; want 1, 1, nil", done, renamed, err)
+	}
+	body, err := os.ReadFile(filepath.Join(dst, "report.txt"))
+	if err != nil || string(body) != "already here" {
+		t.Fatalf("the move replaced the file that was already there: %q %v", body, err)
+	}
+	body, err = os.ReadFile(filepath.Join(dst, "report (1).txt"))
+	if err != nil || string(body) != "moved in" {
+		t.Fatalf("the moved file did not land beside it: %q %v", body, err)
+	}
+}
+
+func TestPasteMoveRemovesTheSourceOnlyAfterItLands(t *testing.T) {
+	src := t.TempDir()
+	dst := t.TempDir()
+	mustWrite(t, filepath.Join(src, "moved.txt"), "body")
+
+	if _, _, err := Paste(dst, Clipboard{Paths: []string{filepath.Join(src, "moved.txt")}, Move: true}); err != nil {
+		t.Fatalf("moving: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(src, "moved.txt")); err == nil {
+		t.Error("the source is still there after a move")
+	}
+	body, err := os.ReadFile(filepath.Join(dst, "moved.txt"))
+	if err != nil || string(body) != "body" {
+		t.Errorf("the moved file is %q (%v)", body, err)
+	}
+}
+
+func TestPasteRefusesAFolderIntoItself(t *testing.T) {
+	dir := t.TempDir()
+	tree := filepath.Join(dir, "tree")
+	inner := filepath.Join(tree, "inner")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(tree, "leaf.txt"), "leaf")
+
+	for _, into := range []string{tree, inner} {
+		done, _, err := Paste(into, Clipboard{Paths: []string{tree}})
+		if err == nil {
+			t.Errorf("pasting %q into %q was allowed", tree, into)
+		}
+		if done != 0 {
+			t.Errorf("pasting into itself reported %d done", done)
+		}
+	}
+	if got := namesIn(t, tree); len(got) != 2 {
+		t.Errorf("the tree grew under a refused paste: %q", got)
+	}
+}
+
+func TestCopyTreeKeepsASymlinkALink(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite(t, filepath.Join(dir, "target.txt"), "target")
+	if err := os.Symlink("target.txt", filepath.Join(dir, "link")); err != nil {
+		t.Skipf("this filesystem has no symlinks: %v", err)
+	}
+	if err := CopyTree(filepath.Join(dir, "link"), filepath.Join(dir, "copy")); err != nil {
+		t.Fatalf("copying a symlink: %v", err)
+	}
+	info, err := os.Lstat(filepath.Join(dir, "copy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Error("the copy is not a symlink; a link was followed instead of copied")
+	}
+}

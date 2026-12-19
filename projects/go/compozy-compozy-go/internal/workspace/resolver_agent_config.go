@@ -1,0 +1,239 @@
+package workspace
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	compozyconfig "github.com/compozy/compozy/internal/config"
+	"github.com/compozy/compozy/internal/filesnap"
+)
+
+type cachedAgentConfig struct {
+	resolved       ResolvedAgentConfig
+	snapshots      map[string]filesnap.Snapshot
+	lastAccessUnix atomic.Int64
+	validatedAt    time.Time
+}
+
+func (c *cachedAgentConfig) lastAccess() time.Time {
+	return time.Unix(0, c.lastAccessUnix.Load()).UTC()
+}
+
+func (c *cachedAgentConfig) setLastAccess(t time.Time) {
+	c.lastAccessUnix.Store(t.UnixNano())
+}
+
+type workspaceAgentState struct {
+	agents      []compozyconfig.AgentDef
+	diagnostics []AgentDiagnostic
+}
+
+// ResolveAgentConfig resolves current configuration and agents without discovering skills.
+func (r *Resolver) ResolveAgentConfig(ctx context.Context, ref, profileName string) (ResolvedAgentConfig, error) {
+	profileName = strings.TrimSpace(profileName)
+	profileID := ""
+	if profileName != "" {
+		var err error
+		profileName, profileID, err = r.resolveProfileIdentity(ctx, profileName)
+		if err != nil {
+			return ResolvedAgentConfig{}, err
+		}
+	}
+	if ParseRef(ref).Kind == RefUser {
+		return r.resolveAgentConfig(ctx, Workspace{}, "", profileName, profileID)
+	}
+	ws, identity, err := r.resolveRegistration(ctx, ref)
+	if err != nil {
+		return ResolvedAgentConfig{}, err
+	}
+	return r.resolveAgentConfig(ctx, ws, identity.WorkspaceID, profileName, profileID)
+}
+
+func (r *Resolver) resolveAgentConfig(
+	ctx context.Context,
+	ws Workspace,
+	workspaceID, profileName, profileID string,
+) (ResolvedAgentConfig, error) {
+	if err := checkContext(ctx); err != nil {
+		return ResolvedAgentConfig{}, err
+	}
+	cacheKey := workspaceProfileCacheKey(ws.ID, profileName)
+	now := r.now()
+	r.mu.RLock()
+	cached := r.agentConfigCache[cacheKey]
+	generation := r.agentConfigGeneration
+	if cached != nil && sameWorkspaceRuntimeInputs(cached.resolved.Workspace, ws) &&
+		r.snapshotTTL > 0 && !now.Before(cached.validatedAt) && now.Sub(cached.validatedAt) < r.snapshotTTL &&
+		now.Sub(cached.lastAccess()) < r.cacheTTL {
+		cached.setLastAccess(now)
+		if observed := r.agentConfigObserved[cacheKey]; observed != nil {
+			observed.setLastAccess(now)
+		}
+		resolved := cloneResolvedAgentConfig(&cached.resolved)
+		r.mu.RUnlock()
+		resolved.Workspace = cloneWorkspace(ws)
+		resolved.WorkspaceID, resolved.ProfileID = workspaceID, profileID
+		return resolved, nil
+	}
+	r.mu.RUnlock()
+	scan, err := r.scanAgentConfig(ctx, ws, profileName)
+	if err != nil {
+		return ResolvedAgentConfig{}, err
+	}
+	r.mu.Lock()
+	r.evictExpiredLocked(now)
+	cached = r.agentConfigCache[cacheKey]
+	if cached != nil && sameWorkspaceRuntimeInputs(cached.resolved.Workspace, ws) &&
+		generation == r.agentConfigGeneration && filesnap.Equal(cached.snapshots, scan.snapshots) {
+		cached.setLastAccess(now)
+		r.touchAgentConfigObservationLocked(cacheKey, nil, now)
+		cached.validatedAt = now
+		resolved := cloneResolvedAgentConfig(&cached.resolved)
+		r.mu.Unlock()
+		resolved.Workspace = cloneWorkspace(ws)
+		resolved.WorkspaceID, resolved.ProfileID = workspaceID, profileID
+		return resolved, nil
+	}
+	r.mu.Unlock()
+	resolved, err := r.buildResolvedAgentConfig(ctx, ws, scan.agents, profileName)
+	if err != nil {
+		return ResolvedAgentConfig{}, err
+	}
+	resolved.WorkspaceID, resolved.ProfileID = workspaceID, profileID
+	r.mu.Lock()
+	r.evictExpiredLocked(now)
+	if generation == r.agentConfigGeneration {
+		entry := &cachedAgentConfig{
+			resolved:    cloneResolvedAgentConfig(&resolved),
+			snapshots:   cloneSnapshots(scan.snapshots),
+			validatedAt: now,
+		}
+		entry.setLastAccess(now)
+		r.agentConfigCache[cacheKey] = entry
+		r.touchAgentConfigObservationLocked(cacheKey, scan.snapshots, now)
+	}
+	r.mu.Unlock()
+	return resolved, nil
+}
+
+// buildResolvedAgentConfig applies the full resolver's configuration and agent validation without skills.
+func (r *Resolver) buildResolvedAgentConfig(
+	ctx context.Context,
+	ws Workspace,
+	agents []agentCandidate,
+	profileName string,
+) (ResolvedAgentConfig, error) {
+	cfg, err := r.loadWorkspaceConfig(ws.RootDir, profileName)
+	if err != nil {
+		return ResolvedAgentConfig{}, fmt.Errorf("workspace: load config for %q: %w", ws.RootDir, err)
+	}
+	state, err := buildWorkspaceAgentState(ctx, ws, &cfg, agents)
+	if err != nil {
+		return ResolvedAgentConfig{}, err
+	}
+	return ResolvedAgentConfig{
+		Workspace: cloneWorkspace(ws), ProfileName: profileName,
+		Config: compozyconfig.CloneConfig(&cfg), Agents: cloneAgentDefs(state.agents),
+	}, nil
+}
+
+// scanAgentConfig captures configuration and agent dependencies without traversing skill roots.
+func (r *Resolver) scanAgentConfig(ctx context.Context, ws Workspace, profileName string) (workspaceScan, error) {
+	if err := checkContext(ctx); err != nil {
+		return workspaceScan{}, err
+	}
+	scan := workspaceScan{snapshots: make(map[string]filesnap.Snapshot)}
+	declarations, err := r.scanWorkspaceDependencies(ws, profileName, scan.snapshots)
+	if err != nil {
+		return workspaceScan{}, err
+	}
+	scan.profileDeclarations = declarations
+	for _, root := range compozyconfig.WorkspaceDiscoveryRoots(ws.RootDir, ws.AdditionalDirs, r.homePaths, profileName) {
+		if err := checkContext(ctx); err != nil {
+			return workspaceScan{}, err
+		}
+		if err := scanAgentSource(root, scan.snapshots, &scan.agents); err != nil {
+			return workspaceScan{}, err
+		}
+		// Remember missing roots too, so creation is observable without re-discovery.
+		if err := addDependencySnapshot(root.AgentsDir(), scan.snapshots); err != nil {
+			return workspaceScan{}, err
+		}
+	}
+	for _, agent := range scan.agents {
+		if err := addDependencySnapshot(
+			filepath.Join(filepath.Dir(agent.path), compozyconfig.MCPJSONName),
+			scan.snapshots,
+		); err != nil {
+			return workspaceScan{}, err
+		}
+	}
+	return scan, nil
+}
+
+// buildWorkspaceAgentState applies the workspace default and validates discovered agent definitions.
+func buildWorkspaceAgentState(
+	ctx context.Context,
+	ws Workspace,
+	cfg *compozyconfig.Config,
+	candidates []agentCandidate,
+) (workspaceAgentState, error) {
+	applyDefaultAgentOverride(cfg, ws.DefaultAgent)
+	agents, diagnostics, err := loadAgents(ctx, candidates)
+	if err != nil {
+		return workspaceAgentState{}, err
+	}
+	return workspaceAgentState{agents: agents, diagnostics: diagnostics}, nil
+}
+
+// resolveProfileIdentity validates the profile name and rechecks its current availability and durable identity.
+func (r *Resolver) resolveProfileIdentity(ctx context.Context, name string) (string, string, error) {
+	profileName := strings.TrimSpace(name)
+	if err := compozyconfig.ValidateResourceProfileName(profileName); err != nil {
+		return "", "", fmt.Errorf("workspace: resolve profile resources: %w", err)
+	}
+	if r.profileAvailability == nil {
+		return profileName, "", nil
+	}
+	profileID, err := r.profileAvailability.AvailableProfileID(ctx, profileName)
+	if err != nil {
+		return "", "", fmt.Errorf("workspace: resolve profile resources: %w", err)
+	}
+	return profileName, profileID, nil
+}
+
+// cloneResolvedAgentConfig isolates mutable workspace, configuration, and agent data from cached snapshots.
+func cloneResolvedAgentConfig(src *ResolvedAgentConfig) ResolvedAgentConfig {
+	return ResolvedAgentConfig{
+		Workspace: cloneWorkspace(src.Workspace), WorkspaceID: src.WorkspaceID,
+		ProfileID: src.ProfileID, ProfileName: src.ProfileName,
+		Config: compozyconfig.CloneConfig(&src.Config), Agents: cloneAgentDefs(src.Agents),
+	}
+}
+
+// sameWorkspaceRuntimeInputs compares only workspace fields that affect resolved runtime behavior.
+func sameWorkspaceRuntimeInputs(left, right Workspace) bool {
+	return strings.TrimSpace(left.DefaultAgent) == strings.TrimSpace(right.DefaultAgent) &&
+		strings.TrimSpace(left.RootDir) == strings.TrimSpace(right.RootDir) &&
+		slices.Equal(left.AdditionalDirs, right.AdditionalDirs)
+}
+
+// evictAgentConfigCacheLocked removes inactive narrow snapshots while the resolver mutex is held.
+func (r *Resolver) evictAgentConfigCacheLocked(cutoff time.Time) {
+	for key, cached := range r.agentConfigCache {
+		if cached.lastAccess().Before(cutoff) {
+			delete(r.agentConfigCache, key)
+		}
+	}
+	for key, observed := range r.agentConfigObserved {
+		_, watched := r.agentConfigWatched[key]
+		if !watched && observed.lastAccess().Before(cutoff) {
+			delete(r.agentConfigObserved, key)
+		}
+	}
+}

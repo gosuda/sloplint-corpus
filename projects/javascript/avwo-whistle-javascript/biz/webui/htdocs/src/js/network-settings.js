@@ -1,0 +1,574 @@
+require('../css/network-settings.css');
+var $ = require('jquery');
+var React = require('react');
+var NetworkModal = require('./network-modal');
+var Dialog = require('./dialog');
+var columns = require('./columns');
+var dataCenter = require('./data-center');
+var util = require('./util');
+var win = require('./win');
+var storage = require('./storage');
+var Icon = require('./icon');
+var HelpIcon = require('./help-icon');
+var CloseBtn = require('./close-btn');
+var Prompt = require('./prompt');
+var message = require('./message');
+var ModalFooter = require('./modal-footer');
+var Select = require('./custom-select');
+var Input = require('./input');
+
+var DATA_KEY_TIPS = 'e.g. res.body or res.body:/"msgno":"(\w+)"/ ...';
+var URL_DEMO = ', e.g. https://example.com/path#xxx={WHISTLE_DATA}';
+var ROW_LIMIT_OPTIONS = [500, 1000, 1500, 2000, 2500, 3000].map(String);
+var isStr = util.isStr;
+var isBool = util.isBool;
+var trigger = util.trigger;
+var preventBlur = util.preventBlur;
+var addEvent = util.on;
+var off = util.off;
+var attr = util.attr;
+var notEmpty = util.notEmpty;
+var getFilteredBg = util.getFilteredBg;
+
+var isViewInNewWin =function() {
+  return storage.get('viewAllInNewWindow') === '1';
+};
+
+var Settings = React.createClass({
+  getInitialState: function () {
+    var dragger = columns.getDragger();
+    var urlType = storage.get('urlType');
+    dragger.onDrop = dragger.onDrop.bind(this);
+    return $.extend(this.getNetworkSettings(), {
+      dragger: dragger,
+      urlType: urlType === '-' ? '-' : '',
+      openUrl: util.getOpenUrl()
+    });
+  },
+  getNetworkSettings: function () {
+    return $.extend(dataCenter.getFilterText(), {
+      columns: columns.getAllColumns()
+    });
+  },
+  onColumnsResort: function () {
+    trigger('onColumnsChanged');
+    this.setState({ columns: columns.getAllColumns() });
+  },
+  resetColumns: function () {
+    var self = this;
+    win.confirm('Do you confirm resetting the network table\'s columns?', function(sure) {
+      if (sure) {
+        self.setState({ urlType: '' });
+        storage.set('urlType', '');
+        columns.reset();
+        self.onColumnsResort();
+      }
+    });
+  },
+  shouldComponentUpdate: util.scuDlg,
+  componentDidMount: function () {
+    var self = this;
+    addEvent('toggleTreeView', function () {
+      self.setState({});
+    });
+    addEvent('setNetworkSettings', function(_, settings) {
+      if (!settings) {
+        return;
+      }
+      win.confirm(util.CMF_CHG_MSG + 'the network settings?', function(sure) {
+        if (sure) {
+          self.setSettings(settings);
+        }
+      });
+    });
+  },
+  componentWillUnmount: function () {
+    off('toggleTreeView');
+    off('setNetworkSettings');
+  },
+  onNetworkSettingsChange: function (e) {
+    var target = e.target;
+    var self = this;
+    var name = attr(target, 'data-name');
+    if (!name || name === 'path') {
+      return;
+    }
+    var checked = target.checked;
+    if (name === 'viewOwn') {
+      dataCenter.setOnlyViewOwnData(checked);
+      self.setState({});
+      trigger('filterChanged');
+      return;
+    }
+    if (name === 'treeView') {
+      trigger('switchTreeView');
+      return;
+    }
+    if (name === 'viewAllInNewWindow') {
+      storage.set('viewAllInNewWindow', checked ? '1' : '');
+      return self.setState({});
+    }
+    if (name === 'disabledHNR') {
+      storage.set('disabledHNR', checked ? '' : '1');
+      return self.setState({});
+    }
+    var settings = self.state;
+    var filterTextChanged;
+    var columnsChanged;
+    switch (name) {
+    case 'filter':
+      settings.disabledFilterText = !checked;
+      filterTextChanged = true;
+      break;
+    case 'excludeFilter':
+      settings.disabledExcludeText = !checked;
+      filterTextChanged = true;
+      break;
+    case 'filterText':
+      filterTextChanged = true;
+      settings.filterText = target.value;
+      break;
+    case 'excludeText':
+      filterTextChanged = true;
+      settings.excludeText = target.value;
+      break;
+    case 'networkColumns':
+      columnsChanged = true;
+      break;
+    default:
+      columns.setSelected(name, checked);
+      columnsChanged = true;
+    }
+    if (filterTextChanged) {
+      dataCenter.setFilterText(settings);
+      trigger('filterChanged');
+    } else if (columnsChanged) {
+      trigger('onColumnsChanged');
+    }
+    self.setState(settings);
+  },
+  showViewAllSettings: function(e) {
+    preventBlur(e);
+    if (!isViewInNewWin()) {
+      return;
+    }
+    var self = this;
+    self.refs.prompt.show(function(url) {
+      if (url && !util.isOpenUrl(url)) {
+        message.error('Please enter a valid URL' + URL_DEMO);
+        return false;
+      }
+      storage.set('openWithUrl', url);
+      self.setState({ openUrl: url });
+    }, self.state.openUrl);
+  },
+  onFilterKeyDown: function (e) {
+    if (util.isCtrl(e) && e.keyCode == 88) {
+      e.stopPropagation();
+    }
+    util.handleTab(e);
+  },
+  onRowsChange: function (e) {
+    NetworkModal.setMaxRows(e.target.value);
+    this.setState({});
+  },
+  showDialog: function () {
+    var self = this;
+    var settings = self.getNetworkSettings();
+    self.refs.dialog.show();
+    self.setState(settings);
+  },
+  hideDialog: function () {
+    this.refs.dialog.hide();
+  },
+  editCustomCol: function (e) {
+    preventBlur(e);
+    var self = this;
+    self.refs.editCol.show();
+    var name = attr(e.target, 'data-name');
+    var lname = name.toLowerCase();
+    self.setState(
+      {
+        name: name,
+        value: dataCenter[lname],
+        key: dataCenter[lname + 'Key'] || '',
+        nameChanged: false
+      },
+      function () {
+        setTimeout(function () {
+          util.focus(self.refs.newColumnName);
+        }, 360);
+      }
+    );
+  },
+  onNameChange: function (e) {
+    this.setState({
+      value: e.target.value.trim(),
+      nameChanged: true
+    });
+  },
+  onKeyChange: function(e) {
+    this.setState({
+      key: util.removeSpaces(e.target.value),
+      nameChanged: true
+    });
+  },
+  setCustomColumn: function(name, key, value) {
+    var self = this;
+    dataCenter.setCustomColumn(
+      {
+        name: name,
+        value: value,
+        key: key
+      },
+      function (data, xhr) {
+        if (!data) {
+          util.showSysErr(xhr);
+          return;
+        }
+        self.refs.editCol.hide();
+        var lname = name.toLowerCase();
+        dataCenter[lname] = value || name;
+        dataCenter[lname + 'Key'] = key;
+        self.setState({});
+        trigger('onColumnTitleChange');
+      }
+    );
+  },
+  changeName: function () {
+    var state = this.state;
+    this.setCustomColumn(state.name, state.key, state.value);
+  },
+  setSettings: function(settings) {
+    if (!settings) {
+      return;
+    }
+    var self = this;
+    var state = self.state;
+    var filterTextChanged;
+    var filterChanged;
+    var columnsChanged;
+    var viewOwn = settings.viewOwn;
+    if (isBool(viewOwn) && dataCenter.isOnlyViewOwnData() !== viewOwn) {
+      dataCenter.setOnlyViewOwnData(viewOwn);
+      filterChanged = true;
+    }
+    var treeView = settings.treeView;
+    if (isBool(treeView) && treeView !== (storage.get('isTreeView') === '1')) {
+      trigger('switchTreeView');
+    }
+
+    var viewInWin = settings.viewAllInWindow;
+    if (isBool(viewInWin) && viewInWin !== isViewInNewWin()) {
+      storage.set('viewAllInNewWindow', viewInWin ? '1' : '');
+    }
+
+    var disabledHNR = settings.disabledHNR;
+    if (isBool(disabledHNR) && disabledHNR !== (storage.get('disabledHNR') === '1')) {
+      storage.set('disabledHNR', disabledHNR ? '1' : '');
+    }
+
+    var checkChanged = function(name, fn) {
+      var result = settings[name];
+      fn = fn || isBool;
+      if (fn(result) && result !== (fn ? state[name] : !!state[name])) {
+        state[name] = result;
+        filterTextChanged = true;
+      }
+    };
+    checkChanged('disabledFilterText');
+    checkChanged('disabledExcludeText');
+    checkChanged('excludeText', isStr);
+    checkChanged('filterText', isStr);
+
+    var list = settings.columns;
+    if (util.isArr(list)) {
+      state.columns.forEach(function(col) {
+        var selected = list.indexOf(col.name) !== -1;
+        if (col.selected !== selected) {
+          columnsChanged = true;
+          columns.setSelected(col.name, selected);
+        }
+      });
+    }
+    if (settings.maxRows > 0) {
+      NetworkModal.setMaxRows(settings.maxRows);
+    }
+
+    if (filterTextChanged || filterChanged) {
+      if (filterTextChanged) {
+        dataCenter.setFilterText(state);
+      }
+      trigger('filterChanged');
+    } else if (columnsChanged) {
+      trigger('onColumnsChanged');
+    }
+    self.setState({});
+
+    ['Custom1', 'Custom2'].forEach(function(name) {
+      var lname = name.toLowerCase();
+      var keyName = lname + 'Key';
+      var value = settings[lname];
+      var key = settings[keyName] || '';
+      if (isStr(value) && isStr(key)) {
+        value = value.trim();
+        key = key.trim();
+        if (value && (dataCenter[lname] !== value || (dataCenter[keyName] || '') !== key)) {
+          self.setCustomColumn(name, key, value);
+        }
+      }
+    });
+  },
+  import: function(e) {
+    trigger('showImportDialog', 'networkSettings');
+  },
+  getSettings: function() {
+    var state = this.state;
+    var columns = [];
+    state.columns.forEach(function(col) {
+      if (col.selected) {
+        columns.push(col.name);
+      }
+    });
+    return {
+      type: 'setNetworkSettings',
+      disabledExcludeText: state.disabledExcludeText,
+      excludeText: state.excludeText,
+      disabledFilterText: state.disabledFilterText,
+      filterText:  state.filterText,
+      columns: columns,
+      custom1: dataCenter.custom1 || 'Custom1',
+      custom1Key: dataCenter.custom1Key,
+      custom2: dataCenter.custom2 || 'Custom2',
+      custom2Key: dataCenter.custom2Key,
+      maxRows: NetworkModal.getMaxRows(),
+      viewOwn: dataCenter.isOnlyViewOwnData(),
+      viewAllInWindow: isViewInNewWin(),
+      treeView: storage.get('isTreeView') === '1',
+      disabledHNR: storage.get('disabledHNR') === '1'
+    };
+  },
+  export: function() {
+    trigger('showExportDialog', ['networkSettings', this.getSettings()]);
+  },
+  onUrlType: function(e) {
+    var urlType = e.target.value;
+    storage.set('urlType', urlType);
+    this.setState({ urlType: urlType });
+  },
+  render: function () {
+    var self = this;
+    var state = self.state;
+    var columnList = state.columns;
+    var isTreeView = storage.get('isTreeView') === '1';
+    var viewAllInNewWindow = isViewInNewWin();
+    var disabledExcludeText = state.disabledExcludeText;
+    var disabledFilterText = state.disabledFilterText;
+    var onNetworkSettingsChange = self.onNetworkSettingsChange;
+
+    return (
+      <Dialog ref="dialog" wstyle="w-ns-dialog">
+        <div onChange={onNetworkSettingsChange} className="modal-body">
+          <CloseBtn />
+          <fieldset className="w-ns-filter">
+            <legend>
+              <label>
+                <input
+                  checked={!disabledExcludeText}
+                  data-name="excludeFilter"
+                  type="checkbox"
+                  className="w-vm"
+                />
+                <span className="w-vm">Exclude Filter</span>
+              </label>
+              <HelpIcon docsUrl="gui/network.html#settings" />
+            </legend>
+            <textarea
+              disabled={disabledExcludeText}
+              onKeyDown={self.onFilterKeyDown}
+              value={state.excludeText}
+              data-name="excludeText"
+              placeholder="Type filter text"
+              style={getFilteredBg(!disabledExcludeText && notEmpty(state.excludeText))}
+              maxLength={dataCenter.MAX_EXCLUDE_LEN}
+            />
+          </fieldset>
+          <fieldset className="w-ns-filter">
+            <legend>
+              <label>
+                <input
+                  checked={!disabledFilterText}
+                  data-name="filter"
+                  type="checkbox"
+                  className="w-vm"
+                />
+                <span className="w-vm">Include Filter</span>
+              </label>
+              <HelpIcon docsUrl="gui/network.html#settings" />
+            </legend>
+            <textarea
+              disabled={disabledFilterText}
+              onKeyDown={self.onFilterKeyDown}
+              value={state.filterText}
+              data-name="filterText"
+              placeholder="Type filter text"
+              style={getFilteredBg(!disabledFilterText && notEmpty(state.filterText))}
+              maxLength={dataCenter.MAX_INCLUDE_LEN}
+            />
+          </fieldset>
+          <fieldset className="w-ns-cols">
+            <legend>
+              <label>Network Columns</label>
+              <label onClick={self.resetColumns} className="btn btn-default">
+                Reset
+              </label>
+            </legend>
+            {columnList.map(function (col) {
+              if (col.isPlugin) {
+                return;
+              }
+              var name = col.name;
+              var canEdit1 = name === 'custom1';
+              var canEdit = canEdit1 || name === 'custom2';
+              var title;
+              if (canEdit) {
+                title = canEdit1 ? dataCenter.custom1 : dataCenter.custom2;
+              } else {
+                title = col.title;
+              }
+              return (
+                <label
+                  {...state.dragger}
+                  data-name={name}
+                  draggable={true}
+                  key={name}
+                >
+                  <input
+                    disabled={col.locked}
+                    checked={!!col.selected || !!col.locked}
+                    data-name={name}
+                    type="checkbox"
+                  />
+                  {canEdit ? (
+                    <span title={title} className="w-network-custom-col">
+                      {title}
+                    </span>
+                  ) : (
+                    title
+                  )}
+                  {
+                    name === 'path' ?
+                    <select
+                      className="w-query-select"
+                      value={state.urlType || ''}
+                      onChange={self.onUrlType}
+                    >
+                      <option value="">+Query</option>
+                      <option value="-">-Query</option>
+                    </select> : null
+                  }
+                  {canEdit ? (
+                    <Icon
+                      name="edit"
+                      onClick={self.editCustomCol}
+                      data-name={col.title}
+                    />
+                  ) : null}
+                </label>
+              );
+            })}
+          </fieldset>
+
+          <label className="w-ns-own">
+            Row Limit:
+            <Select value={NetworkModal.getMaxRows()} onChange={self.onRowsChange} options={ROW_LIMIT_OPTIONS} />
+          </label>
+          <label className="w-ns-own">
+            <input
+              checked={dataCenter.isOnlyViewOwnData()}
+              data-name="viewOwn"
+              type="checkbox"
+            />
+            Show only network requests from your computer (IP: {dataCenter.clientIp})
+          </label>
+          <label className="w-ns-own">
+            <input checked={viewAllInNewWindow} data-name="viewAllInNewWindow" type="checkbox" />
+            'ViewAll' in new window
+            <Icon onClick={self.showViewAllSettings} name="cog" title="Custom URL opening"
+              className={'ml-10' + (viewAllInNewWindow ? (state.openUrl ? ' w-enabled' : '') + ' w-help-icon' : ' w-not-allowed')} />
+          </label>
+          <label className="w-ns-own" title={util.CMD + 'B'}>
+            <input checked={isTreeView} data-name="treeView" type="checkbox" />
+            <Icon name="tree-conifer" />
+            Show Tree View
+          </label>
+          {isTreeView ? (
+            <label style={{marginLeft: 20}} className="w-ns-own">
+              <input
+                checked={storage.get('disabledHNR') !== '1'}
+                data-name="disabledHNR"
+                type="checkbox"
+              />
+              Highlight new requests
+            </label>
+          ) : null}
+        </div>
+        <ModalFooter>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={self.import}
+          >
+            Import
+          </button>
+          <button
+            type="button"
+            className="btn btn-info"
+            onClick={self.export}
+          >
+            Export
+          </button>
+        </ModalFooter>
+        <Dialog ref="editCol" wstyle="w-ns-edit">
+          <div onChange={onNetworkSettingsChange} className="modal-body">
+            <CloseBtn />
+            <label>
+              <span>Column Name:</span>
+              <Input
+                onChange={self.onNameChange}
+                ref="newColumnName"
+                value={state.value}
+                className="form-control"
+                maxLength="16"
+                placeholder="Enter custom column name"
+              />
+            </label>
+            <label>
+            <span>Data Key:</span>
+              <Input
+                onChange={self.onKeyChange}
+                value={state.key}
+                className="form-control"
+                maxLength="72"
+                placeholder={DATA_KEY_TIPS}
+              />
+            </label>
+          </div>
+          <ModalFooter>
+            <button
+              disabled={!state.nameChanged}
+              onClick={self.changeName}
+              type="button"
+              className="btn btn-primary"
+            >
+              Confirm
+            </button>
+          </ModalFooter>
+        </Dialog>
+        <Prompt ref="prompt" title="Custom URL Opening" placeholder={'Enter URL' + URL_DEMO} allowEmpty />
+      </Dialog>
+    );
+  }
+});
+
+module.exports = Settings;

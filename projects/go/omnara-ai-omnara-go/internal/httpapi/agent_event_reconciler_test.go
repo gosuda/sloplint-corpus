@@ -1,0 +1,254 @@
+package httpapi
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/benbjohnson/clock"
+	"github.com/google/uuid"
+	"github.com/omnara-ai/omnara/internal/storage/executionstore"
+	"github.com/stretchr/testify/require"
+)
+
+type recordingAgentEventFrontierReader struct {
+	mu        sync.Mutex
+	frontiers map[uuid.UUID]int64
+	calls     [][]uuid.UUID
+	started   chan struct{}
+	release   chan struct{}
+	startOnce sync.Once
+}
+
+type tickerReadyClock struct {
+	clock.Clock
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (c *tickerReadyClock) Ticker(interval time.Duration) *clock.Ticker {
+	ticker := c.Clock.Ticker(interval)
+	c.once.Do(func() { close(c.ready) })
+	return ticker
+}
+
+func (r *recordingAgentEventFrontierReader) ListAgentEventFrontiers(
+	ctx context.Context,
+	agentIDs []uuid.UUID,
+) ([]executionstore.AgentEventFrontier, error) {
+	r.mu.Lock()
+	r.calls = append(r.calls, append([]uuid.UUID(nil), agentIDs...))
+	frontiers := make(map[uuid.UUID]int64, len(r.frontiers))
+	for agentID, sequence := range r.frontiers {
+		frontiers[agentID] = sequence
+	}
+	r.mu.Unlock()
+	if r.started != nil {
+		r.startOnce.Do(func() { close(r.started) })
+	}
+	if r.release != nil {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-r.release:
+		}
+	}
+	result := make([]executionstore.AgentEventFrontier, 0, len(agentIDs))
+	for _, agentID := range agentIDs {
+		if sequence, ok := frontiers[agentID]; ok {
+			result = append(result, executionstore.AgentEventFrontier{AgentID: agentID, EventSequence: sequence})
+		}
+	}
+	return result, nil
+}
+
+func (r *recordingAgentEventFrontierReader) setFrontier(
+	agentID uuid.UUID,
+	sequence int64,
+) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.frontiers[agentID] = sequence
+}
+
+func (r *recordingAgentEventFrontierReader) recordedCalls() [][]uuid.UUID {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	calls := make([][]uuid.UUID, len(r.calls))
+	for index, call := range r.calls {
+		calls[index] = append([]uuid.UUID(nil), call...)
+	}
+	return calls
+}
+
+func TestAgentEventStreamReconcilerBatchesAgentsAndSignalsLaggingStreams(t *testing.T) {
+	agentA := uuid.New()
+	agentB := uuid.New()
+	agentC := uuid.New()
+	reader := &recordingAgentEventFrontierReader{frontiers: map[uuid.UUID]int64{agentA: 5, agentB: 2, agentC: 0}}
+	reconciler := newAgentEventStreamReconciler(discardLogger(), reader, clock.NewMock(), time.Hour, 2)
+	t.Cleanup(reconciler.close)
+
+	laggingA := make(chan struct{}, 1)
+	currentA := make(chan struct{}, 1)
+	laggingB := make(chan struct{}, 1)
+	currentC := make(chan struct{}, 1)
+	registrationA, ok := reconciler.register(agentA, 4, laggingA)
+	require.True(t, ok, "register lagging agent A stream")
+	defer registrationA.unregister()
+	registrationA2, ok := reconciler.register(agentA, 5, currentA)
+	require.True(t, ok, "register current agent A stream")
+	defer registrationA2.unregister()
+	registrationB, ok := reconciler.register(agentB, 1, laggingB)
+	require.True(t, ok, "register lagging agent B stream")
+	defer registrationB.unregister()
+	registrationC, ok := reconciler.register(agentC, 0, currentC)
+	require.True(t, ok, "register current agent C stream")
+	defer registrationC.unregister()
+
+	require.NoError(t, reconciler.reconcile(context.Background()), "reconcile streams")
+	assertSignal(t, laggingA, true)
+	assertSignal(t, currentA, false)
+	assertSignal(t, laggingB, true)
+	assertSignal(t, currentC, false)
+
+	calls := reader.recordedCalls()
+	require.Equal(t, 2, len(calls), "frontier query calls")
+	seen := make(map[uuid.UUID]int)
+	for _, call := range calls {
+		require.LessOrEqual(t, len(call), 2, "frontier query batch size")
+		for _, agentID := range call {
+			seen[agentID]++
+		}
+	}
+	for _, agentID := range []uuid.UUID{agentA, agentB, agentC} {
+		require.Equal(t, 1, seen[agentID], "agent %s", agentID)
+	}
+
+	registrationA.advance(5)
+	registrationA.advance(3)
+	require.NoError(t, reconciler.reconcile(context.Background()), "reconcile advanced stream")
+	assertSignal(t, laggingA, false)
+}
+
+func TestAgentEventStreamReconcilerUsesCursorAfterFrontierRead(t *testing.T) {
+	agentID := uuid.New()
+	reader := &recordingAgentEventFrontierReader{
+		frontiers: map[uuid.UUID]int64{agentID: 5},
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	reconciler := newAgentEventStreamReconciler(discardLogger(), reader, clock.NewMock(), time.Hour,
+		defaultAgentEventReconciliationBatchSize)
+	t.Cleanup(reconciler.close)
+	notify := make(chan struct{}, 1)
+	registration, ok := reconciler.register(agentID, 1, notify)
+	require.True(t, ok, "register stream")
+	defer registration.unregister()
+
+	reconciled := make(chan error, 1)
+	go func() { reconciled <- reconciler.reconcile(context.Background()) }()
+	<-reader.started
+	registration.advance(5)
+	close(reader.release)
+	require.NoError(t, <-reconciled, "reconcile streams")
+	assertSignal(t, notify, false)
+
+	reader.setFrontier(agentID, 6)
+	require.NoError(t, reconciler.reconcile(context.Background()), "reconcile newer frontier")
+	assertSignal(t, notify, true)
+
+	registration.unregister()
+	reader.mu.Lock()
+	reader.calls = nil
+	reader.mu.Unlock()
+	require.NoError(t, reconciler.reconcile(context.Background()), "reconcile after unregister")
+	require.Len(t, reader.recordedCalls(), 0, "frontier queries after unregister")
+
+	reconciler.close()
+	_, ok = reconciler.register(agentID, 0, notify)
+	require.False(t, ok, "registered stream after reconciler close")
+}
+
+func TestAgentEventStreamReconcilerRunsOnItsProcessTicker(t *testing.T) {
+	agentID := uuid.New()
+	reader := &recordingAgentEventFrontierReader{frontiers: map[uuid.UUID]int64{agentID: 2}}
+	timer := clock.NewMock()
+	readyTimer := &tickerReadyClock{Clock: timer, ready: make(chan struct{})}
+	reconciler := newAgentEventStreamReconciler(discardLogger(), reader, readyTimer, time.Second,
+		defaultAgentEventReconciliationBatchSize)
+	t.Cleanup(reconciler.close)
+	notify := make(chan struct{}, 1)
+	registration, ok := reconciler.register(agentID, 1, notify)
+	require.True(t, ok, "register stream")
+	defer registration.unregister()
+
+	<-readyTimer.ready
+	timer.Add(time.Second)
+	select {
+	case <-notify:
+		return
+	case <-time.After(time.Second):
+		t.Fatal("process reconciliation ticker did not signal lagging stream")
+	}
+}
+
+func TestAgentEventStreamReconcilerHonorsCallerCancellation(t *testing.T) {
+	agentID := uuid.New()
+	reader := &recordingAgentEventFrontierReader{
+		frontiers: map[uuid.UUID]int64{agentID: 2},
+		release:   make(chan struct{}),
+	}
+	reconciler := newAgentEventStreamReconciler(discardLogger(), reader, clock.NewMock(), time.Hour,
+		defaultAgentEventReconciliationBatchSize)
+	t.Cleanup(reconciler.close)
+	registration, ok := reconciler.register(agentID, 1, make(chan struct{}, 1))
+	require.True(t, ok, "register stream")
+	defer registration.unregister()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, reconciler.reconcile(ctx), context.DeadlineExceeded, "blocked reconciliation error")
+}
+
+func TestAgentEventStreamReconcilerCloseCancelsBlockedSweep(t *testing.T) {
+	agentID := uuid.New()
+	reader := &recordingAgentEventFrontierReader{
+		frontiers: map[uuid.UUID]int64{agentID: 2},
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	timer := clock.NewMock()
+	readyTimer := &tickerReadyClock{Clock: timer, ready: make(chan struct{})}
+	reconciler := newAgentEventStreamReconciler(discardLogger(), reader, readyTimer, time.Second,
+		defaultAgentEventReconciliationBatchSize)
+	t.Cleanup(reconciler.close)
+	registration, ok := reconciler.register(agentID, 1, make(chan struct{}, 1))
+	require.True(t, ok, "register stream")
+	defer registration.unregister()
+
+	<-readyTimer.ready
+	timer.Add(time.Second)
+	<-reader.started
+	closed := make(chan struct{})
+	go func() {
+		reconciler.close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("reconciler close did not cancel blocked sweep")
+	}
+}
+
+func assertSignal(t *testing.T, signal <-chan struct{}, want bool) {
+	t.Helper()
+	select {
+	case <-signal:
+		require.True(t, want, "received unexpected reconciliation signal")
+	default:
+		require.False(t, want, "missing reconciliation signal")
+	}
+}

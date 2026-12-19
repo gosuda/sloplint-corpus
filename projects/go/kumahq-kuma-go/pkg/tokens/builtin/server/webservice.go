@@ -1,0 +1,169 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+	"time"
+
+	"github.com/emicklei/go-restful/v3"
+
+	mesh_proto "github.com/kumahq/kuma/v3/api/mesh/v1alpha1"
+	"github.com/kumahq/kuma/v3/pkg/core"
+	"github.com/kumahq/kuma/v3/pkg/core/rest/errors"
+	"github.com/kumahq/kuma/v3/pkg/core/user"
+	"github.com/kumahq/kuma/v3/pkg/core/validators"
+	"github.com/kumahq/kuma/v3/pkg/tokens/builtin/access"
+	"github.com/kumahq/kuma/v3/pkg/tokens/builtin/issuer"
+	"github.com/kumahq/kuma/v3/pkg/tokens/builtin/server/types"
+	"github.com/kumahq/kuma/v3/pkg/tokens/builtin/zone"
+	zone_access "github.com/kumahq/kuma/v3/pkg/tokens/builtin/zone/access"
+)
+
+var log = core.Log.WithName("token-ws")
+
+type tokenWebService struct {
+	basePath   string
+	issuer     issuer.DataplaneTokenIssuer
+	zoneIssuer zone.TokenIssuer
+	dpAccess   access.DataplaneTokenAccess
+	zoneAccess zone_access.ZoneTokenAccess
+}
+
+func NewWebservice(
+	basePath string,
+	issuer issuer.DataplaneTokenIssuer,
+	zoneIssuer zone.TokenIssuer,
+	dpAccess access.DataplaneTokenAccess,
+	zoneAccess zone_access.ZoneTokenAccess,
+) *restful.WebService {
+	ws := tokenWebService{
+		basePath:   basePath,
+		issuer:     issuer,
+		zoneIssuer: zoneIssuer,
+		dpAccess:   dpAccess,
+		zoneAccess: zoneAccess,
+	}
+	return ws.createWs()
+}
+
+func (d *tokenWebService) createWs() *restful.WebService {
+	ws := new(restful.WebService).
+		Consumes(restful.MIME_JSON).
+		Produces(restful.MIME_JSON).
+		Path(d.basePath)
+	ws.
+		Route(ws.POST("/dataplane").To(d.handleIdentityRequest)).
+		Route(ws.POST("/zone").To(d.handleZoneIdentityRequest))
+	return ws
+}
+
+func (d *tokenWebService) handleIdentityRequest(request *restful.Request, response *restful.Response) {
+	idReq := types.DataplaneTokenRequest{}
+	if err := request.ReadEntity(&idReq); err != nil {
+		log.Info("Could not read a request", "reason", err.Error())
+		response.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	verr := validators.ValidationError{}
+
+	if idReq.Mesh == "" {
+		verr.AddViolation("mesh", "cannot be empty")
+	}
+
+	validForErr, validFor := validateValidFor(idReq.ValidFor)
+	verr.Add(validForErr)
+
+	if idReq.Type != "" && mesh_proto.ProxyType(idReq.Type) != mesh_proto.DataplaneProxyType {
+		verr.AddViolation("type", fmt.Sprintf("%s is not a valid proxy type", idReq.Type))
+	}
+
+	if verr.HasViolations() {
+		errors.HandleError(request.Request.Context(), response, verr.OrNil(), "Invalid request")
+		return
+	}
+
+	id := issuer.DataplaneIdentity{
+		Mesh:     idReq.Mesh,
+		Name:     idReq.Name,
+		Type:     mesh_proto.ProxyType(idReq.Type),
+		Tags:     mesh_proto.MultiValueTagSetFrom(idReq.Tags),
+		Workload: idReq.Workload,
+	}
+
+	if err := d.dpAccess.ValidateGenerateDataplaneToken(request.Request.Context(), id, user.FromCtx(request.Request.Context())); err != nil {
+		errors.HandleError(request.Request.Context(), response, err, "Could not issue a token")
+		return
+	}
+
+	token, err := d.issuer.Generate(request.Request.Context(), id, validFor)
+	if err != nil {
+		errors.HandleError(request.Request.Context(), response, err, "Could not issue a token")
+		return
+	}
+
+	response.Header().Set("content-type", "text/plain")
+	if _, err := response.Write([]byte(token)); err != nil {
+		log.Error(err, "Could not write a response")
+	}
+}
+
+func validateValidFor(validForRequest string) (validators.ValidationError, time.Duration) {
+	var verr validators.ValidationError
+	var validFor time.Duration
+	if validForRequest == "" {
+		// https://github.com/kumahq/kuma/issues/4001
+		validFor = time.Hour * 24 * 365 * 10 // 10 years. Backwards compatibility. In future releases we should make it required
+	} else {
+		dur, err := time.ParseDuration(validForRequest)
+		if err != nil {
+			verr.AddViolation("validFor", "is invalid: "+err.Error())
+		}
+		validFor = dur
+	}
+	return verr, validFor
+}
+
+func (d *tokenWebService) handleZoneIdentityRequest(request *restful.Request, response *restful.Response) {
+	var idReq types.ZoneTokenRequest
+	if err := request.ReadEntity(&idReq); err != nil {
+		log.Info("Could not read a request", "reason", err.Error())
+		response.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	ctx := request.Request.Context()
+
+	id := zone.Identity{
+		Zone:  idReq.Zone,
+		Scope: idReq.Scope,
+	}
+
+	if err := d.zoneAccess.ValidateGenerateZoneToken(request.Request.Context(), id, user.FromCtx(ctx)); err != nil {
+		errors.HandleError(request.Request.Context(), response, err, "Could not issue a token")
+		return
+	}
+
+	var verr validators.ValidationError
+
+	// Scope is optional and not validated: distributions that issue Zone Tokens
+	// for their own components register their own scopes.
+	validForErr, validFor := validateValidFor(idReq.ValidFor)
+	verr.Add(validForErr)
+
+	if verr.HasViolations() {
+		errors.HandleError(request.Request.Context(), response, verr.OrNil(), "Invalid request")
+		return
+	}
+
+	token, err := d.zoneIssuer.Generate(ctx, id, validFor)
+	if err != nil {
+		errors.HandleError(request.Request.Context(), response, err, "Could not issue a token")
+		return
+	}
+
+	response.Header().Set("content-type", "text/plain")
+	if _, err := response.Write([]byte(token)); err != nil {
+		log.Error(err, "Could not write a response")
+	}
+}
