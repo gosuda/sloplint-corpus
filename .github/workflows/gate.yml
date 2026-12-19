@@ -8,6 +8,7 @@ on:
     paths:
       - '.gitattributes'
       - 'corpus.toml'
+      - 'manifests/**'
       - 'projects/**'
       - 'tools/**'
       - 'budgets.toml'

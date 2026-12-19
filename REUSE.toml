@@ -54,6 +54,12 @@ SPDX-FileCopyrightText = "2026 gosuda"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
+path = "manifests/*.toml"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 gosuda"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
 path = "REUSE.toml"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 gosuda"

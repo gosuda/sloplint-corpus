@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import json
+from pathlib import Path
 import os
 import shutil
 import re
@@ -2341,6 +2342,403 @@ class TestStats(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertIn("copied=1", proc.stdout)
         self.assertIn("files=3", proc.stdout)
+
+
+class TestManifestParts(unittest.TestCase):
+    def _project_table(self, name, lang, tree_hash="sha256:" + "0" * 64):
+        return (
+            f'\n[[project]]\nname = "{name}"\nlanguage = "{lang}"\n'
+            f'url = "https://example.com/{name}"\n'
+            'rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"\n'
+            'spdx = "MIT"\nstorage = "copied"\npaths = ["src/**"]\n'
+            f'tree_hash = "{tree_hash}"\nadded_by = "tester"\n'
+            'added_on = "2026-11-23"\nreason = "synthetic part fixture"\n'
+            'notice_present_upstream = false\n'
+        )
+
+    def _create_synthetic_project_entry(self, root, name, lang, files=None):
+        add_synthetic_project(root, lang=lang, name=name, files=files)
+        manifest = Path(root) / "corpus.toml"
+        text = manifest.read_text(encoding="utf-8")
+        idx = text.rindex("\n[[project]]\n")
+        manifest.write_text(text[:idx], encoding="utf-8")
+        return text[idx:]
+
+    def _write_hashed_part(self, root, relpath, text):
+        full = Path(root) / relpath
+        full.parent.mkdir(parents=True, exist_ok=True)
+        full.write_text(text, encoding="utf-8")
+        return hashlib.sha256(full.read_bytes()).hexdigest()
+
+    def _part_reference(self, relpath, digest):
+        return f'\n[[part]]\npath = "{relpath}"\nsha256 = "{digest}"\n'
+
+    def _write_manifest(self, root, inline="", parts=()):
+        text = 'schema_version = 1\n\n[corpus]\nmode = "public"\n' + inline
+        for relpath, digest in parts:
+            text += self._part_reference(relpath, digest)
+        (Path(root) / "corpus.toml").write_text(text, encoding="utf-8")
+
+    def _assert_rejected(self, root, *argv):
+        proc = run_tool(root, *argv)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        return proc
+
+    def _assert_rejected_without_projects(self, root, *argv):
+        proc = self._assert_rejected(root, *argv)
+        self.assertFalse((Path(root) / "projects").exists(),
+                         "partial corpus was consumed before manifest failure")
+        return proc
+
+    def _assert_manifest_failure(self, root, expected, *argv):
+        proc = self._assert_rejected(root, *argv)
+        self.assertIn(expected, proc.stdout)
+        self.assertNotIn("PASS", proc.stdout)
+        self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+        return proc
+
+    def _assert_path_absent(self, path):
+        self.assertFalse(Path(path).exists(), f"unexpected artifact: {path}")
+
+    def test_inline_and_two_parts_union_order_verify_and_stats(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        inline = self._create_synthetic_project_entry(root, "inline-rust", "rust")
+        first = self._create_synthetic_project_entry(root, "part-python", "python")
+        second = self._create_synthetic_project_entry(
+            root, "part-go", "go",
+            files={"cmd/main.go": "package main\n\nfunc main() {}\n"})
+        d1 = self._write_hashed_part(root, "manifests/one.toml", first)
+        d2 = self._write_hashed_part(root, "manifests/two.toml", second)
+        self._write_manifest(root, inline=inline,
+                             parts=[("manifests/one.toml", d1), ("manifests/two.toml", d2)])
+        proc = run_tool(root, "verify", "--offline")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        data, problems = corpus.load_manifest(root)
+        self.assertEqual(problems, [])
+        self.assertEqual([p["name"] for p in data["project"]],
+                         ["inline-rust", "part-python", "part-go"])
+        proc = run_tool(root, "stats", "--format", "json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        totals = json.loads(proc.stdout)
+        expected_files = {"rust": 3, "python": 3, "go": 1}
+        for lang, file_count in expected_files.items():
+            self.assertEqual(totals[lang]["projects"], 1, totals)
+            self.assertEqual(totals[lang]["copied"], 1, totals)
+            self.assertEqual(totals[lang]["files"], file_count, totals)
+
+    def test_explicit_manifest_resolves_parts_relative_to_manifest(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        entry = self._create_synthetic_project_entry(root, "rel-rust", "rust")
+        alt = Path(root) / "alt"
+        alt.mkdir(exist_ok=True)
+        digest = self._write_hashed_part(root, "alt/manifests/p.toml", entry)
+        manifest = alt / "manifest.toml"
+        manifest.write_text('schema_version = 1\n\n[corpus]\nmode = "public"\n'
+                            + self._part_reference("manifests/p.toml", digest),
+                            encoding="utf-8")
+        proc = run_tool(root, "verify", "--offline", "--manifest", str(manifest))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc = run_tool(root, "stats", "--manifest", str(manifest), "--format", "json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["rust"]["projects"], 1)
+
+    def test_verify_owns_part_projects_and_rejects_unowned(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        entry = self._create_synthetic_project_entry(root, "owned", "rust")
+        digest = self._write_hashed_part(root, "manifests/o.toml", entry)
+        self._write_manifest(root, parts=[("manifests/o.toml", digest)])
+        self.assertEqual(run_tool(root, "verify", "--offline").returncode, 0)
+        (Path(root) / "projects" / "rust" / "extra").mkdir(parents=True)
+        self._assert_rejected(root, "verify", "--offline")
+
+    def test_missing_part_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        self._write_manifest(root, parts=[("manifests/missing.toml", "0" * 64)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_invalid_part_toml_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        digest = self._write_hashed_part(root, "manifests/bad.toml", "not = [valid\n")
+        self._write_manifest(root, parts=[("manifests/bad.toml", digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_hash_altered_part_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        entry = self._create_synthetic_project_entry(root, "altered", "rust")
+        path = Path(root) / "manifests" / "p.toml"
+        digest = self._write_hashed_part(root, "manifests/p.toml", entry)
+        self._write_manifest(root, parts=[("manifests/p.toml", digest)])
+        proc = run_tool(root, "verify", "--offline")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        project_dir = str(Path(root) / "projects" / "rust" / "altered")
+        project_hash = corpus.compute_tree_hash(project_dir)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write("\n")
+        proc = self._assert_manifest_failure(
+            root, f"manifest part manifests/p.toml sha256 mismatch: manifest {digest}",
+            "verify", "--offline")
+        self.assertIn("computed ", proc.stdout)
+        self.assertNotEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+        self.assertEqual(corpus.compute_tree_hash(project_dir), project_hash)
+        self.assertTrue(Path(project_dir).exists())
+        data, problems = corpus.load_manifest(root)
+        self.assertIsNone(data)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("sha256 mismatch", problems[0])
+
+    def test_malformed_part_without_project_tables_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        digest = self._write_hashed_part(root, "manifests/empty.toml", "# no project tables\n")
+        self._write_manifest(root, parts=[("manifests/empty.toml", digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_part_with_non_table_project_entry_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        digest = self._write_hashed_part(root, "manifests/m.toml", 'project = ["not-a-table"]\n')
+        self._write_manifest(root, parts=[("manifests/m.toml", digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_part_cannot_set_policy_or_schema(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        text = 'schema_version = 1\n\n[corpus]\nmode = "private"\n'
+        digest = self._write_hashed_part(root, "manifests/policy.toml", text)
+        self._write_manifest(root, parts=[("manifests/policy.toml", digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_nested_part_reference_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        leaf = self._write_hashed_part(root, "manifests/leaf.toml",
+                                       self._project_table("leaf", "rust"))
+        nested = self._part_reference("manifests/leaf.toml", leaf).lstrip("\n")
+        digest = self._write_hashed_part(root, "manifests/parent.toml",
+                                         self._project_table("parent", "rust") + nested)
+        self._write_manifest(root, parts=[("manifests/parent.toml", digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_duplicate_part_reference_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        digest = self._write_hashed_part(root, "manifests/dup.toml",
+                                         self._project_table("dup", "rust"))
+        self._write_manifest(root, parts=[("manifests/dup.toml", digest),
+                                          ("manifests/dup.toml", digest)])
+        self._assert_rejected_without_projects(root, "stats", "--format", "json")
+
+    def test_duplicate_project_name_across_parts_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        d1 = self._write_hashed_part(root, "manifests/a.toml",
+                                     self._project_table("dupe", "rust"))
+        d2 = self._write_hashed_part(root, "manifests/b.toml",
+                                     self._project_table("dupe", "python"))
+        self._write_manifest(root, parts=[("manifests/a.toml", d1), ("manifests/b.toml", d2)])
+        self._assert_rejected_without_projects(root, "stats", "--format", "json")
+        _, problems = corpus.load_manifest(root)
+        self.assertTrue(problems)
+
+    def test_duplicate_project_name_inline_and_part_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        inline = self._project_table("dupe", "rust")
+        digest = self._write_hashed_part(root, "manifests/a.toml",
+                                         self._project_table("dupe", "python"))
+        self._write_manifest(root, inline=inline, parts=[("manifests/a.toml", digest)])
+        self._assert_rejected_without_projects(root, "stats", "--format", "json")
+
+    def _broken_manifest_root(self, scenario):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        if scenario == "missing":
+            self._write_manifest(root, parts=[("manifests/missing.toml", "0" * 64)])
+            return root, "manifest part not found:"
+        if scenario == "damaged":
+            digest = self._write_hashed_part(root, "manifests/bad.toml", "not = [valid\n")
+            self._write_manifest(root, parts=[("manifests/bad.toml", digest)])
+            return root, "manifest part manifests/bad.toml does not parse:"
+        digest = self._write_hashed_part(root, "manifests/dup.toml",
+                                         self._project_table("dup", "rust"))
+        self._write_manifest(root, parts=[("manifests/dup.toml", digest),
+                                          ("manifests/dup.toml", digest)])
+        return root, "duplicate manifest part path: manifests/dup.toml"
+
+    def test_broken_parts_fail_before_every_cli_consumer(self):
+        consumers = (
+            ("verify", ("verify", "--offline")),
+            ("stats", ("stats", "--format", "json")),
+            ("add", ("add", "--url", "https://example.com/new", "--rev", "a" * 40,
+                     "--lang", "rust", "--spdx", "MIT", "--name", "fresh",
+                     "--paths", "src/**", "--reason", "matrix check")),
+            ("fetch", ("fetch", "--check")),
+            ("seeds", ("seeds", "rust", "--out", "@out")),
+            ("measure", ("measure", "rust", "--out", "@out")),
+        )
+        for scenario in ("missing", "damaged", "duplicate"):
+            for name, argv in consumers:
+                with self.subTest(scenario=scenario, consumer=name):
+                    root, expected = self._broken_manifest_root(scenario)
+                    manifest = Path(root) / "corpus.toml"
+                    before = manifest.read_bytes()
+                    out = Path(root) / f"{name}-out"
+                    argv_run = tuple(str(out) if arg == "@out" else arg for arg in argv)
+                    proc = self._assert_manifest_failure(root, expected, *argv_run)
+                    self.assertEqual(manifest.read_bytes(), before)
+                    self.assertNotIn("git clone", proc.stdout)
+                    self.assertNotIn("sloplint binary not found", proc.stdout)
+                    self._assert_path_absent(Path(root) / ".cache")
+                    self._assert_path_absent(Path(root) / "projects")
+                    if name in ("seeds", "measure"):
+                        self._assert_path_absent(out)
+
+    def test_part_order_follows_manifest_and_internal_dash_slug(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        first = self._create_synthetic_project_entry(root, "first-rust", "rust")
+        second = self._create_synthetic_project_entry(root, "second-python", "python")
+        d1 = self._write_hashed_part(root, "manifests/one.toml", first)
+        d2 = self._write_hashed_part(root, "manifests/two-part.toml", second)
+        for order, expected_names in (
+            ([("manifests/two-part.toml", d2), ("manifests/one.toml", d1)],
+             ["second-python", "first-rust"]),
+            ([("manifests/one.toml", d1), ("manifests/two-part.toml", d2)],
+             ["first-rust", "second-python"]),
+        ):
+            with self.subTest(expected=expected_names):
+                self._write_manifest(root, parts=order)
+                proc = run_tool(root, "verify", "--offline")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                data, problems = corpus.load_manifest(root)
+                self.assertEqual(problems, [])
+                self.assertEqual([p["name"] for p in data["project"]], expected_names)
+                proc = run_tool(root, "stats", "--format", "json")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                totals = json.loads(proc.stdout)
+                self.assertEqual(totals["rust"]["projects"], 1, totals)
+                self.assertEqual(totals["python"]["projects"], 1, totals)
+
+    def test_traversal_part_path_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        digest = self._write_hashed_part(root, "escape.toml",
+                                         self._project_table("escape", "rust"))
+        self._write_manifest(root, parts=[("manifests/../escape.toml", digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_absolute_part_path_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        full = Path(root) / "manifests" / "abs.toml"
+        digest = self._write_hashed_part(root, "manifests/abs.toml",
+                                         self._project_table("abs", "rust"))
+        self._write_manifest(root, parts=[(str(full), digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_nonregular_part_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        (Path(root) / "manifests" / "dir.toml").mkdir(parents=True)
+        self._write_manifest(root, parts=[("manifests/dir.toml", "0" * 64)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_symlink_part_escape_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        outside = tempfile.mkdtemp(prefix="corpus-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        target = Path(outside) / "evil.toml"
+        target.write_text(self._project_table("evil", "rust"), encoding="utf-8")
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()
+        link = Path(root) / "manifests" / "link.toml"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, link)
+        self._write_manifest(root, parts=[("manifests/link.toml", digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_symlink_part_inside_repo_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        digest = self._write_hashed_part(root, "manifests/real.toml",
+                                         self._project_table("real", "rust"))
+        link = Path(root) / "manifests" / "alias.toml"
+        os.symlink(Path(root) / "manifests" / "real.toml", link)
+        self._write_manifest(root, parts=[("manifests/alias.toml", digest)])
+        self._assert_rejected_without_projects(root, "verify", "--offline")
+
+    def test_non_list_part_entry_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        (Path(root) / "corpus.toml").write_text(
+            'schema_version = 1\n\npart = false\n\n[corpus]\nmode = "public"\n',
+            encoding="utf-8")
+        proc = self._assert_rejected(root, "verify", "--offline")
+        self.assertIn("manifest part entries must be a nonempty list", proc.stdout)
+
+    def test_unknown_part_key_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        digest = self._write_hashed_part(root, "manifests/uk.toml",
+                                         self._project_table("uk", "rust"))
+        self._write_manifest(root, parts=[("manifests/uk.toml", digest)])
+        (Path(root) / "corpus.toml").write_text(
+            'schema_version = 1\n\n[corpus]\nmode = "public"\n'
+            + self._part_reference("manifests/uk.toml", digest) + 'bogus = 1\n',
+            encoding="utf-8")
+        proc = self._assert_rejected(root, "verify", "--offline")
+        self.assertIn("must contain only path and sha256", proc.stdout)
+
+    def test_uppercase_part_sha256_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        digest = self._write_hashed_part(root, "manifests/up.toml",
+                                         self._project_table("up", "rust"))
+        (Path(root) / "corpus.toml").write_text(
+            'schema_version = 1\n\n[corpus]\nmode = "public"\n'
+            + self._part_reference("manifests/up.toml", digest.upper()),
+            encoding="utf-8")
+        proc = self._assert_rejected(root, "verify", "--offline")
+        self.assertIn("sha256 must be 64 lowercase hex digits", proc.stdout)
+
+    def test_symlinked_manifests_directory_fails_closed(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        real = Path(root) / "real-parts"
+        real.mkdir()
+        digest = self._write_hashed_part(root, "real-parts/p.toml",
+                                         self._project_table("symdir", "rust"))
+        os.symlink(real, Path(root) / "manifests")
+        (Path(root) / "corpus.toml").write_text(
+            'schema_version = 1\n\n[corpus]\nmode = "public"\n'
+            + self._part_reference("manifests/p.toml", digest),
+            encoding="utf-8")
+        proc = self._assert_rejected(root, "verify", "--offline")
+        self.assertIn("is a symlink", proc.stdout)
+
+    def test_add_rejects_duplicate_name_from_part_without_network(self):
+        root = make_repo()
+        self.addCleanup(shutil.rmtree, root, True)
+        entry = self._create_synthetic_project_entry(root, "taken", "rust")
+        digest = self._write_hashed_part(root, "manifests/p.toml", entry)
+        self._write_manifest(root, parts=[("manifests/p.toml", digest)])
+        proc = run_tool(root, "add", "--url", "https://example.com/other",
+                        "--rev", "a" * 40, "--lang", "rust", "--spdx", "MIT",
+                        "--name", "taken", "--paths", "src/**",
+                        "--reason", "duplicate name check")
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("already exists", proc.stdout)
+        self.assertFalse((Path(root) / ".cache").exists())
 
 
 if __name__ == "__main__":

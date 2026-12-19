@@ -14,6 +14,9 @@ keeps the copies honest.
 - `corpus.toml`: the index. One `[[project]]` entry per project with the
   pinned 40-hex commit, SPDX expression, storage mode, path subset, content
   hash, curator, date, and reason.
+  It may also carry ordered top-level `[[part]]` tables that reference
+  `manifests/<slug>.toml` files holding further `[[project]]` entries; see
+  "Multi-part manifests" below.
 - `budgets.toml`: per-language stabilization gates (parse-error rates,
   wall time, zero panics).
 - `reports/<language>.json`: the last measurement output, regenerated.
@@ -50,6 +53,10 @@ subset, copies only source files with allowlisted extensions, writes
 `UPSTREAM.md`, copies the upstream license, records the content hash, appends
 the entry to `corpus.toml`, and re-runs `verify`. Nothing is committed by the
 tool. Open a pull request afterwards and paste the `verify` report into it.
+`add` appends its `[[project]]` entry inline to the selected manifest
+(the default `corpus.toml`, or the `--manifest` target); part files stay
+unchanged. An entry appended after a `[[part]]` block is still a top-level
+inline project, so it precedes the projects loaded from parts.
 
 `--url` also accepts a `file://` URL or a plain local directory path for
 local fixtures and offline curation. A local path is recorded in the
@@ -74,6 +81,34 @@ Every pull request runs `corpus verify --offline --expect-mode public`. It fails
 
 If the `askalono` binary is missing from `PATH` (or `CORPUS_ASKALONO`), the
 gate fails instead of skipping the license check.
+
+## Multi-part manifests
+
+- `[[part]]` tables carry `path` (a `manifests/<slug>.toml` slug,
+  `[a-z0-9][a-z0-9-]*`) and `sha256` (64 lowercase hex over the literal
+  file bytes).
+- Part paths resolve relative to the selected manifest file, including
+  an explicit `--manifest`.
+- Each part contains only a non-empty array of `[[project]]` tables,
+  with no `[corpus]`, `schema_version`, or nested `[[part]]`.
+- Parts must be regular files, not symlinks, and may not escape the
+  manifest directory.
+- Duplicate part references, duplicate project names
+  (case-sensitive), and nested parts fail closed before any operation.
+- Only the root sets `[corpus] mode`, and the effective index is inline
+  `[[project]]` entries first, then parts in listed order.
+- A manifest without `[[part]]` keeps the original single-file
+  behavior unchanged.
+
+A reader without the tool can join the index by parsing the
+selected manifest with a TOML reader, taking its inline
+`[[project]]` tables first, then for each `[[part]]` in listed
+order resolving `path` against the manifest file's own directory
+(not the working directory), checking the file's literal bytes
+hash to the lowercase-hex `sha256`, and appending that part's
+`[[project]]` tables; a missing file, hash mismatch, symlink,
+escaping path, nested part, or duplicate project name means the
+manifest is invalid.
 
 ## Measuring
 

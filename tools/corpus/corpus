@@ -159,6 +159,66 @@ def find_manifest(root, explicit=None):
     return os.path.join(root, "corpus.toml")
 
 
+MANIFEST_PART_PATH_RE = re.compile(r"manifests/[a-z0-9][a-z0-9-]*\.toml")
+MANIFEST_PART_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _load_manifest_part(base_dir, part, seen_paths):
+    if not isinstance(part, dict):
+        return [], [f"manifest part entry must be a table: {part!r}"]
+    if set(part) != {"path", "sha256"}:
+        return [], [f"manifest part entry must contain only path and sha256: {part!r}"]
+    part_path = part.get("path")
+    if not isinstance(part_path, str) or not MANIFEST_PART_PATH_RE.fullmatch(part_path):
+        return [], [f"manifest part path must match manifests/<slug>.toml: {part_path!r}"]
+    expected = part.get("sha256")
+    if not isinstance(expected, str) or not MANIFEST_PART_SHA256_RE.fullmatch(expected):
+        return [], [f"manifest part {part_path} sha256 must be 64 lowercase hex digits: {expected!r}"]
+    components = part_path.split("/")
+    full_path = os.path.join(base_dir, *components)
+    resolved_path = os.path.abspath(full_path)
+    if resolved_path in seen_paths:
+        return [], [f"duplicate manifest part path: {part_path}"]
+    seen_paths.add(resolved_path)
+    cursor = base_dir
+    for component in components:
+        cursor = os.path.join(cursor, component)
+        if os.path.islink(cursor):
+            return [], [f"manifest part {part_path} is a symlink: {os.path.relpath(cursor, base_dir)}"]
+    if not os.path.lexists(full_path):
+        return [], [f"manifest part not found: {full_path}"]
+    if not os.path.isfile(full_path):
+        return [], [f"manifest part is not a regular file: {full_path}"]
+    try:
+        with open(full_path, "rb") as fh:
+            raw = fh.read()
+    except OSError as exc:
+        return [], [f"cannot read manifest part {full_path}: {exc}"]
+    actual = hashlib.sha256(raw).hexdigest()
+    if actual != expected:
+        return [], [f"manifest part {part_path} sha256 mismatch: manifest {expected}, computed {actual}"]
+    try:
+        part_data = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        return [], [f"manifest part {part_path} does not parse: {exc}"]
+    if set(part_data) != {"project"}:
+        return [], [f"manifest part {part_path} must contain only [[project]] entries; top-level keys: {', '.join(sorted(part_data)) or '<none>'}"]
+    projects = part_data.get("project")
+    if not isinstance(projects, list) or not projects:
+        return [], [f"manifest part {part_path} project entries must be a nonempty list of tables"]
+    for project in projects:
+        if not _is_manifest_project(project):
+            return [], [f"manifest part {part_path} project entries must be tables with a nonempty string name"]
+    return projects, []
+
+
+def _is_manifest_project(project):
+    if not isinstance(project, dict):
+        return False
+    name = project.get("name")
+    return isinstance(name, str) and bool(name)
+
+
 def load_manifest(root, explicit=None):
     path = find_manifest(root, explicit)
     if not os.path.isfile(path):
@@ -168,6 +228,43 @@ def load_manifest(root, explicit=None):
             data = tomllib.load(fh)
     except Exception as exc:
         return None, ["manifest file does not parse: %s: %s" % (path, exc)]
+    if "part" not in data:
+        return data, []
+    parts = data.get("part")
+    if not isinstance(parts, list) or not parts:
+        return None, ["manifest part entries must be a nonempty list of tables"]
+    inline_projects = data.get("project", [])
+    problems = []
+    merged = []
+    if not isinstance(inline_projects, list):
+        problems.append("manifest project entries must be a list")
+    else:
+        for project in inline_projects:
+            if not _is_manifest_project(project):
+                problems.append(f"manifest project entries must be tables with a nonempty string name: {project!r}")
+                continue
+            merged.append(project)
+    base_dir = os.path.dirname(os.path.abspath(path))
+    seen_part_paths = set()
+    for part in parts:
+        part_projects, part_problems = _load_manifest_part(base_dir, part, seen_part_paths)
+        if part_problems:
+            problems.extend(part_problems)
+            continue
+        merged.extend(part_projects)
+    if problems:
+        return None, problems
+    seen_names = set()
+    for project in merged:
+        name = project["name"]
+        if name in seen_names:
+            problems.append(f"duplicate project name: {name}")
+            continue
+        seen_names.add(name)
+    if problems:
+        return None, problems
+    data["project"] = merged
+    del data["part"]
     return data, []
 
 
