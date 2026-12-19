@@ -219,6 +219,18 @@ def _is_manifest_project(project):
     return isinstance(name, str) and bool(name)
 
 
+def _manifest_project_problems(projects):
+    if not isinstance(projects, list):
+        return ["manifest project entries must be a list"]
+    problems = []
+    for project in projects:
+        if not isinstance(project, dict):
+            problems.append(f"manifest project entry must be a table: {project!r}")
+        elif not _is_manifest_project(project):
+            problems.append(f"manifest project entries must be tables with a nonempty string name: {project!r}")
+    return problems
+
+
 def load_manifest(root, explicit=None):
     path = find_manifest(root, explicit)
     if not os.path.isfile(path):
@@ -228,22 +240,13 @@ def load_manifest(root, explicit=None):
             data = tomllib.load(fh)
     except Exception as exc:
         return None, ["manifest file does not parse: %s: %s" % (path, exc)]
+    merged = data.get("project", [])
+    problems = _manifest_project_problems(merged)
     if "part" not in data:
-        return data, []
+        return (None, problems) if problems else (data, [])
     parts = data.get("part")
     if not isinstance(parts, list) or not parts:
         return None, ["manifest part entries must be a nonempty list of tables"]
-    inline_projects = data.get("project", [])
-    problems = []
-    merged = []
-    if not isinstance(inline_projects, list):
-        problems.append("manifest project entries must be a list")
-    else:
-        for project in inline_projects:
-            if not _is_manifest_project(project):
-                problems.append(f"manifest project entries must be tables with a nonempty string name: {project!r}")
-                continue
-            merged.append(project)
     base_dir = os.path.dirname(os.path.abspath(path))
     seen_part_paths = set()
     for part in parts:
@@ -251,7 +254,8 @@ def load_manifest(root, explicit=None):
         if part_problems:
             problems.extend(part_problems)
             continue
-        merged.extend(part_projects)
+        if not problems:
+            merged.extend(part_projects)
     if problems:
         return None, problems
     seen_names = set()

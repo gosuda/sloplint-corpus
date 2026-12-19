@@ -2537,6 +2537,24 @@ class TestManifestParts(unittest.TestCase):
                                           ("manifests/dup.toml", digest)])
         self._assert_rejected_without_projects(root, "stats", "--format", "json")
 
+    def test_project_root_invalidity_reports_duplicate_part(self):
+        for project_toml in ("project = [3]\n", "project = \"projects\"\n"):
+            with self.subTest(project=project_toml.strip()):
+                root = make_repo()
+                self.addCleanup(shutil.rmtree, root, True)
+                digest = self._write_hashed_part(root, "manifests/dup.toml",
+                                                 self._project_table("dup", "rust"))
+                (Path(root) / "corpus.toml").write_text(
+                    'schema_version = 1\n\n' + project_toml + '[corpus]\nmode = "public"\n'
+                    + self._part_reference("manifests/dup.toml", digest)
+                    + self._part_reference("manifests/dup.toml", digest),
+                    encoding="utf-8")
+                proc = self._assert_rejected_without_projects(root, "stats", "--format", "json")
+                diagnostics = proc.stdout + proc.stderr
+                self.assertNotIn("Traceback", diagnostics)
+                self.assertIn("project entr", diagnostics)
+                self.assertIn("duplicate manifest part path", diagnostics)
+
     def test_duplicate_project_name_across_parts_fails_closed(self):
         root = make_repo()
         self.addCleanup(shutil.rmtree, root, True)
@@ -2568,6 +2586,18 @@ class TestManifestParts(unittest.TestCase):
             digest = self._write_hashed_part(root, "manifests/bad.toml", "not = [valid\n")
             self._write_manifest(root, parts=[("manifests/bad.toml", digest)])
             return root, "manifest part manifests/bad.toml does not parse:"
+        root_project_cases = {
+            "non-table-element": ("project = [3, \"x\"]\n", "project entry must be a table"),
+            "container-table": ("project = { name = \"x\" }\n", "project entries must be a list"),
+            "container-string": ("project = \"projects\"\n", "project entries must be a list"),
+            "missing-name": ("[[project]]\nlanguage = \"rust\"\nstorage = \"copied\"\n", "name"),
+            "empty-name": ("[[project]]\nname = \"\"\nlanguage = \"rust\"\nstorage = \"copied\"\n", "name"),
+            "non-string-name": ("[[project]]\nname = 3\nlanguage = \"rust\"\nstorage = \"copied\"\n", "name"),
+        }
+        if scenario in root_project_cases:
+            project_toml, expected = root_project_cases[scenario]
+            (Path(root) / "corpus.toml").write_text('schema_version = 1\n\n' + project_toml + '[corpus]\nmode = "public"\n', encoding="utf-8")
+            return root, expected
         digest = self._write_hashed_part(root, "manifests/dup.toml",
                                          self._project_table("dup", "rust"))
         self._write_manifest(root, parts=[("manifests/dup.toml", digest),
@@ -2585,7 +2615,12 @@ class TestManifestParts(unittest.TestCase):
             ("seeds", ("seeds", "rust", "--out", "@out")),
             ("measure", ("measure", "rust", "--out", "@out")),
         )
-        for scenario in ("missing", "damaged", "duplicate"):
+        scenarios = (
+            "missing", "damaged", "duplicate", "non-table-element",
+            "container-table", "container-string", "missing-name",
+            "empty-name", "non-string-name",
+        )
+        for scenario in scenarios:
             for name, argv in consumers:
                 with self.subTest(scenario=scenario, consumer=name):
                     root, expected = self._broken_manifest_root(scenario)
