@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/prometheus/client_js
+rev: 90830b1cfddc4c1b3ef4be4fae1ad92dac57d963
+retrieved: 2026-12-19
+spdx: Apache-2.0
+subset: eslint.config.mjs, index.js, lib/bucketGenerators.js, lib/cluster.js, lib/counter.js, lib/defaultMetrics.js, lib/exemplar.js, lib/gauge.js, lib/histogram.js, lib/metric.js, lib/metricAggregators.js, lib/metrics/eventLoopLag.js, lib/metrics/eventLoopUtilization.js, lib/metrics/gc.js, lib/metrics/heapSizeAndUsed.js, lib/metrics/heapSpacesSizeAndUsed.js, lib/metrics/helpers/processMetricsHelpers.js, lib/metrics/helpers/safeMemoryUsage.js, lib/metrics/helpers/safeRss.js, lib/metrics/osMemoryHeap.js, lib/metrics/osMemoryHeapLinux.js, lib/metrics/processCpuTotal.js, lib/metrics/processHandles.js, lib/metrics/processMaxFileDescriptors.js, lib/metrics/processOpenFileDescriptors.js, lib/metrics/processRequests.js, lib/metrics/processResources.js, lib/metrics/processStartTime.js, lib/metrics/version.js, lib/pushgateway.js, lib/registry.js, lib/summary.js, lib/timeWindowQuantiles.js, lib/util.js, lib/validation.js, lib/worker.js, test/aggregatorsTest.js, test/browserCompatibilityTest.js, test/bucketGeneratorsTest.js, test/clusterTest.js, test/counterTest.js, test/defaultMetricsTest.js, test/exemplarsTest.js, test/gaugeTest.js, test/histogramTest.js, test/metricTest.js, test/metrics/eventLoopLagTest.js, test/metrics/eventLoopUtilizationTest.js, test/metrics/gcTest.js, test/metrics/heapSizeAndUsedTest.js, test/metrics/heapSpacesSizeAndUsedTest.js, test/metrics/maxFileDescriptorsTest.js, test/metrics/memoryHelpersTest.js, test/metrics/processHandlesTest.js, test/metrics/processOpenFileDescriptorsTest.js, test/metrics/processRequestsTest.js, test/metrics/processResourcesTest.js, test/metrics/processStartTimeTest.js, test/metrics/versionTest.js, test/pushgatewayTest.js, test/pushgatewayWithPathTest.js, test/registerTest.js, test/summaryTest.js, test/timeWindowQuantilesTest.js, test/utilTest.js, test/validationTest.js, test/workerTest.js
+added_by: sloplint-corpus
+reason: prometheus/client_js javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

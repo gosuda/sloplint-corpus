@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/asciinema/asciinema-player
+rev: 6c0e55524453402e7590cc675e8571c87810bdc0
+retrieved: 2026-12-19
+spdx: Apache-2.0
+subset: eslint.config.js, playwright.config.js, rollup.config.mjs, src/buffer.js, src/clock.js, src/colors.js, src/components/ControlBar.js, src/components/ErrorOverlay.js, src/components/HelpOverlay.js, src/components/InfoOverlay.js, src/components/KeystrokesOverlay.js, src/components/LoaderOverlay.js, src/components/Player.js, src/components/Slide.js, src/components/StartOverlay.js, src/components/Terminal.js, src/components/icons/ExpandIcon.js, src/components/icons/KeyboardIcon.js, src/components/icons/PauseIcon.js, src/components/icons/PlayIcon.js, src/components/icons/ShrinkIcon.js, src/components/icons/SpeakerOffIcon.js, src/components/icons/SpeakerOnIcon.js, src/core.js, src/driver/benchmark.js, src/driver/clock.js, src/driver/eventsource.js, src/driver/random.js, src/driver/recording.js, src/driver/recording/full.js, src/driver/recording/segmented.js, src/driver/websocket.js, src/driver/websocket/alis.js, src/driver/websocket/asciicast-v2.js, src/driver/websocket/asciicast-v3.js, src/driver/websocket/raw.js, src/error.js, src/index.js, src/keystrokes.js, src/logging.js, src/opts.js, src/parser/asciicast.js, src/parser/ttyrec.js, src/parser/typescript.js, src/stream.js, src/theme.js, src/timing.js, src/ui.js, src/util.js, src/view.js, src/vt.js, src/worker.js, tests/driver/buffer.spec.js, tests/driver/recording.spec.js, tests/driver/recording/full.spec.js, tests/driver/recording/segmented.spec.js, tests/driver/streaming.spec.js, tests/driver/timing.spec.js, tests/helpers/time.js, tests/parser/asciicast.spec.js, tests/parser/ttyrec.spec.js, tests/parser/typescript.spec.js, tests/player.spec.js, tests/unit/colors.spec.js, tests/unit/keystrokes.spec.js, tests/unit/opts.spec.js, tests/unit/theme.spec.js, tests/unit/util.spec.js, tests/unit/vt.spec.js
+added_by: sloplint-corpus
+reason: asciinema/asciinema-player javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

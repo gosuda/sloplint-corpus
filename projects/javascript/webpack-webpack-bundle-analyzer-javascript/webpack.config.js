@@ -1,0 +1,141 @@
+"use strict";
+
+const path = require("node:path");
+const TerserPlugin = require("terser-webpack-plugin");
+const webpack = require("webpack");
+const BundleAnalyzePlugin = require("./lib/BundleAnalyzerPlugin");
+
+const isDev = (process.env.NODE_ENV || "production") === "development";
+const needAnalyze = process.env.ANALYZE || false;
+
+module.exports = {
+  mode: process.env.NODE_ENV || "production",
+  context: __dirname,
+  entry: isDev
+    ? ["preact/debug", "./client/viewer.jsx"]
+    : "./client/viewer.jsx",
+  output: {
+    path: path.resolve(__dirname, "./public"),
+    filename: "viewer.js",
+    publicPath: "/",
+  },
+  resolve: {
+    alias: {
+      react: "preact/compat",
+      "react-dom/test-utils": "preact/test-utils",
+      "react-dom": "preact/compat",
+    },
+  },
+  devtool: isDev ? "eval" : "source-map",
+  performance: {
+    hints: false,
+  },
+  optimization: {
+    minimize: !isDev,
+    minimizer: [
+      new TerserPlugin({
+        terserOptions: {
+          output: {
+            comments: /copyright/iu,
+          },
+          safari10: true,
+        },
+      }),
+    ],
+  },
+  module: {
+    rules: [
+      {
+        test: /\.jsx?$/u,
+        exclude: /node_modules/u,
+        loader: "babel-loader",
+        options: {
+          babelrc: false,
+          presets: [
+            [
+              "@babel/preset-env",
+              {
+                // Target browsers are specified in .browserslistrc
+                modules: false,
+                useBuiltIns: "usage",
+                corejs: require("./package.json").devDependencies["core-js"],
+                debug: true,
+              },
+            ],
+            [
+              "@babel/preset-react",
+              {
+                runtime: "automatic",
+                importSource: "preact",
+              },
+            ],
+          ],
+          plugins: [
+            ["@babel/plugin-transform-class-properties", { loose: true }],
+            [
+              "@babel/plugin-transform-runtime",
+              {
+                useESModules: true,
+              },
+            ],
+          ],
+        },
+      },
+      {
+        test: /\.css$/u,
+        use: [
+          "style-loader",
+          {
+            loader: "css-loader",
+            options: {
+              modules: {
+                localIdentName: "[name]__[local]",
+              },
+              importLoaders: 1,
+            },
+          },
+          {
+            loader: "postcss-loader",
+            options: {
+              postcssOptions: {
+                plugins: [
+                  require("autoprefixer"),
+                  ...(!isDev ? [require("cssnano")()] : []),
+                ],
+              },
+            },
+          },
+        ],
+      },
+      {
+        test: /\.(png|jpg|gif|svg|eot|ttf|woff|woff2)$/u,
+        type: "asset/inline",
+      },
+    ],
+  },
+  plugins: ((plugins) => {
+    if (needAnalyze) {
+      plugins.push(
+        new BundleAnalyzePlugin({
+          generateStatsFile: true,
+        }),
+      );
+    }
+
+    if (!isDev) {
+      plugins.push(
+        new webpack.DefinePlugin({
+          process: JSON.stringify({
+            env: {
+              NODE_ENV: "production",
+            },
+          }),
+          // Fixes "ModuleConcatenation bailout" for some modules (e.g. Preact and MobX)
+          global: "undefined",
+        }),
+      );
+    }
+
+    return plugins;
+  })([]),
+};

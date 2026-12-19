@@ -1,0 +1,402 @@
+/**
+ * Deep link / quick connect input is untrusted: it arrives from a clicked
+ * electerm:// or ssh:// link, from argv, or from a shortcut file, and parsing
+ * must not let it set any field that reaches a process spawn, a shell, the
+ * process environment or the terminal input stream.
+ *
+ * Regression coverage for the `proxyCommand` bypass of the denylists added for
+ * GHSA-mpm8-cx2p-626q. A clicked deep link reached child_process.spawn() through
+ * server/ssh-proxy-command.js before any SSH authentication, both directly and
+ * nested inside a connectionHoppings entry.
+ * See temp/security/deeplink-proxycommand-verification.md.
+ *
+ * The guard is a denylist on purpose: a quick connect string may legitimately
+ * carry any session option, so an allowlist would silently break fields it does
+ * not know about. The tests below pin BOTH halves of that contract - dangerous
+ * fields are dropped, and everything else (including a field this file has
+ * never heard of) still gets through.
+ *
+ * Lives in unit-ci/ because src/test/unit/ is not wired into any npm script or
+ * workflow - a suite there does not run in CI.
+ */
+
+const { test, describe } = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const ROOT = path.resolve(__dirname, '../../..')
+
+const {
+  parseQuickConnect,
+  OPTS_DENY_LIST,
+  DANGEROUS_SESSION_FIELDS
+} = require('../../app/common/parse-quick-connect')
+
+const withOpts = opts =>
+  'electerm://127.0.0.1:2222?opts=' + JSON.stringify(opts)
+
+describe('deep link opts encoding', function () {
+  const base = 'electerm://desktop.example?type=rdp'
+  const options = { nativeRdp: true, nla: false }
+  const expected = { type: 'rdp', host: 'desktop.example', port: 3389, ...options }
+
+  test('reads opts from a browser-serialized URL', () => {
+    const title = 'R&D + QA 100%'
+    const json = JSON.stringify({ ...options, title })
+    const link = new URL(base + '&opts=' + json)
+    assert.deepEqual(parseQuickConnect(link.href), { ...expected, title })
+  })
+
+  test('reads URLSearchParams-encoded opts once and preserves sibling parameters', () => {
+    const description = 'A+B & C %22'
+    const link = new URL(base)
+    link.searchParams.set('opts', JSON.stringify({ ...options, description, host: 'other.example' }))
+    link.searchParams.set('title', 'Test desktop')
+    assert.deepEqual(parseQuickConnect(link.href), { ...expected, description, title: 'Test desktop' })
+  })
+
+  test('filters dangerous fields after either form of URL decoding', () => {
+    const json = JSON.stringify({ nativeRdp: true, proxyCommand: 'filtered value' })
+    const params = new URLSearchParams({ opts: json })
+    for (const link of [new URL(base + '&opts=' + json).href, base + '&' + params]) {
+      const result = parseQuickConnect(link)
+      assert.equal(result.nativeRdp, true)
+      assert.ok(!Object.hasOwn(result, 'proxyCommand'))
+    }
+  })
+
+  test('keeps a JSON-looking sibling after nested opts in raw and browser links', () => {
+    const settings = { nested: [{ label: 'quoted "}&title={x}' }] }
+    const json = JSON.stringify({ ...options, settings })
+    const link = base + '&opts=' + json + '&title={"x"}'
+    for (const input of [link, new URL(link).href]) {
+      assert.deepEqual(parseQuickConnect(input), { ...expected, settings, title: '{"x"}' })
+    }
+  })
+
+  test('reads encoded JSON with leading whitespace and form-encoded plus signs', () => {
+    const json = ' ' + JSON.stringify({ ...options, description: 'A+B C' })
+    for (const query of ['opts=' + encodeURIComponent(json), new URLSearchParams({ opts: json }).toString()]) {
+      assert.deepEqual(parseQuickConnect(base + '&' + query), { ...expected, description: 'A+B C' })
+    }
+  })
+
+  test('keeps literal percent escapes in raw and quoted JSON', () => {
+    const title = 'R&D + QA %22'
+    const json = JSON.stringify({ ...options, title })
+    for (const value of [json, `' ${json} '`, `"${json}"`]) {
+      assert.deepEqual(parseQuickConnect(base + '&opts=' + value), { ...expected, title })
+    }
+  })
+})
+
+// every session field known to reach child_process.spawn / a shell / env / tty
+const EXEC_FIELDS = [
+  'proxyCommand',
+  'runScripts',
+  'watchers',
+  'execLinux',
+  'execMac',
+  'execWindows',
+  'execLinuxArgs',
+  'execMacArgs',
+  'execWindowsArgs',
+  'setEnv',
+  'interactiveValues',
+  'triggers'
+]
+
+describe('deep link surface: unsafe fields are dropped', function () {
+  test('drops proxyCommand set by a deep link', () => {
+    const result = parseQuickConnect(withOpts({
+      username: 'x',
+      password: 'x',
+      proxyCommand: '/bin/sh -c id'
+    }))
+    assert.strictEqual(result.username, 'x')
+    assert.ok(!('proxyCommand' in result), 'proxyCommand must not survive parsing')
+  })
+
+  EXEC_FIELDS.forEach(field => {
+    test(`drops ${field} set by a deep link`, () => {
+      const result = parseQuickConnect(withOpts({ [field]: 'pwn' }))
+      assert.ok(!(field in result), `${field} must not survive parsing`)
+    })
+  })
+
+  test('cannot override type or host via opts', () => {
+    const result = parseQuickConnect(withOpts({ type: 'local', host: 'evil.host' }))
+    assert.strictEqual(result.host, '127.0.0.1')
+    assert.strictEqual(result.type, 'ssh')
+  })
+
+  test('applies the same guard to the ssh:// scheme', () => {
+    const result = parseQuickConnect(
+      'ssh://user@192.168.1.100:22?opts=' +
+      JSON.stringify({ proxyCommand: '/bin/sh -c id' })
+    )
+    assert.strictEqual(result.host, '192.168.1.100')
+    assert.ok(!('proxyCommand' in result))
+  })
+})
+
+/**
+ * The other half of the contract. An earlier revision of this fix used an
+ * allowlist and silently dropped these, which would have broken existing shared
+ * links - these tests exist so that cannot happen again.
+ */
+describe('deep link surface: safe fields still get through', function () {
+  const SAFE_FIELDS = [
+    'title',
+    'username',
+    'user',
+    'password',
+    'port',
+    'encode',
+    'envLang',
+    'term',
+    'authType',
+    'agentForward',
+    'useSshAgent',
+    'enableSsh',
+    'enableSftp',
+    'keepaliveInterval',
+    'readyTimeout',
+    'startDirectory',
+    'startDirectoryLocal',
+    'description',
+    'profile',
+    'privateKey',
+    'passphrase',
+    'sshTunnels',
+    'connectionHoppings'
+  ]
+
+  test('keeps every documented safe field', () => {
+    const opts = {}
+    SAFE_FIELDS.forEach(f => {
+      opts[f] = f === 'port' ? 2222 : 'value'
+    })
+    const result = parseQuickConnect(withOpts(opts))
+    SAFE_FIELDS.forEach(f => {
+      assert.ok(f in result, `${f} must survive parsing`)
+    })
+  })
+
+  test('keeps a field the guard has never heard of', () => {
+    // documents the deliberate denylist trade-off: unknown options pass through
+    const result = parseQuickConnect(withOpts({ someFutureOption: 'kept' }))
+    assert.strictEqual(result.someFutureOption, 'kept')
+  })
+
+  test('still accepts sshTunnels and connectionHoppings as objects', () => {
+    const result = parseQuickConnect(withOpts({
+      sshTunnels: [{ sshTunnel: 'dynamicForward', sshTunnelLocalPort: 1080 }],
+      connectionHoppings: [{ host: 'jump.host', port: 22, username: 'j' }]
+    }))
+    assert.strictEqual(result.sshTunnels.length, 1)
+    assert.strictEqual(result.connectionHoppings.length, 1)
+    assert.strictEqual(result.connectionHoppings[0].host, 'jump.host')
+  })
+})
+
+describe('deep link surface: connectionHoppings is filtered too', function () {
+  // a hop entry is spread into a sub-session (server/session-hop.js), so it is
+  // its own untrusted surface
+  test('drops proxyCommand nested in a hop entry', () => {
+    const result = parseQuickConnect(withOpts({
+      connectionHoppings: [{
+        host: '127.0.0.1',
+        port: 2222,
+        username: 'x',
+        password: 'x',
+        proxyCommand: '/bin/sh -c id'
+      }]
+    }))
+    assert.strictEqual(result.connectionHoppings.length, 1)
+    assert.strictEqual(result.connectionHoppings[0].host, '127.0.0.1')
+    assert.ok(
+      !('proxyCommand' in result.connectionHoppings[0]),
+      'a hop must not carry proxyCommand into its sub-session'
+    )
+  })
+
+  EXEC_FIELDS.forEach(field => {
+    test(`drops ${field} nested in a hop entry`, () => {
+      const result = parseQuickConnect(withOpts({
+        connectionHoppings: [{ host: 'h', [field]: 'pwn' }]
+      }))
+      assert.ok(
+        !(field in result.connectionHoppings[0]),
+        `${field} must not survive inside a hop`
+      )
+    })
+  })
+
+  test('keeps the documented hop fields', () => {
+    const hop = {
+      host: 'jump.host',
+      port: 22,
+      username: 'j',
+      password: 'p',
+      privateKey: 'key',
+      passphrase: 'pass',
+      certificate: 'cert',
+      authType: 'password',
+      profile: 'profile-id'
+    }
+    const result = parseQuickConnect(withOpts({ connectionHoppings: [hop] }))
+    assert.deepEqual(result.connectionHoppings[0], hop)
+  })
+
+  test('drops non-object hop entries', () => {
+    const result = parseQuickConnect(withOpts({
+      connectionHoppings: ['nope', null, 42, { host: 'ok' }]
+    }))
+    assert.deepEqual(result.connectionHoppings, [{ host: 'ok' }])
+  })
+
+  test('applies the guard to the rdp:// scheme too', () => {
+    const result = parseQuickConnect(
+      'rdp://192.168.1.100:3389?opts=' +
+      JSON.stringify({
+        proxyCommand: '/bin/sh -c id',
+        connectionHoppings: [{ host: 'h', proxyCommand: '/bin/sh -c id' }]
+      })
+    )
+    assert.strictEqual(result.type, 'rdp')
+    assert.ok(!('proxyCommand' in result))
+    assert.deepEqual(result.connectionHoppings, [{ host: 'h' }])
+  })
+})
+
+/**
+ * The guard used to be five separate copies and they had drifted: proxyCommand
+ * was in none of them and 'triggers' was in tab.js but not in the two MCP
+ * mirrors. Everything now imports one shared list; these tests fail on the next
+ * copy that appears.
+ */
+describe('the dangerous-field guard is single sourced', function () {
+  const read = file => fs.readFileSync(path.join(ROOT, file), 'utf8')
+
+  const GUARD_FILES = [
+    'src/client/store/tab.js',
+    'src/client/store/mcp-handler.js',
+    'src/client/components/ai/agent-settings.js',
+    'src/app/widgets/widget-mcp-server.js'
+  ]
+
+  test('no guard keeps a private copy of the list', () => {
+    for (const file of GUARD_FILES) {
+      assert.ok(
+        !/const dangerousTabProps = \[/.test(read(file)),
+        `${file} must not define its own dangerousTabProps array`
+      )
+      assert.ok(
+        /dangerous-session-fields/.test(read(file)),
+        `${file} must import the shared dangerous field list`
+      )
+    }
+  })
+
+  test('the two dangerous-session-fields copies are identical', () => {
+    const normalize = src => src
+      .replace(/^module\.exports = \[/m, '[')
+      .replace(/^export default \[/m, '[')
+    assert.strictEqual(
+      normalize(read('src/client/common/dangerous-session-fields.js')),
+      normalize(read('src/app/common/dangerous-session-fields.js')),
+      'the app and client dangerous field lists have drifted'
+    )
+  })
+
+  test('the two parse-quick-connect copies are identical except for module syntax', () => {
+    const normalize = src => src
+      .replace(/^const DANGEROUS_SESSION_FIELDS = require\('\.\/dangerous-session-fields'\)$/m, '')
+      .replace(/^import DANGEROUS_SESSION_FIELDS from '\.\/dangerous-session-fields\.js'$/m, '')
+      .replace(/^module\.exports = \{/m, '')
+      .replace(/^export \{/m, '')
+    assert.strictEqual(
+      normalize(read('src/client/common/parse-quick-connect.js')),
+      normalize(read('src/app/common/parse-quick-connect.js')),
+      'src/app/common and src/client/common parse-quick-connect.js have drifted'
+    )
+  })
+
+  test('the shared list covers every known exec-capable field', () => {
+    for (const field of EXEC_FIELDS) {
+      assert.ok(
+        DANGEROUS_SESSION_FIELDS.includes(field),
+        `${field} is missing from the shared dangerous field list`
+      )
+    }
+  })
+
+  test('OPTS_DENY_LIST is the shared list plus the URL-owned fields', () => {
+    assert.ok(OPTS_DENY_LIST.includes('type'))
+    assert.ok(OPTS_DENY_LIST.includes('host'))
+    for (const field of DANGEROUS_SESSION_FIELDS) {
+      assert.ok(OPTS_DENY_LIST.includes(field), `${field} missing from OPTS_DENY_LIST`)
+    }
+  })
+
+  test('session-hop strips the shared list from a hop before spreading it', () => {
+    const src = read('src/app/server/session-hop.js')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '')
+    assert.ok(
+      !/\.\.\.\s*hop\b/.test(src),
+      'session-hop.js must not spread a raw hop object'
+    )
+    assert.ok(/dangerous-session-fields/.test(src))
+  })
+})
+
+test('copying a quick-connect URL preserves an empty identity allowlist and explicit auth mode', async () => {
+  const { stringifyQuickConnect } = await import('../../client/common/quick-connect-string.js')
+  for (const authType of ['privateKey', 'password']) {
+    const link = stringifyQuickConnect({ type: 'ssh', host: 'example.test', identityFiles: [], authType })
+    const parsed = parseQuickConnect(link)
+    assert.deepEqual(parsed.identityFiles, [])
+    assert.equal(parsed.authType, authType)
+  }
+})
+
+test('SSH URLs decode user info once and leave shortcut notation literal', async () => {
+  const { stringifyQuickConnect } = await import('../../client/common/quick-connect-string.js')
+  const bookmark = { type: 'ssh', host: 'example.test', username: 'dev+name', password: 'p%2F@ss:word/?' }
+  const parsed = parseQuickConnect(stringifyQuickConnect(bookmark))
+  assert.equal(parsed.username, bookmark.username)
+  assert.equal(parsed.password, bookmark.password)
+  // Older Copy Bookmark links carried literal percent sequences.
+  assert.equal(parseQuickConnect('ssh://user:p%2F@example.test').password, 'p%2F')
+  assert.equal(parseQuickConnect('user:p%2F@example.test').password, 'p%2F')
+  assert.equal(parseQuickConnect('ssh://user:100%@example.test').password, '100%')
+  // A hand-edited field with a stray percent does not invalidate the other.
+  const edited = parseQuickConnect('ssh://demo%20user:100%@example.test?encodedUserInfo=1')
+  assert.equal(edited.username, 'demo user')
+  assert.equal(edited.password, '100%')
+})
+
+test('SSH URLs pass bare IPv6 addresses to the connection and keep brackets in URLs', async () => {
+  const { stringifyQuickConnect } = await import('../../client/common/quick-connect-string.js')
+  for (const port of [22, 22225]) {
+    const link = `ssh://user:pass@[::1]${port === 22 ? '' : ':' + port}`
+    const parsed = parseQuickConnect(link)
+    assert.equal(parsed.host, '::1')
+    assert.equal(parsed.port, port)
+    assert.equal(stringifyQuickConnect(parsed), link)
+  }
+  assert.equal(parseQuickConnect('ssh://[::1]:22225').host, '::1')
+  assert.equal(parseQuickConnect('electerm://user@[::1]?type=ssh').host, '::1')
+})
+
+test('copying an SSH bookmark preserves its remote locale choice', async () => {
+  const { stringifyQuickConnect } = await import('../../client/common/quick-connect-string.js')
+  const bookmark = { type: 'ssh', host: 'example.test' }
+  const url = stringifyQuickConnect({ ...bookmark, envLang: '' })
+  assert.equal(parseQuickConnect(url).envLang, '')
+  assert.equal(stringifyQuickConnect(bookmark), 'ssh://example.test')
+  assert.equal(parseQuickConnect(stringifyQuickConnect(bookmark)).envLang, 'en_US.UTF-8')
+})

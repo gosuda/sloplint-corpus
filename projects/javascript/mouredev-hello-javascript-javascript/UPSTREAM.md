@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/mouredev/hello-javascript
+rev: cd821849becdab7685f37ec934e9450c0fa301e2
+retrieved: 2026-12-19
+spdx: Apache-2.0
+subset: Basic/00-helloworld.js, Basic/01-variables.js, Basic/02-datatypes.js, Basic/03-beginner-exercises.js, Basic/04-operators.js, Basic/05-operators-exercises.js, Basic/06-strings.js, Basic/07-strings-exercises.js, Basic/08-conditionals.js, Basic/09-conditionals-exercises.js, Basic/10-array.js, Basic/11-set.js, Basic/12-map.js, Basic/13-structures-exercises.js, Basic/14-loops.js, Basic/15-loops-exercises.js, Basic/16-functions.js, Basic/17-functions-exercises.js, Basic/18-objects.js, Basic/19-objects-exercises.js, Basic/20-destructuring-spreading.js, Basic/21-destructuring-spreading-exercises.js, Basic/22-classes.js, Basic/23-classes-exercises.js, Basic/24-error-handling.js, Basic/25-error-handling-exercises.js, Basic/26-console-methods.js, Basic/27-console-methods-exercises.js, Basic/28-export-modules.js, Basic/29-import-modules.js, Basic/30-import-external-modules.cjs, Basic/31-modules-exercises.js, Intermediate/00-advanced-functions.js, Intermediate/01-advanced-functions-exercises.js, Intermediate/02-advanced-structures.js, Intermediate/03-advanced-structures-exercises.js, Intermediate/04-advanced-objects.js, Intermediate/05-advanced-classes.js, Intermediate/06-advanced-objects-classes-exercises.js, Intermediate/07-async.js, Intermediate/08-async-exercises.js, Intermediate/09-apis.js, Intermediate/10-apis-exercises.js, Intermediate/11-dom.js, Intermediate/13-dom-example.js, Intermediate/15-tasklist.js, Intermediate/16-dom-exercises.js, Intermediate/17-debugging.js, Intermediate/18-debugging-exercises.js, Intermediate/19-regex.js, Intermediate/20-regex-exercises.js, Intermediate/21-testing.js, Intermediate/22-testing.test.js, Intermediate/23-testing-exercises.js
+added_by: sloplint-corpus
+reason: mouredev/hello-javascript javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,33 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+
+import { describe, test } from 'vitest'
+
+import { oxfmtListDifferent } from './__fixtures__/configs.js'
+import { prettyJS } from './__fixtures__/files.js'
+import { withGitIntegration } from './__utils__/withGitIntegration.js'
+
+describe('lint-staged', () => {
+  test(
+    'supports symlinked git dir',
+    withGitIntegration(async ({ cwd, execGit, expect, gitCommit, readFile, writeFile }) => {
+      // Rename `.git` to `git` and add symbolic link pointing to it
+      await fs.rename(path.resolve(cwd, '.git'), path.resolve(cwd, 'git'))
+      await fs.symlink(path.resolve(cwd, 'git'), path.resolve(cwd, '.git'), 'dir')
+
+      await writeFile('.lintstagedrc.json', JSON.stringify(oxfmtListDifferent))
+
+      // Stage pretty file
+      await writeFile('test file.js', prettyJS)
+      await execGit(['add', 'test file.js'])
+
+      // Run lint-staged with `oxfmt --list-different` and commit pretty file
+      await gitCommit()
+
+      // Nothing is wrong, so a new commit is created
+      expect(await execGit(['rev-list', '--count', 'HEAD'])).toEqual('2')
+      expect(await execGit(['log', '-1', '--pretty=%B'])).toMatch('test')
+      expect(await readFile('test file.js')).toEqual(prettyJS)
+    })
+  )
+})

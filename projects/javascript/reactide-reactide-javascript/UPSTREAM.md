@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/reactide/reactide
+rev: 564d8c3bdd26ddc05424257c5ec497fe7ad60792
+retrieved: 2026-12-19
+spdx: MIT
+subset: importPath.js, lib/copy-directory.js, lib/create-react-app.js, lib/delete-directory.js, lib/file-tree.js, lib/file-tree2.js, lib/item-schema.js, lib/new-project-template/new-project/src/App.js, lib/new-project-template/new-project/src/components/App.js, lib/new-project-template/new-project/src/index.js, lib/new-project-template/new-project/webpack.config.js, lib/projInfo.js, main/closeSim.js, main/constants/paths.js, main/ipcMainListeners.js, main/localShortcuts.js, main/main.js, main/menus/mainMenu.js, main/simulator.js, main/windowSimulator.js, nodeTerminal.js, renderer/actions/index.js, renderer/components/ConsolePane.js, renderer/components/CreateForm.js, renderer/components/CreateMenu.js, renderer/components/DeletePrompt.js, renderer/components/Directory.js, renderer/components/File.js, renderer/components/FileTree.js, renderer/components/InWindowSimulator.js, renderer/components/MockComponentInspector.js, renderer/components/MockComponentTree.js, renderer/components/OutputConsole.js, renderer/components/RefreshComponentTreeButton.js, renderer/components/RefreshFileDirectory.js, renderer/components/RenameForm.js, renderer/components/Tab.js, renderer/components/TabContainer.js, renderer/components/Terminal.js, renderer/components/TextEditor.js, renderer/components/TextEditorPane.js, renderer/index.js, renderer/reducers/editorPane.js, renderer/reducers/index.js, renderer/redux/actions/index.js, renderer/redux/reducers/index.js, renderer/redux/reducers/tabs.js, renderer/redux/store.js, renderer/splash/src/App.js, renderer/splash/src/App.test.js, renderer/splash/src/index.js, renderer/splash/src/serviceWorker.js, renderer/themes/dark.js, renderer/themes/light.js, renderer/workers/eslint.worker.js, test/test.js, webpack.config.js
+added_by: sloplint-corpus
+reason: reactide/reactide javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

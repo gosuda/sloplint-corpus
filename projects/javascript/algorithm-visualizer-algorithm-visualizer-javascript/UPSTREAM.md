@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/algorithm-visualizer/algorithm-visualizer
+rev: 18de2edf6b629e843ee4bcedfa2208d22b253f0f
+retrieved: 2026-12-19
+spdx: MIT
+subset: src/apis/index.js, src/common/config.js, src/common/util.js, src/components/App/index.js, src/components/BaseComponent/index.js, src/components/Button/index.js, src/components/CodeEditor/index.js, src/components/Divider/index.js, src/components/Ellipsis/index.js, src/components/ExpandableListItem/index.js, src/components/FoldableAceEditor/index.js, src/components/Header/index.js, src/components/ListItem/index.js, src/components/Navigator/index.js, src/components/Player/index.js, src/components/ProgressBar/index.js, src/components/ResizableContainer/index.js, src/components/TabContainer/index.js, src/components/ToastContainer/index.js, src/components/VisualizationViewer/index.js, src/components/index.js, src/core/layouts/HorizontalLayout.js, src/core/layouts/Layout.js, src/core/layouts/VerticalLayout.js, src/core/layouts/index.js, src/core/renderers/Array1DRenderer/index.js, src/core/renderers/Array2DRenderer/index.js, src/core/renderers/ChartRenderer/index.js, src/core/renderers/GraphRenderer/index.js, src/core/renderers/LogRenderer/index.js, src/core/renderers/MarkdownRenderer/index.js, src/core/renderers/Renderer/index.js, src/core/renderers/ScatterRenderer/index.js, src/core/renderers/index.js, src/core/tracers/Array1DTracer.js, src/core/tracers/Array2DTracer.js, src/core/tracers/ChartTracer.js, src/core/tracers/GraphTracer.js, src/core/tracers/LogTracer.js, src/core/tracers/MarkdownTracer.js, src/core/tracers/ScatterTracer.js, src/core/tracers/Tracer.jsx, src/core/tracers/index.js, src/files/index.js, src/files/skeletons/code.js, src/index.js, src/reducers/current.js, src/reducers/directory.js, src/reducers/env.js, src/reducers/index.js, src/reducers/player.js, src/reducers/toast.js
+added_by: sloplint-corpus
+reason: algorithm-visualizer/algorithm-visualizer javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

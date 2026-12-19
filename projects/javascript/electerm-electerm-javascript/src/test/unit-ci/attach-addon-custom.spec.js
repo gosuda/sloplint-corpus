@@ -1,0 +1,937 @@
+const { describe, test } = require('node:test')
+const { setImmediate: nextTurn } = require('node:timers/promises')
+const assert = require('node:assert/strict')
+
+global.window = global.window || { xtermAddons: {} }
+global.window.xtermAddons = global.window.xtermAddons || {}
+global.window.store = { triggerResize () {} }
+// A hidden document makes _enqueueWrite flush synchronously, so a test can
+// hand output to the terminal and read the buffer straight back.
+global.document = global.document || { hidden: true }
+
+const loadModule = () => import('../../client/components/terminal/attach-addon-custom.js')
+
+async function expectTerminal (t, tab = {}, term = { write (data, done) { done?.() } }) {
+  const { default: AttachAddon } = await loadModule()
+  const { StartupQueue } = await import('../../client/components/terminal/startup-queue.js')
+  const sent = []
+  const addon = new AttachAddon(term, { readyState: 1, send: data => sent.push(data) })
+  const queue = new StartupQueue({
+    attachAddon: addon,
+    props: { tab: { type: 'ssh', ...tab }, config: {} }
+  })
+  term.parent = { startupQueue: queue, notifyOnData () {} }
+  await addon._initBase()
+  t.after(() => { queue.dispose(); addon.dispose() })
+  return { queue, addon, sent }
+}
+
+test('ConPTY reports leave idle input alone without clearing a history recall', async t => {
+  const { addon, sent } = await expectTerminal(t)
+  addon._lastInputTime = 42
+  const reports = [
+    '\x1b[?1;2c', '\x1b[O', '\x1b[1;1R', '\x1b[I', '\x1b[?2;25R',
+    '\x1b[?2004;1$y', '\x1b]11;rgb:20/11/1b\x1b\\', '\x1bP1$r0m\x1b\\'
+  ]
+  for (const report of reports) addon.sendToServer(report)
+  assert.deepEqual(sent, reports)
+  assert.equal(addon._lastInputTime, 42)
+  assert.equal(addon._pendingInputUnknown, false)
+  addon.sendToServer('\x1b[A')
+  addon.sendToServer('\x1b[2;25R')
+  assert.equal(addon._pendingInputUnknown, true)
+})
+
+test('Expect finds literal text anywhere in a split, colored prompt', async t => {
+  const { queue, addon, sent } = await expectTerminal(t)
+  const result = queue.runExpectSteps({ prompt: '[Continue?]', response: 'yes' }, addon, () => {
+    addon.writeToTerminal('\x1b[3')
+    addon.writeToTerminal('6mDevice\t[Con')
+    addon.writeToTerminal('tinue?]\t(yes/no):\x1b[0m ')
+  })
+  assert.equal(await result, true)
+  assert.deepEqual(sent, ['yes\r'])
+})
+
+test('Expect ignores old text and case mismatches and stops when the user types', async t => {
+  const { queue, addon, sent } = await expectTerminal(t)
+  addon.writeToTerminal('Ready?')
+  const result = queue.runExpectSteps({ prompt: 'Ready?', response: 'yes' }, addon)
+  addon.writeToTerminal('\x1b[0m')
+  await Promise.resolve()
+  addon.writeToTerminal('\r\nready?')
+  await Promise.resolve()
+  addon.writeToTerminal('\r\nReady?\x1b[2K')
+  await Promise.resolve()
+  assert.deepEqual(sent, [])
+  addon.sendToServer('x')
+  assert.equal(await result, false)
+  assert.deepEqual(sent, ['x'])
+})
+
+test('Expect rechecks a split control before sending the queued response', async t => {
+  const { queue, addon, sent } = await expectTerminal(t)
+  const step = { prompt: 'Continue?', response: 'yes' }
+  for (const [ending, expected] of [['2K', false], ['0m ', true]]) {
+    const result = queue.runExpectSteps(step, addon, () => addon.writeToTerminal('\r\n\x1b[32mContinue?'))
+    addon.writeToTerminal('\x1b[')
+    await nextTurn()
+    assert.deepEqual(sent, [])
+    addon.writeToTerminal(ending)
+    assert.equal(await result, expected)
+  }
+  assert.deepEqual(sent, ['yes\r'])
+})
+
+test('consecutive SSH Expect steps respond without a timer, even with legacy delays', async t => {
+  const { queue, addon, sent } = await expectTerminal(t, {
+    runScripts: [
+      { type: 'expect', prompt: ']$', response: 'start', delay: 500 },
+      { type: 'expect', prompt: '[Continue?]', response: 'yes', delay: 500 }
+    ]
+  })
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] })
+  queue.runInitScript()
+  addon.sendToServer('\x1b[I')
+  addon.writeToTerminal('\x1b]0;[Continue?]\x07\x1b[?20')
+  addon.writeToTerminal('04h\x1b[32m[user@host ~]$\x1b[0m ')
+  await nextTurn()
+  assert.deepEqual(sent, ['\x1b[I', 'start\r'])
+  addon.writeToTerminal('start\r\n\x1b]633;E;start\x07\x1b]633;C\x07[Cont')
+  addon.writeToTerminal('inue?] ')
+  await nextTurn()
+  assert.deepEqual(sent, ['\x1b[I', 'start\r', 'yes\r'])
+  assert.equal(queue.running, false)
+})
+
+test('Expect ignores hidden payloads, unknown controls and cursor changes', async t => {
+  const { queue, addon, sent } = await expectTerminal(t)
+  queue.runExpectSteps({ prompt: ']$', response: 'start' }, addon)
+  for (const line of [
+    '\x1b]0;]$\x07', '\x1b]633;P;Cwd=/]$\x07', '\x1b]633;E;echo ]$\x07',
+    ']$\x1b[2K', ']$\x1b[1D',
+    '\x1b]99;unknown\x07]$', ']$\x1b]2;unfinished\x1b'
+  ]) {
+    addon.writeToTerminal('\r\n' + line)
+    await nextTurn()
+    assert.deepEqual(sent, [])
+  }
+  addon.writeToTerminal('\\')
+  await nextTurn()
+  assert.deepEqual(sent, ['start\r'])
+})
+
+test('the leading Expect can use a prompt split across startup', async t => {
+  const { queue, addon, sent } = await expectTerminal(t, {
+    runScripts: [{ type: 'expect', prompt: ']$', response: 'start' }]
+  })
+  addon.writeToTerminal('[user@host ~]')
+  queue.runInitScript()
+  addon.writeToTerminal('$ ')
+  await nextTurn()
+  assert.deepEqual(sent, ['start\r'])
+})
+
+test('Expect checks the buffer after xterm parses a screen switch', async t => {
+  const { Terminal } = require('@xterm/headless')
+  const term = new Terminal({ allowProposedApi: true })
+  t.after(() => term.dispose())
+  const { queue, addon, sent } = await expectTerminal(t, {
+    runScripts: [{ type: 'expect', prompt: ']$', response: 'start' }]
+  }, term)
+  const flush = async () => {
+    await new Promise(resolve => addon._drainOutput(resolve))
+    await nextTurn()
+  }
+  queue.runInitScript()
+  addon.writeToTerminal('\x1b[?1049h\r\n[alternate]$ ')
+  await flush()
+  assert.equal(term.buffer.active.type, 'alternate')
+  assert.deepEqual(sent, [])
+  addon.writeToTerminal('\x1b[?1049l\r\n[normal]$ ')
+  await flush()
+  assert.equal(term.buffer.active.type, 'normal')
+  assert.deepEqual(sent, ['start\r'])
+})
+
+test('Expect waits for the newest write when a resize replays older callbacks', async t => {
+  const callbacks = []
+  const { queue, addon, sent } = await expectTerminal(t, {
+    runScripts: [{ type: 'expect', prompt: 'Ready?', response: 'yes' }]
+  }, { write: (data, done) => callbacks.push(done) })
+  queue.runInitScript()
+  addon.writeToTerminal('banner\r\n')
+  addon.writeToTerminal('Ready?')
+  callbacks[0]()
+  callbacks[0]()
+  await nextTurn()
+  assert.deepEqual(sent, [])
+  callbacks[1]()
+  await nextTurn()
+  assert.deepEqual(sent, ['yes\r'])
+})
+
+test('xterm replies to device queries without cancelling Expect', async t => {
+  const { Terminal } = require('@xterm/headless')
+  const term = new Terminal({ allowProposedApi: true })
+  t.after(() => term.dispose())
+  const { queue, addon, sent } = await expectTerminal(t, {
+    runScripts: [{ type: 'expect', prompt: 'Ready?', response: 'yes' }]
+  }, term)
+  term.onData(addon.sendToServer)
+  queue.runInitScript()
+  addon.writeToTerminal('\x1b[>c\x1b[5n\x1b[>q\x1b[>0q\x1bP$qm\x1b\\Ready?\x1b[6n')
+  await new Promise(resolve => addon._drainOutput(resolve))
+  await nextTurn()
+  assert.match(sent[0], /^\u001b\[>\d+;\d+;\d+c$/) // eslint-disable-line no-control-regex
+  assert.equal(sent[1], '\x1b[0n')
+  assert.ok(sent[2].startsWith('\x1bP>|xterm.js('))
+  assert.equal(sent[3], sent[2])
+  assert.deepEqual(sent.slice(4), ['\x1bP1$r0m\x1b\\', '\x1b[1;7R', 'yes\r'])
+  const result = queue.runExpectSteps({ prompt: 'Again?', response: 'yes' }, addon)
+  addon.sendToServer(sent[0] + 'x')
+  assert.equal(await result, false)
+})
+
+test('a modified F3 cancels Expect even though it looks like a cursor report', async t => {
+  const { queue, addon, sent } = await expectTerminal(t)
+  const result = queue.runExpectSteps({ prompt: 'Ready?', response: 'yes' }, addon)
+  addon.sendToServer('\x1b[1;2R')
+  addon.writeToTerminal('Ready?')
+  assert.equal(await result, false)
+  assert.deepEqual(sent, ['\x1b[1;2R'])
+
+  // The key can also arrive before a queued xterm write finishes parsing.
+  const term = addon.term
+  const listeners = {}
+  let parsed
+  term.write = (_, done) => { parsed = done }
+  for (const name of ['onKey', 'onData', 'onBinary']) {
+    term[name] = fn => {
+      listeners[name] = fn
+      return { dispose () {} }
+    }
+  }
+  addon.socket.addEventListener = () => {}
+  addon.socket.removeEventListener = () => {}
+  await addon.activate()
+  const pending = queue.runExpectSteps({ prompt: 'Ready?', response: 'yes' }, addon)
+  addon.writeToTerminal('\r\nReady?')
+  listeners.onKey({ key: '\x1b[1;2R' })
+  listeners.onData('\x1b[1;2R')
+  parsed()
+  assert.equal(await pending, false)
+  assert.deepEqual(sent, ['\x1b[1;2R', '\x1b[1;2R'])
+})
+
+test('the default empty SSH command does not hide or delay a leading Expect', async t => {
+  const { queue, addon, sent } = await expectTerminal(t, {
+    runScripts: [
+      { delay: 500, script: '' },
+      { type: 'expect', prompt: 'Ready?', response: 'yes' }
+    ]
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  addon.writeToTerminal('Ready?')
+  queue.runInitScript()
+  await nextTurn()
+  assert.deepEqual(sent, ['yes\r'])
+})
+
+test('Expect sees the prompt drawn during cd, but never reuses it for the next step', async t => {
+  const { queue, addon, sent } = await expectTerminal(t, {
+    startDirectory: '/tmp',
+    runScripts: [
+      { type: 'expect', prompt: ']$', response: 'first' },
+      { type: 'expect', prompt: ']$', response: 'second' }
+    ]
+  })
+  addon.waitForOutputIdle = async () => true
+  queue.runInitScript()
+  addon.writeToTerminal('cd /tmp\r\n\x1b]633;E;cd /tmp\x07\x1b]633;C\x07\x1b]633;D;0\x07')
+  addon.writeToTerminal('\x1b]633;P;Cwd=/tmp\x07\x1b]633;A\x07[user@host tmp]$ \x1b]633;B\x07')
+  await nextTurn()
+  assert.match(sent[0], /cd .*\/tmp/)
+  assert.deepEqual(sent.slice(1), ['first\r'])
+  addon.writeToTerminal('[user@host tmp]$ ')
+  await nextTurn()
+  assert.deepEqual(sent.slice(1), ['first\r', 'second\r'])
+})
+
+test('Expect sees only the visible prompt after split shell integration confirmation', async t => {
+  const { queue, addon, sent } = await expectTerminal(t, {
+    runScripts: [{ type: 'expect', prompt: ']$', response: 'start' }]
+  })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  queue.term.props.config.showCmdSuggestions = true
+  queue.detectRemoteShell = async () => 'bash'
+  queue.waitForFirstPrompt = async () => true
+  addon.waitForOutputIdle = async () => true
+  addon.writeToTerminal('[user@host ~]$ ')
+  queue.runInitScript()
+  await nextTurn()
+  assert.equal(addon.outputSuppressed, true)
+  addon.writeToTerminal('hidden echo\x1b[2K\x1b]633;P;')
+  addon.writeToTerminal('Cwd=/tmp\x07\x1b]633;A\x07\x1b[?2004h[user@host ~]$ \x1b]633;B\x07')
+  await nextTurn()
+  assert.equal(queue.shellInjected, true)
+  assert.deepEqual(sent.slice(1), ['start\r'])
+})
+
+test('the leading Expect cannot reuse discarded echo or a previous connection', async t => {
+  const { queue, addon, sent } = await expectTerminal(t, {
+    runScripts: [{ type: 'expect', prompt: ']$', response: 'start' }]
+  })
+  addon.startOutputSuppression()
+  addon.writeToTerminal('hidden ]$')
+  addon.stopOutputSuppression(true)
+  queue.runInitScript()
+  await nextTurn()
+  assert.deepEqual(sent, [])
+  addon.writeToTerminal('visible ]$')
+  queue.term.attachAddon = null
+  await nextTurn()
+  assert.deepEqual(sent, [])
+})
+
+describe('terminal output truncation', () => {
+  test('removes cursor operations after safe leading ANSI sequences', async () => {
+    const { stripLeadingCursorOps } = await loadModule()
+    const esc = String.fromCharCode(27)
+    const safePrefix = `${esc}[?25l${esc}[31m${esc}[2J`
+    const input = `${safePrefix}${esc}[50A${esc}8${esc}[uhello`
+
+    assert.equal(stripLeadingCursorOps(input), `${safePrefix}hello`)
+  })
+
+  test('keeps a single oversized chunk within the character cap', async () => {
+    const { truncateTerminalOutput } = await loadModule()
+    const maxChars = 96
+    const input = `old line\n${'x'.repeat(300)}`
+    const result = truncateTerminalOutput(input, maxChars)
+
+    assert.ok(result.output.length <= maxChars)
+    assert.match(result.output, /output truncated/)
+    assert.ok(result.output.endsWith('x'.repeat(20)))
+    assert.ok(result.dropped > 0)
+  })
+
+  test('does not retain a partial multi-byte ESC sequence', async () => {
+    const { truncateTerminalOutput } = await loadModule()
+    const esc = String.fromCharCode(27)
+    const maxChars = 80
+    const input = `${'x'.repeat(200)}${esc}${'('.repeat(100)}Btail`
+    const result = truncateTerminalOutput(input, maxChars)
+
+    assert.ok(result.output.length <= maxChars)
+    assert.match(result.output, /output truncated/)
+    assert.ok(result.output.endsWith('tail'))
+    assert.ok(!result.output.includes('(B'))
+  })
+
+  test('does not retain a partial ANSI string control sequence', async () => {
+    const { truncateTerminalOutput } = await loadModule()
+    const esc = String.fromCharCode(27)
+    const bel = String.fromCharCode(7)
+    const maxChars = 80
+    const input = `${'x'.repeat(200)}${esc}]0;${'y'.repeat(100)}${bel}tail`
+    const result = truncateTerminalOutput(input, maxChars)
+
+    assert.ok(result.output.length <= maxChars)
+    assert.match(result.output, /output truncated/)
+    assert.ok(result.output.endsWith('tail'))
+    assert.ok(!result.output.includes('y'))
+  })
+
+  test('updates the addon buffer to the capped output', async () => {
+    const { default: AttachAddonCustom } = await loadModule()
+    const addon = new AttachAddonCustom({}, {})
+    addon._maxBufferChars = 96
+    addon._writeBuffer = [`old line\n${'z'.repeat(300)}`]
+    addon._bufferChars = addon._writeBuffer[0].length
+
+    addon._dropOldestUntil()
+
+    assert.equal(addon._writeBuffer.length, 1)
+    assert.equal(addon._bufferChars, addon._writeBuffer[0].length)
+    assert.ok(addon._bufferChars <= addon._maxBufferChars)
+    assert.match(addon._writeBuffer[0], /output truncated/)
+  })
+})
+
+const makeAddon = async () => {
+  const { default: AttachAddonCustom } = await loadModule()
+  const written = []
+  const addon = new AttachAddonCustom({ write: (s) => written.push(s) }, {})
+  addon._sendData = () => {}
+  return { addon, written }
+}
+
+test('drain waits for queued writes and exit sends the final coalesced text', async t => {
+  const { default: AttachAddon } = await loadModule()
+  const writes = []
+  const addon = new AttachAddon({ write: (data, done) => writes.push({ data, done }) }, {})
+  const hidden = document.hidden
+  t.after(() => { document.hidden = hidden; addon.dispose() })
+  document.hidden = false
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  addon.writeToTerminal('first')
+  addon.writeToTerminal('second')
+  assert.equal(writes.length, 1)
+  const parsed = t.mock.fn()
+  addon._drainOutput(parsed)
+  assert.equal(writes.map(w => w.data).join(''), 'firstsecond')
+  assert.equal(parsed.mock.callCount(), 0)
+  writes.at(-1).done()
+  assert.equal(parsed.mock.callCount(), 1)
+  addon.writeToTerminal('last')
+  addon.onMsg({ data: '{"action":"session-exit"}' })
+  assert.equal(writes.at(-1).data, 'last')
+  t.mock.timers.tick(100)
+  assert.equal(writes.map(w => w.data).join(''), 'firstsecondlast')
+})
+
+test('a drain inside an OSC title does not highlight its continuation as screen text', async t => {
+  const { Terminal } = require('@xterm/xterm')
+  const { default: AttachAddon } = await loadModule()
+  const { KeywordHighlighterAddon } = await import('../../client/components/terminal/highlight-addon.js')
+  const term = new Terminal()
+  term.loadAddon(new KeywordHighlighterAddon([{ keyword: 'server' }], undefined, true))
+  const addon = new AttachAddon(term, {})
+  t.after(() => { addon.dispose(); term.dispose() })
+  const titles = []
+  term.onTitleChange(title => titles.push(title))
+  addon.writeToTerminal('a'.repeat(32768))
+  addon.writeToTerminal('b'.repeat(32759) + '\r\n\x1b]0;my-')
+  const drained = new Promise(resolve => addon._drainOutput(resolve))
+  addon.writeToTerminal('server\x07ok')
+  await drained
+  await new Promise(resolve => addon._drainOutput(resolve))
+  assert.deepEqual(titles, ['my-server'])
+  const b = term.buffer.active
+  assert.equal(b.getLine(b.baseY + b.cursorY).translateToString(true), 'ok')
+})
+
+test('resizing with a pending drain preserves the acknowledgement and following text', async t => {
+  const { Terminal } = require('@xterm/xterm')
+  const { default: AttachAddon } = await loadModule()
+  const term = new Terminal()
+  const addon = new AttachAddon(term, {})
+  t.after(() => { addon.dispose(); term.dispose() })
+  const parsed = t.mock.fn()
+  addon.writeToTerminal('before')
+  addon._drainOutput(parsed)
+  addon.writeToTerminal('after')
+  term.resize(term.cols + 1, term.rows)
+  assert.equal(parsed.mock.callCount(), 1)
+  assert.equal(term.buffer.active.getLine(0).translateToString(true), 'beforeafter')
+})
+
+test('serial encoding replies separate in-flight bytes from newly encoded output', async () => {
+  const { addon, written } = await makeAddon()
+  addon.decoder = new TextDecoder('gbk')
+  addon.onMsg({ data: Uint8Array.of(0xbe) })
+  addon.onMsg({ data: Uint8Array.of(0xc9) })
+  addon.onMsg({ data: JSON.stringify({ action: 'serial-encoding', encode: 'utf-8' }) })
+  addon.onMsg({ data: Buffer.from('新') })
+  assert.equal(written.join(''), '旧新')
+})
+
+describe('output suppression', () => {
+  test('a second suppression replaces the first instead of overlapping', async () => {
+    const { addon } = await makeAddon()
+    const ended = []
+    // keepalive-style short window, then the long shell-integration one
+    addon.startOutputSuppression(200, () => ended.push('first'), true)
+    addon.startOutputSuppression(1000, () => ended.push('second'), true)
+
+    // the replaced window is released right away, the new one is still armed
+    assert.deepEqual(ended, ['first'])
+
+    await new Promise(resolve => setTimeout(resolve, 400))
+
+    // the stale 200ms timer must NOT have ended the new window early
+    assert.deepEqual(ended, ['first'])
+    assert.equal(addon.outputSuppressed, true)
+
+    addon.stopOutputSuppression(true)
+    assert.deepEqual(ended, ['first', 'second'])
+  })
+
+  test('dispose releases a pending suppression callback', async () => {
+    const { addon } = await makeAddon()
+    let released = false
+    addon.startOutputSuppression(10000, () => {
+      released = true
+    }, true)
+
+    addon.dispose()
+
+    assert.equal(released, true)
+    assert.equal(addon.suppressTimeout, null)
+    assert.equal(addon.outputSuppressed, false)
+  })
+
+  // The startup queue marks the injection successful only when the window
+  // ended because OSC 633 proved the integration is live - a timeout must
+  // stay distinguishable, or a failed injection is never retried.
+  test('the end callback is told when OSC 633 confirmed the window', async () => {
+    const { addon } = await makeAddon()
+    const endings = []
+    addon.startOutputSuppression(10000, confirmed => endings.push(confirmed), true)
+
+    const esc = String.fromCharCode(27)
+    const bel = String.fromCharCode(7)
+    addon.writeToTerminal(`${esc}]633;P;Cwd=/tmp${bel}`)
+
+    assert.deepEqual(endings, [true])
+    assert.equal(addon.outputSuppressed, false)
+  })
+
+  test('a timeout ends the window without confirming', async () => {
+    const { addon } = await makeAddon()
+    const endings = []
+    addon.startOutputSuppression(50, confirmed => endings.push(confirmed), true)
+
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    assert.deepEqual(endings, [false])
+    assert.equal(addon.outputSuppressed, false)
+  })
+
+  // The pty splits output at arbitrary byte boundaries: the prefix, payload
+  // and terminator of an OSC 633 frame can each land in a different chunk.
+  // Every split point of a complete cwd frame must still confirm.
+  test('recognises a cwd frame split at any byte boundary (BEL and ST)', async () => {
+    const esc = String.fromCharCode(27)
+    const bel = String.fromCharCode(7)
+    const frames = [
+      `${esc}]633;P;Cwd=/tmp${bel}`,
+      `${esc}]633;P;Cwd=/tmp${esc}\\`
+    ]
+    for (const frame of frames) {
+      for (let k = 1; k < frame.length; k++) {
+        const { addon, written } = await makeAddon()
+        const endings = []
+        addon.startOutputSuppression(10000, c => endings.push(c), true)
+        addon.writeToTerminal(frame.slice(0, k))
+        assert.equal(addon.outputSuppressed, true, `split ${k}: frame not complete yet`)
+        addon.writeToTerminal(frame.slice(k))
+        assert.deepEqual(endings, [true], `split ${k}: complete frame confirms`)
+        assert.ok(written.join('').includes('633;P;Cwd=/tmp'), `split ${k}: frame reaches the screen`)
+      }
+    }
+  })
+
+  test('recognises a frame split three ways, with echo around it', async () => {
+    const { addon, written } = await makeAddon()
+    const endings = []
+    const esc = String.fromCharCode(27)
+    const bel = String.fromCharCode(7)
+    addon.startOutputSuppression(10000, c => endings.push(c), true)
+    addon.writeToTerminal('echo of the typed script ' + esc + ']6')
+    addon.writeToTerminal('33;P;Cw')
+    addon.writeToTerminal('d=/home/user' + bel + esc + ']633;A' + bel)
+    assert.deepEqual(endings, [true])
+    assert.ok(written.join('').includes('633;P;Cwd=/home/user'))
+    assert.ok(!written.join('').includes('echo of the typed script'), 'the echo stays hidden')
+  })
+
+  test('an unterminated prefix is not a confirmation', async () => {
+    const { addon } = await makeAddon()
+    const endings = []
+    const esc = String.fromCharCode(27)
+    addon.startOutputSuppression(10000, c => endings.push(c), true)
+    addon.writeToTerminal(`${esc}]633;P;Cwd=/tmp`) // no terminator yet
+    assert.deepEqual(endings, [])
+    assert.equal(addon.outputSuppressed, true)
+    // ... and the terminator arriving later completes the carried frame
+    addon.writeToTerminal(String.fromCharCode(7))
+    assert.deepEqual(endings, [true])
+  })
+
+  test('shows a prompt marker immediately and confirms a later split cwd', async () => {
+    const { addon, written } = await makeAddon()
+    const endings = []
+    const esc = String.fromCharCode(27)
+    const bel = String.fromCharCode(7)
+    addon.startOutputSuppression(10000, c => endings.push(c), true)
+    const start = `${esc}]633;A${bel}`
+    const cwd = `${esc}]633;P;Cwd=/home${bel}`
+    addon.writeToTerminal('hidden echo' + start + cwd.slice(0, 3))
+    assert.deepEqual(endings, [])
+    assert.equal(written.join(''), '\r\n' + start + cwd.slice(0, 3))
+    assert.equal(addon.outputSuppressed, false)
+    addon.writeToTerminal(cwd.slice(3))
+    assert.deepEqual(endings, [true])
+    assert.equal(written.join(''), '\r\n' + start + cwd)
+  })
+
+  test('an empty cwd payload does not confirm', async () => {
+    const { addon } = await makeAddon()
+    const endings = []
+    const esc = String.fromCharCode(27)
+    const bel = String.fromCharCode(7)
+    addon.startOutputSuppression(50, c => endings.push(c), true)
+    addon.writeToTerminal(`${esc}]633;P;Cwd=${bel}`)
+    assert.deepEqual(endings, [])
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.deepEqual(endings, [false])
+  })
+
+  test('an interrupted cwd cannot borrow the terminator of a title sequence', async () => {
+    for (const interrupt of ['\x1b]0;', '\x18', '\x1a']) {
+      const { addon } = await makeAddon()
+      const endings = []
+      addon.startOutputSuppression(10000, c => endings.push(c), true)
+      addon.writeToTerminal('\x1b]633;P;Cwd=')
+      addon.writeToTerminal(interrupt + 'title\x07')
+      assert.deepEqual(endings, [])
+      addon.writeToTerminal('\x1b]633;P;Cwd=/real\x07')
+      assert.deepEqual(endings, [true])
+    }
+  })
+
+  test('a new window does not inherit the previous partial frame', async () => {
+    const { addon } = await makeAddon()
+    const endings = []
+    const esc = String.fromCharCode(27)
+    addon.startOutputSuppression(10000, c => endings.push(c), true)
+    addon.writeToTerminal(`${esc}]633;P;Cwd=/old`)
+    addon.stopOutputSuppression(true)
+    assert.deepEqual(endings, [false])
+    addon.startOutputSuppression(10000, c => endings.push(c), true)
+    // completing the OLD frame must not confirm the new window
+    addon.writeToTerminal(`x${String.fromCharCode(7)}`)
+    assert.deepEqual(endings, [false], 'no new end callback fired')
+    assert.equal(addon.outputSuppressed, true)
+  })
+
+  // A password prompt arriving inside the injection window used to be
+  // swallowed, then "recovered" with a stray Enter - submitting an empty
+  // password. It must stay visible and end the window unconfirmed.
+  test('a password prompt inside the window is kept visible, unconfirmed', async () => {
+    const { addon, written } = await makeAddon()
+    const endings = []
+    const tap = []
+    addon.addDataTap(data => tap.push(data))
+    addon.startOutputSuppression(10000, c => endings.push(c), true)
+    addon.writeToTerminal('some buffered echo\n')
+    addon.writeToTerminal('Pass')
+    addon.writeToTerminal('word: ')
+    assert.deepEqual(tap, ['Password: '], 'only the released prompt reaches triggers')
+    assert.deepEqual(endings, [false], 'no confirmation from a password prompt')
+    assert.equal(addon.outputSuppressed, false)
+    assert.equal(addon._passwordPromptDetected, true)
+    const all = written.join('')
+    assert.ok(all.includes('Password: '), 'the prompt reaches the screen')
+    assert.ok(all.includes('some buffered echo'), 'buffered output is released, not discarded')
+  })
+
+  test('onInitialData does not wait on a disposed addon', async () => {
+    const { addon } = await makeAddon()
+    let called = false
+    addon.dispose()
+    addon.onInitialData(() => {
+      called = true
+    })
+    assert.equal(called, false)
+  })
+})
+
+describe('waitForOutputIdle', () => {
+  test('resolves once output stops', async () => {
+    const { addon } = await makeAddon()
+    addon._lastDataTime = Date.now()
+    const quiet = addon.waitForOutputIdle({ idleMs: 100, timeoutMs: 2000 })
+    const result = await quiet
+    assert.equal(result, true)
+  })
+
+  test('times out instead of hanging while output keeps flowing', async () => {
+    const { addon } = await makeAddon()
+    const pusher = setInterval(() => {
+      addon._lastDataTime = Date.now()
+    }, 20)
+    const result = await addon.waitForOutputIdle({ idleMs: 400, timeoutMs: 300 })
+    clearInterval(pusher)
+    assert.equal(result, false)
+  })
+
+  test('resolves immediately once disposed', async () => {
+    const { addon } = await makeAddon()
+    const pending = addon.waitForOutputIdle({ idleMs: 500, timeoutMs: 5000 })
+    addon.dispose()
+    assert.equal(await pending, false)
+  })
+})
+
+// The client half of session keepalive — the same switch the session
+// toolbar heartbeat icon and the MCP set_electerm_terminal_keepalive tool
+// drive. The server half (writing \n to the PTY) lives in session-server.js.
+describe('session keepalive', () => {
+  // Minimal terminal. xterm parses writes asynchronously and exposes the
+  // parsed buffer through term.buffer.active, which the keepalive guard reads
+  // back to see what is actually on the input line.
+  const makeTerm = (text = '') => {
+    const state = { text, row: 0, type: 'normal' }
+    const term = {
+      write: (data, cb) => { cb && cb() },
+      buffer: {
+        get active () {
+          return {
+            type: state.type,
+            baseY: 0,
+            cursorY: state.row,
+            getLine: (row) => row === state.row
+              ? { translateToString: () => state.text }
+              : null
+          }
+        }
+      }
+    }
+    return { term, state }
+  }
+
+  const makeKeepaliveAddon = async ({ line = '' } = {}) => {
+    const { default: AttachAddonCustom } = await loadModule()
+    const sent = []
+    const socket = { readyState: 1 /* OPEN */, send: (s) => sent.push(s) }
+    const { term, state } = makeTerm(line)
+    const addon = new AttachAddonCustom(term, socket)
+    addon._sendData = () => {}
+    return { addon, sent, state, term }
+  }
+
+  const goIdle = (addon) => {
+    const idle = Date.now() - addon._keepaliveInterval - 1000
+    addon._lastDataTime = idle
+    addon._lastInputTime = idle
+  }
+
+  test('setKeepalive arms and disarms the interval, idempotently', async () => {
+    const { addon } = await makeKeepaliveAddon()
+    try {
+      assert.equal(addon._keepaliveTimer, null, 'starts disarmed')
+
+      addon.setKeepalive(true)
+      assert.ok(addon._keepaliveTimer, 'enabling must arm the timer')
+
+      // _startKeepalive() clears before arming, so a repeat enable leaves
+      // exactly one live timer rather than stacking a second one.
+      addon.setKeepalive(true)
+      assert.ok(addon._keepaliveTimer, 'still armed after a repeat enable')
+
+      addon.setKeepalive(false)
+      assert.equal(addon._keepaliveTimer, null, 'disabling must clear the timer')
+
+      addon.setKeepalive(false)
+      assert.equal(addon._keepaliveTimer, null, 'disabling twice is a no-op')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('an idle session sends a keepalive frame over the socket', async () => {
+    const { addon, sent } = await makeKeepaliveAddon()
+    try {
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [JSON.stringify({ action: 'keepalive' })])
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('a session that just produced output stays quiet', async () => {
+    const { addon, sent } = await makeKeepaliveAddon()
+    try {
+      addon._lastDataTime = Date.now()
+      addon._lastInputTime = Date.now()
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [], 'recent output must suppress the keepalive')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('a typed but unsubmitted command is never submitted by the keepalive', async () => {
+    const { addon, sent } = await makeKeepaliveAddon()
+    try {
+      addon.sendToServer('rm -rf ./bu')
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [], 'a newline would run the half-typed command')
+
+      addon.sendToServer('\r')
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [JSON.stringify({ action: 'keepalive' })], 'an empty line is safe again')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('an erased or cancelled line lets the keepalive run again', async () => {
+    const { addon, sent } = await makeKeepaliveAddon()
+    try {
+      addon.sendToServer('l')
+      addon.sendToServer('\x7f')
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.equal(sent.length, 1, 'backspaced back to an empty line')
+
+      addon.stopOutputSuppression() // end the first keepalive's echo suppression
+      addon.sendToServer('\x1b[A') // history recall: line content unknown
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.equal(sent.length, 1, 'a recalled command must not be submitted')
+
+      addon.sendToServer('\x03')
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.equal(sent.length, 2, 'Ctrl+C clears the line')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('a cursor key on an empty prompt does not disable the keepalive', async () => {
+    const { addon, sent, state } = await makeKeepaliveAddon({ line: '$ ' })
+    try {
+      addon.writeToTerminal('$ ') // the shell drew its prompt, nothing typed
+      addon.sendToServer('\x1b[D') // Left arrow
+      addon.sendToServer('\x7f'.repeat(8)) // and clear whatever might be left
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.equal(sent.length, 1, 'the line is still empty, a newline is safe')
+      assert.equal(state.text, '$ ')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('a recalled command stays on the line even though no key typed it', async () => {
+    const { addon, sent, state } = await makeKeepaliveAddon({ line: '$ ' })
+    try {
+      addon.writeToTerminal('$ ')
+      addon.sendToServer('\x1b[A') // Up: readline recalls a whole command
+      state.text = '$ rm -rf ./build'
+      addon.writeToTerminal('rm -rf ./build\n')
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [], 'a recalled command must not be submitted')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('erasing a recalled command lets the keepalive run again', async () => {
+    const { addon, sent, state } = await makeKeepaliveAddon({ line: '$ ' })
+    try {
+      addon.writeToTerminal('$ ')
+      addon.sendToServer('\x1b[A')
+      state.text = '$ rm -rf ./build'
+      addon.writeToTerminal('\r$ rm -rf ./build')
+
+      state.text = '$ ' // Ctrl+U: readline clears the line
+      addon.sendToServer('\x15')
+      addon.writeToTerminal('\r$ ')
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.equal(sent.length, 1, 'the screen shows a bare prompt again')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('no keepalive while the command wrapped onto another row', async () => {
+    const { addon, sent, state } = await makeKeepaliveAddon({ line: '$ ' })
+    try {
+      addon.writeToTerminal('$ ')
+      addon.sendToServer('echo ' + 'x'.repeat(200))
+      // A wrapped line puts the cursor on a later row; the baseline row no
+      // longer matches, which is what a long typed command looks like.
+      state.row = 3
+      state.text = 'xxxxxxxx'
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [])
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('no keepalive while a full-screen app owns the alternate screen', async () => {
+    const { addon, sent, state } = await makeKeepaliveAddon({ line: '' })
+    try {
+      state.type = 'alternate' // vim / less / top
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [], 'a newline there inserts a line or pages forward')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('no keepalive while a password prompt is waiting', async () => {
+    const { addon, sent } = await makeKeepaliveAddon({ line: 'Password: ' })
+    try {
+      addon.writeToTerminal('Password: ')
+      assert.equal(addon._passwordPromptDetected, true)
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [], 'a newline would submit an empty password')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('binary input is forwarded instead of throwing', async () => {
+    const { addon } = await makeKeepaliveAddon({ line: '$ ' })
+    const forwarded = []
+    addon._sendData = (data) => forwarded.push(data)
+    try {
+      // Mouse report in the default (X10) encoding, which xterm delivers
+      // through terminal.onBinary as a Uint8Array.
+      const report = new Uint8Array([27, 91, 77, 32, 33, 33])
+      assert.doesNotThrow(() => addon.sendToServer(report))
+      assert.equal(forwarded.length, 1, 'the report must still reach the socket')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('a session that just received input stays quiet', async () => {
+    const { addon, sent } = await makeKeepaliveAddon()
+    try {
+      const idle = Date.now() - addon._keepaliveInterval - 1000
+      addon._lastDataTime = idle
+      addon._lastInputTime = Date.now()
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [], 'recent input must suppress the keepalive')
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('no keepalive frame while the socket is not open', async () => {
+    const { addon, sent } = await makeKeepaliveAddon()
+    try {
+      addon._socket.readyState = 3 /* CLOSED */
+      goIdle(addon)
+      addon._checkKeepalive()
+      assert.deepEqual(sent, [])
+    } finally {
+      addon.dispose()
+    }
+  })
+
+  test('dispose stops the keepalive timer', async () => {
+    const { addon } = await makeKeepaliveAddon()
+    addon.setKeepalive(true)
+    assert.ok(addon._keepaliveTimer)
+    addon.dispose()
+    assert.equal(addon._keepaliveTimer, null)
+  })
+})

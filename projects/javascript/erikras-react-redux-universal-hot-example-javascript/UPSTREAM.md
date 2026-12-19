@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/erikras/react-redux-universal-hot-example
+rev: 076e24bcd9b363a9ce84f0ebbd0fe036f15561e2
+retrieved: 2026-12-19
+spdx: MIT
+subset: api/__tests__/api-test.js, api/actions/__tests__/loadInfo-test.js, api/actions/__tests__/widget-load-test.js, api/actions/__tests__/widget-update-test.js, api/actions/loadAuth.js, api/actions/loadInfo.js, api/actions/login.js, api/actions/logout.js, api/actions/survey/isValid.js, api/actions/widget/load.js, api/actions/widget/update.js, api/api.js, api/utils/url.js, bin/api.js, bin/server.js, karma.conf.js, server.babel.js, src/client.js, src/components/CounterButton/CounterButton.js, src/components/GithubButton/GithubButton.js, src/components/InfoBar/InfoBar.js, src/components/MiniInfoBar/MiniInfoBar.js, src/components/SurveyForm/SurveyForm.js, src/components/SurveyForm/surveyValidation.js, src/components/WidgetForm/WidgetForm.js, src/components/WidgetForm/widgetValidation.js, src/components/__tests__/InfoBar-test.js, src/config.js, src/containers/About/About.js, src/containers/App/App.js, src/containers/Chat/Chat.js, src/containers/Home/Home.js, src/containers/Login/Login.js, src/containers/LoginSuccess/LoginSuccess.js, src/containers/NotFound/NotFound.js, src/containers/Pagination/Pagination.jsx, src/containers/Survey/Survey.js, src/containers/Widgets/Widgets.js, src/helpers/ApiClient.js, src/helpers/Html.js, src/redux/create.js, src/redux/middleware/clientMiddleware.js, src/redux/modules/auth.js, src/redux/modules/counter.js, src/redux/modules/info.js, src/redux/modules/reducer.js, src/redux/modules/survey.js, src/redux/modules/widgets.js, src/routes.js, src/server.js, src/theme/bootstrap.config.js, src/theme/bootstrap.config.prod.js, src/theme/font-awesome.config.js, src/theme/font-awesome.config.prod.js, src/utils/validation.js, tests.webpack.js, webpack/dev.config.js, webpack/prod.config.js, webpack/webpack-dev-server.js, webpack/webpack-isomorphic-tools.js
+added_by: sloplint-corpus
+reason: erikras/react-redux-universal-hot-example javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

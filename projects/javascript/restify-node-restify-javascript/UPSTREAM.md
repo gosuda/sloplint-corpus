@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/restify/node-restify
+rev: 71e09da528112619ec42b600a2bbab240e3eff60
+retrieved: 2026-12-19
+spdx: MIT
+subset: lib/chain.js, lib/deprecationWarnings.js, lib/errorTypes.js, lib/helpers/chainComposer.js, lib/plugins/conditionalHandler.js, lib/plugins/cpuUsageThrottle.js, lib/plugins/fieldedTextBodyParser.js, lib/plugins/inflightRequestThrottle.js, lib/plugins/metrics.js, lib/plugins/oauth2TokenParser.js, lib/plugins/pre/dedupeSlashes.js, lib/plugins/pre/reqIdHeaders.js, lib/plugins/pre/strictQueryParams.js, lib/plugins/requestExpiry.js, lib/plugins/staticFiles.js, lib/plugins/utils/hrTimeDurationInMs.js, lib/plugins/utils/regex.js, lib/router.js, lib/routerRegistryRadix.js, test/chain.test.js, test/chainComposer.test.js, test/formatter-optional.test.js, test/lib/server-withDisableUncaughtException.js, test/lib/streamRecorder.js, test/plugins/accept.test.js, test/plugins/audit.test.js, test/plugins/authorization.test.js, test/plugins/bodyReader.test.js, test/plugins/conditionalHandler.test.js, test/plugins/conditionalRequest.test.js, test/plugins/context.test.js, test/plugins/cpuUsageThrottle.test.js, test/plugins/dedupeSlashes.test.js, test/plugins/fieldedTextParser.test.js, test/plugins/formBodyParser.test.js, test/plugins/gzip.test.js, test/plugins/inflightRequestThrottle.test.js, test/plugins/jsonBodyParser.test.js, test/plugins/metrics.test.js, test/plugins/multipart.test.js, test/plugins/query.test.js, test/plugins/reqIdHeaders.test.js, test/plugins/requestExpiry.test.js, test/plugins/static.test.js, test/plugins/staticFiles.test.js, test/plugins/strictQueryParams.test.js, test/plugins/userAgent.test.js, test/plugins/utilsHrTimeDurationInMs.test.js, test/request.test.js, test/response.test.js, test/router.test.js, test/routerRegistryRadix.test.js, test/serverHttp2.test.js, test/utils.test.js, tools/docsBuild.js
+added_by: sloplint-corpus
+reason: restify/node-restify javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

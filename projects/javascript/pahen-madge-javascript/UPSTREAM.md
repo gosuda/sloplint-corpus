@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/pahen/madge
+rev: 456057b85c2d063dad9c10147d7686ded4fc5ce5
+retrieved: 2026-12-19
+spdx: MIT
+subset: bin/cli.js, lib/api.js, lib/cyclic.js, lib/graph.js, lib/log.js, lib/output.js, lib/tree.js, test/amd.js, test/amd/amdes6.js, test/amd/circular/a.js, test/amd/circular/b.js, test/amd/circular/c.js, test/amd/circular/d.js, test/amd/circular/e.js, test/amd/circular/f.js, test/amd/circular/g.js, test/amd/circular/h.js, test/amd/circular/main.js, test/amd/circularAlias/config.js, test/amd/circularAlias/dos.js, test/amd/circularAlias/x86.js, test/amd/circularRelative/a.js, test/amd/circularRelative/foo/b.js, test/amd/nested/a.js, test/amd/nested/b.js, test/amd/nested/main.js, test/amd/ok/a.js, test/amd/ok/e.js, test/amd/ok/sub/b.js, test/amd/ok/sub/c.js, test/amd/plugin.js, test/amd/requirejs/a.js, test/amd/requirejs/config.js, test/amd/requirejs/orphans/a.js, test/amd/requirejs/orphans/b.js, test/amd/requirejs/orphans/c.js, test/api.js, test/cjs.js, test/cjs/a.js, test/cjs/b.js, test/cjs/both.js, test/cjs/chained.js, test/cjs/circular/a.js, test/cjs/circular/b.js, test/cjs/circular/d.js, test/cjs/circular/foo.js, test/cjs/core.js, test/cjs/error.js, test/cjs/missing.js, test/cjs/multibase/1/a.js, test/cjs/multibase/2/b.js, test/cjs/nested.js, test/cjs/normal/a.js, test/cjs/normal/d.js, test/cjs/normal/sub/b.js, test/cjs/normal/sub/c.js, test/cjs/npm.js, test/cjs/strings.js, test/cjs/word.js, test/es6.js, test/es6/absolute.js, test/es6/absolute/a.js, test/es6/absolute/b.js, test/es6/circular/a.js, test/es6/circular/b.js, test/es6/circular/c.js, test/es6/re-export/a.js, test/es6/re-export/b-named.js, test/es6/re-export/b-star.js, test/es6/re-export/c.js, test/es6/webpack/src/sub/index.js, test/es6/webpack/src/sub/rel.js, test/es6/webpack/webpack.config.js, test/es7.js, test/es7/async.js, test/flow.js, test/git/a.js, test/jsx.js, test/jsx/basic.jsx, test/jsx/other.jsx, test/typescript.js, test/vue.js
+added_by: sloplint-corpus
+reason: pahen/madge javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/Fei-Away/Codex-Dream-Skin
+rev: 2b1f9c3982a7736a50137600a50889b6a6e26840
+retrieved: 2026-12-19
+spdx: MIT
+subset: runtime/cdp-json.mjs, runtime/image-metadata.mjs, runtime/renderer-inject.js, runtime/renderer-readiness.mjs, runtime/safe-css-validator.mjs, runtime/theme-package-validator.mjs, runtime/theme-preferences.mjs, runtime/validate-safe-css-file.mjs, tools/active-page-verification.test.mjs, tools/appearance-injector.test.mjs, tools/build-theme-manager.mjs, tools/capture-dom-fixture.mjs, tools/capture-dom-fixture.test.mjs, tools/cdp-json.test.mjs, tools/check-selector-provenance.mjs, tools/check-selector-provenance.test.mjs, tools/css-predicate-cache.mjs, tools/css-predicate-cache.test.mjs, tools/doctor-selectors.mjs, tools/doctor-selectors.test.mjs, tools/renderer-readiness.test.mjs, tools/renderer-runtime.test.mjs, tools/sync-runtime-assets.mjs, tools/theme-preferences.test.mjs, tools/windows-home-css.mjs, tools/windows-home-css.test.mjs, tools/windows-motion-css.mjs, tools/windows-motion-css.test.mjs, windows/scripts/image-metadata.mjs, windows/scripts/injector.mjs, windows/scripts/notifications.mjs, windows/scripts/validate-native-css.mjs, windows/scripts/validate-safe-css-file.mjs, windows/tests/appearance-refresh.test.mjs, windows/tests/background-replacement-contract.test.mjs, windows/tests/image-metadata.test.mjs, windows/tests/injector-bootstrap.test.mjs, windows/tests/injector-one-shot.test.mjs, windows/tests/injector-window-readiness.test.mjs, windows/tests/localization-contract.test.mjs, windows/tests/native-appearance-protocol.test.mjs, windows/tests/native-css-validation.test.mjs, windows/tests/notifications.test.mjs, windows/tests/payload-template-integrity.test.mjs, windows/tests/renderer-inject.test.mjs, windows/tests/theme-path-containment.test.mjs, windows/tests/theme-schema-contract.test.mjs
+added_by: sloplint-corpus
+reason: Fei-Away/Codex-Dream-Skin javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

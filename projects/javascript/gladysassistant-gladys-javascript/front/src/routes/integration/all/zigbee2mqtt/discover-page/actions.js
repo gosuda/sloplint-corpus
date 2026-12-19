@@ -1,0 +1,105 @@
+import update from 'immutability-helper';
+import createActionsIntegration from '../../../../../actions/integration';
+import createActionsHouse from '../../../../../actions/house';
+import createActionsStatus from '../commons/actions';
+import getZ2mUrl, { shouldShowZ2mUrlWarning } from '../utils/getZ2mUrl';
+import { stripDeviceStatesForSave } from '../../../../../utils/device';
+import { withoutSupportFields } from '../utils/support';
+
+function createActions(store) {
+  const integrationActions = createActionsIntegration(store);
+  const houseActions = createActionsHouse(store);
+  const statusActions = createActionsStatus(store);
+  const actions = {
+    async getZ2mUrl(state) {
+      store.setState({ z2mUrl: undefined, showZ2mUrlWarning: false });
+      try {
+        const configuration = await state.httpClient.get('/api/v1/service/zigbee2mqtt/setup');
+        const hasGatewayClient = state.session.gatewayClient !== undefined;
+        const z2mUrl = getZ2mUrl(configuration, hasGatewayClient);
+        store.setState({
+          z2mUrl,
+          showZ2mUrlWarning: shouldShowZ2mUrlWarning(configuration, hasGatewayClient, z2mUrl)
+        });
+      } catch (e) {
+        // z2mUrl stays undefined, link won't be shown
+      }
+    },
+    async getDiscoveredDevices(state) {
+      store.setState({
+        discoverZigbee2mqtt: true,
+        discoverZigbee2mqttError: null
+      });
+
+      try {
+        const { filterExisting = true } = state;
+        const zigbee2mqttDevices = await state.httpClient.get('/api/v1/service/zigbee2mqtt/discovered', {
+          filter_existing: filterExisting
+        });
+        store.setState({ zigbee2mqttDevices, discoverZigbee2mqtt: false });
+      } catch (e) {
+        store.setState({
+          zigbee2mqttDevices: [],
+          discoverZigbee2mqtt: false,
+          discoverZigbee2mqttError: 'integration.zigbee2mqtt.discover.serverNoResponse'
+        });
+      }
+    },
+    async toggleFilterOnExisting(state = {}) {
+      const { filterExisting = true } = state;
+      store.setState({
+        filterExisting: !filterExisting
+      });
+
+      await actions.getDiscoveredDevices(store.getState());
+    },
+    setDiscoveredDevices(state = {}, incomingDevices) {
+      const { filterExisting = true } = state;
+
+      let zigbee2mqttDevices = incomingDevices;
+      if (incomingDevices && filterExisting) {
+        zigbee2mqttDevices = zigbee2mqttDevices.filter(device => device.id === undefined || device.updatable);
+      }
+
+      store.setState({
+        zigbee2mqttDevices,
+        discoverZigbee2mqtt: false,
+        discoverZigbee2mqttError: null
+      });
+    },
+    updateDeviceField(state, index, field, value) {
+      const zigbee2mqttDevices = update(state.zigbee2mqttDevices, {
+        [index]: {
+          [field]: {
+            $set: value
+          }
+        }
+      });
+      store.setState({
+        zigbee2mqttDevices
+      });
+    },
+    async saveDevice(state, index) {
+      const device = state.zigbee2mqttDevices[index];
+      device.features.forEach(feature => {
+        const featureName = this.dictionary.deviceFeatureCategory[feature.category][feature.type];
+        if (featureName) {
+          feature.name = featureName;
+        }
+      });
+      // What GET /discovered adds for the page is not saved with the device (zigbee2mqtt/docs/pairing.md, E.2)
+      const savedDevice = await state.httpClient.post(
+        `/api/v1/device`,
+        stripDeviceStatesForSave(withoutSupportFields(device))
+      );
+      const zigbee2mqttDevices = state.zigbee2mqttDevices.filter(d => d.external_id !== savedDevice.external_id);
+      store.setState({
+        zigbee2mqttDevices
+      });
+    }
+  };
+
+  return Object.assign({}, integrationActions, houseActions, statusActions, actions);
+}
+
+export default createActions;

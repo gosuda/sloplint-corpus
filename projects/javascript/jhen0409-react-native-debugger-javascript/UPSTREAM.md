@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/jhen0409/react-native-debugger
+rev: bd3435a456a29e1eda017ad37b94451834b4ee3a
+retrieved: 2026-12-19
+spdx: MIT
+subset: __e2e__/app.spec.js, __e2e__/buildTestBundle.js, __e2e__/mockRNServer.js, app/actions/debugger.js, app/actions/setting.js, app/components/Draggable.js, app/components/FormInput.js, app/containers/App.js, app/containers/ReactInspector.js, app/containers/redux/DevTools.js, app/containers/redux/Header.js, app/containers/redux/Settings.js, app/globalStyles.js, app/index.js, app/middlewares/reduxAPI.js, app/reducers/debugger.js, app/reducers/index.js, app/reducers/setting.js, app/setup.js, app/store/configureStore.js, app/utils/adb.js, app/utils/config.js, app/utils/devMenu.js, app/utils/devtools.js, app/worker/apollo.js, app/worker/asyncStorage.js, app/worker/devMenu.js, app/worker/networkInspect.js, app/worker/reactDevTools.js, app/worker/reduxAPI.js, app/worker/remotedev.js, app/worker/setup.js, app/worker/utils.js, babel.config.js, electron/config/__tests__/index.test.js, electron/config/index.js, electron/config/template.js, electron/context-menu.js, electron/debug.js, electron/devtools.js, electron/extensions.js, electron/main.js, electron/menu/common.js, electron/menu/darwin.js, electron/menu/dialog.js, electron/menu/index.js, electron/menu/linux+win.js, electron/sync-state.js, electron/update.js, electron/url-handle/handleURL.js, electron/url-handle/index.js, electron/url-handle/port.js, electron/window.js, npm-package/babel.config.js, npm-package/bin/rndebugger-open.js, npm-package/src/__tests__/injectDevToolsMiddleware.test.js, npm-package/src/injectDevToolsMiddleware.js, npm-package/src/main.js, npm-package/src/open.js, scripts/mac/createDMG.js, scripts/mac/createUniversalApp.js, scripts/patch-modules.js, scripts/postinstall.js, webpack/base.js, webpack/main.prod.js, webpack/renderer.dev.js, webpack/renderer.prod.js
+added_by: sloplint-corpus
+reason: jhen0409/react-native-debugger javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy

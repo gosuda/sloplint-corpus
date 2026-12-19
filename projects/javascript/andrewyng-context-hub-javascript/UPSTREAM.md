@@ -1,0 +1,10 @@
+# Upstream provenance
+
+url: https://github.com/andrewyng/context-hub
+rev: 67dcbeb2eb42c808549f08397920ad58be7c2206
+retrieved: 2026-12-19
+spdx: MIT
+subset: cli/src/commands/annotate.js, cli/src/commands/build.js, cli/src/commands/cache.js, cli/src/commands/feedback.js, cli/src/commands/get.js, cli/src/commands/help.js, cli/src/commands/search.js, cli/src/commands/update.js, cli/src/index.js, cli/src/lib/analytics.js, cli/src/lib/annotations.js, cli/src/lib/bm25.js, cli/src/lib/cache.js, cli/src/lib/config.js, cli/src/lib/constants.js, cli/src/lib/frontmatter.js, cli/src/lib/help.js, cli/src/lib/identity.js, cli/src/lib/normalize.js, cli/src/lib/output.js, cli/src/lib/registry.js, cli/src/lib/removed-commands.js, cli/src/lib/telemetry.js, cli/src/lib/welcome.js, cli/src/mcp/server.js, cli/src/mcp/stdio-lifecycle.js, cli/src/mcp/tools.js, cli/test/e2e.test.js, cli/test/lib/bm25.test.js, cli/test/lib/frontmatter.test.js, cli/test/lib/normalize.test.js, cli/tests/commands/annotate.test.js, cli/tests/commands/build.test.js, cli/tests/commands/cache.test.js, cli/tests/commands/feedback.test.js, cli/tests/commands/get.test.js, cli/tests/commands/go-lang.test.js, cli/tests/commands/search.test.js, cli/tests/commands/update.test.js, cli/tests/lib/analytics.test.js, cli/tests/lib/annotations.test.js, cli/tests/lib/bm25.test.js, cli/tests/lib/cache.test.js, cli/tests/lib/config.test.js, cli/tests/lib/frontmatter.test.js, cli/tests/lib/help.test.js, cli/tests/lib/identity.test.js, cli/tests/lib/normalize.test.js, cli/tests/lib/output.test.js, cli/tests/lib/registry.multisource.test.js, cli/tests/lib/registry.search-behavior.test.js, cli/tests/lib/registry.test.js, cli/tests/lib/removed-commands.test.js, cli/tests/lib/telemetry.test.js, cli/tests/lib/welcome.test.js, cli/tests/mcp/stdio-lifecycle.test.js, cli/tests/mcp/tools.test.js, scripts/prepare-cdn-build.mjs
+added_by: sloplint-corpus
+reason: andrewyng/context-hub javascript source for syntax and diagnostic coverage
+modifications: unmodified subset copy
