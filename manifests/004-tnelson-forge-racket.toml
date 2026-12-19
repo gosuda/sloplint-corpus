@@ -781,3 +781,59 @@ added_by = "sloplint-corpus"
 added_on = "2026-12-19"
 reason = "zolotukhin/zinc zig source for syntax and diagnostic coverage"
 notice_present_upstream = false
+
+[[project]]
+name = "badgerati-pode-powershell"
+language = "powershell"
+url = "https://github.com/Badgerati/Pode"
+rev = "0f2bb4c16a73d34b03f7704865dbf222b8ec9714"
+spdx = "MIT"
+storage = "copied"
+paths = ["analyzers/AvoidNewObjectRule.psm1", "packers/choco/tools/ChocolateyInstall_template.ps1", "packers/choco/tools/ChocolateyUninstall.ps1", "pode.build.ps1", "src/Pode.Internal.psm1", "src/Pode.psm1", "src/Private/Access.ps1", "src/Private/AutoImport.ps1", "src/Private/Caching.ps1", "src/Private/CancellationToken.ps1", "src/Private/Console.ps1", "src/Private/Context.ps1", "src/Private/Cookies.ps1", "src/Private/CronParser.ps1", "src/Private/Cryptography.ps1", "src/Private/Endpoints.ps1", "src/Private/Endware.ps1", "src/Private/Events.ps1", "src/Private/FileMonitor.ps1", "src/Private/FileWatchers.ps1", "src/Private/Gui.ps1", "src/Private/Limit.ps1", "src/Private/Logging.ps1", "src/Private/MCP.ps1", "src/Private/Metrics.ps1", "src/Private/Middleware.ps1", "src/Private/NameGenerator.ps1", "src/Private/OpenApi.ps1", "src/Private/PodeServer.ps1", "src/Private/Responses.ps1", "src/Private/Routes.ps1", "src/Private/Runspaces.ps1", "src/Private/SSE.ps1", "src/Private/Schedules.ps1", "src/Private/ScopedVariables.ps1", "src/Private/Security.ps1", "src/Private/Server.ps1", "src/Private/Serverless.ps1", "src/Private/ServiceServer.ps1", "src/Private/Sessions.ps1", "src/Private/Setup.ps1", "src/Private/Signals.ps1", "src/Private/SmtpServer.ps1", "src/Private/State.ps1", "src/Private/Tasks.ps1", "src/Private/TcpServer.ps1", "src/Private/Timers.ps1", "src/Private/Verbs.ps1", "src/Private/WebSockets.ps1", "tests/compliance/Contract.Tests.ps1", "tests/compliance/Localization.Tests.ps1", "tests/compliance/Setup.ps1", "tests/integration/Authentication.Tests.ps1", "tests/integration/Endpoints.Tests.ps1", "tests/integration/OpenApi.Tests.ps1", "tests/integration/RestApi.Https.Tests.ps1", "tests/integration/RestApi.Tests.ps1", "tests/integration/Schedules.Tests.ps1", "tests/integration/Sessions.Tests.ps1", "tests/integration/Setup.ps1", "tests/integration/Timers.Tests.ps1", "tests/integration/WebPages.Tests.ps1", "tests/integration/WebSocket.Tests.ps1", "tests/unit/Authentication.Tests.ps1", "tests/unit/AutoImport.Tests.ps1", "tests/unit/Context.Tests.ps1", "tests/unit/Cookies.Tests.ps1", "tests/unit/CronParser.Tests.ps1", "tests/unit/Cryptography.Tests.ps1", "tests/unit/Endware.Tests.ps1", "tests/unit/Favicon.Tests.ps1", "tests/unit/Flash.Tests.ps1", "tests/unit/Handlers.Tests.ps1", "tests/unit/Headers.Tests.ps1", "tests/unit/Helpers.Tests.ps1", "tests/unit/JsonSchema.Tests.ps1", "tests/unit/Logging.Tests.ps1", "tests/unit/Metrics.Tests.ps1", "tests/unit/Middleware.Tests.ps1", "tests/unit/NameGenerator.Tests.ps1", "tests/unit/PrivateOpenApi.Tests.ps1", "tests/unit/Responses.Tests.ps1", "tests/unit/Routes.Tests.ps1", "tests/unit/Schedules.Tests.ps1", "tests/unit/Security.Tests.ps1", "tests/unit/Server.Tests.ps1", "tests/unit/Serverless.Tests.ps1", "tests/unit/Sessions.Tests.ps1", "tests/unit/Setup.ps1", "tests/unit/State.Tests.ps1", "tests/unit/Timers.Tests.ps1"]
+tree_hash = "sha256:45f392e972f48954356da7f60430062ba08946b7a68fb884f9dd8fbdaff3eb96"
+added_by = "sloplint-corpus"
+added_on = "2026-12-19"
+reason = "Badgerati/Pode powershell source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "dafny-lang-ide-vscode-typescript"
+language = "typescript"
+url = "https://github.com/dafny-lang/ide-vscode"
+rev = "1a329b121ef66f2c8be8ca2c28eda437040042eb"
+spdx = "MIT"
+storage = "copied"
+paths = ["src/commands.ts", "src/configuration.ts", "src/constants.ts", "src/dotnet.ts", "src/extension.ts", "src/language/api/compilationStatus.ts", "src/language/api/ghostDiagnostics.ts", "src/language/api/verificationGutterStatusParams.ts", "src/language/api/verificationTrace.ts", "src/language/customPathInstaller.ts", "src/language/dafnyInstallation.ts", "src/language/dafnyLanguageClient.ts", "src/language/dafnyToolInstaller.ts", "src/language/fromSourceInstaller.ts", "src/language/githubReleaseInstaller.ts", "src/language/releaseAssetMatcher.ts", "src/startupCheck.ts", "src/test/runTest.ts", "src/test/suite/MockedFileSystem.ts", "src/test/suite/MockedOutputChannelBuilder.ts", "src/test/suite/MockedWorkspace.ts", "src/test/suite/MockingUtils.ts", "src/test/suite/eventsutil.ts", "src/test/suite/extension.test.ts", "src/test/suite/index.ts", "src/test/suite/pickAssetForPlatform.test.ts", "src/test/suite/verificationSymbolStatusView.test.ts", "src/test/verification.test.ts", "src/tools/debounce.ts", "src/tools/timeout.ts", "src/tools/visibility.ts", "src/tools/vscode.ts", "src/ui/compilationStatusView.ts", "src/ui/compileCommands.ts", "src/ui/dafnyIntegration.ts", "src/ui/dafnyVersionView.ts", "src/ui/ghostDiagnosticsView.ts", "src/ui/messages.ts", "src/ui/relatedErrorView.ts", "src/ui/statusBarActionView.ts", "src/ui/verificationGutterStatusView.ts", "src/ui/verificationSymbolStatusView.ts", "src/ui/verificationTraceView.ts"]
+tree_hash = "sha256:3cb41666e44fb9b6ae9c49b6e00f9dd17cdb73d2ecb80d4654da8fe97d16ba6d"
+added_by = "sloplint-corpus"
+added_on = "2026-12-19"
+reason = "dafny-lang/ide-vscode typescript source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "kevinzhow-pnchart-c"
+language = "c"
+url = "https://github.com/kevinzhow/PNChart"
+rev = "75e54fe69609f3c2e446e6d8ff995977a273098a"
+spdx = "MIT"
+storage = "copied"
+paths = ["UICountingLabel.h"]
+tree_hash = "sha256:162d590f3096e9c09755cbfdfba7dede5785e1019bbcc13fcff413582a14044c"
+added_by = "sloplint-corpus"
+added_on = "2026-12-19"
+reason = "kevinzhow/PNChart c source for syntax and diagnostic coverage"
+notice_present_upstream = false
+
+[[project]]
+name = "lni-dragonboat-go"
+language = "go"
+url = "https://github.com/lni/dragonboat"
+rev = "076c7f6497dcc18880aed6323246d5079661942c"
+spdx = "Apache-2.0"
+storage = "copied"
+paths = ["benchmark_test.go", "config/config.go", "config/config_test.go", "engine.go", "engine_test.go", "event.go", "internal/fileutil/go114.go", "internal/fileutil/go116.go", "internal/fileutil/utils_test.go", "internal/fileutil/vfs_test.go", "internal/id/nhid.go", "internal/id/nhid_test.go", "internal/invariants/arch.go", "internal/invariants/memfs.go", "internal/invariants/monkey.go", "internal/invariants/nomemfs.go", "internal/invariants/nomonkey.go", "internal/invariants/norace.go", "internal/invariants/race.go", "internal/logdb/batch.go", "internal/logdb/batch_test.go", "internal/logdb/cache.go", "internal/logdb/cache_test.go", "internal/logdb/compaction.go", "internal/logdb/compaction_test.go", "internal/logdb/context.go", "internal/logdb/context_test.go", "internal/logdb/db.go", "internal/logdb/db_test.go", "internal/logdb/key.go", "internal/logdb/key_test.go", "internal/logdb/kv/kv.go", "internal/logdb/kv/pebble/kv_pebble.go", "internal/logdb/kv/pebble/monkey.go", "internal/logdb/kv/pebble/monkeynoop.go", "internal/logdb/kv_default.go", "internal/logdb/kv_pebble_memfs.go", "internal/logdb/kv_test.go", "internal/logdb/logdb.go", "internal/logdb/logreader.go", "internal/logdb/logreader_test.go", "internal/logdb/plain.go", "internal/logdb/sharded.go", "internal/logdb/tee/tee.go", "internal/registry/event.go", "internal/registry/gossip.go", "internal/registry/gossip_test.go", "internal/registry/logger.go", "internal/registry/nodehost.go", "internal/registry/registry.go", "internal/registry/registry_test.go", "internal/registry/view.go", "internal/registry/view_test.go", "internal/rsm/adapter.go", "internal/rsm/adapter_test.go", "internal/rsm/chunkwriter.go", "internal/rsm/chunkwriter_test.go", "internal/rsm/encoded.go", "internal/rsm/encoded_test.go", "internal/rsm/files.go", "internal/rsm/files_test.go", "internal/rsm/lrusession.go", "internal/rsm/lrusession_test.go", "internal/rsm/managed.go", "internal/rsm/managed_test.go", "internal/rsm/membership.go", "internal/rsm/membership_test.go", "internal/rsm/offload.go", "internal/rsm/offload_test.go", "internal/rsm/rwv.go", "internal/rsm/rwv_test.go", "internal/rsm/session.go", "internal/rsm/session_test.go", "internal/rsm/sessionmanager.go", "internal/rsm/sessionmanager_test.go", "internal/rsm/snapshotio.go", "internal/rsm/snapshotio_test.go", "internal/rsm/statemachine.go", "internal/rsm/statemachine_test.go", "internal/rsm/taskqueue.go", "internal/rsm/taskqueue_test.go", "internal/server/environment.go", "internal/server/environment_test.go", "internal/server/event.go", "internal/server/message.go", "internal/server/message_test.go", "internal/server/partition.go", "internal/server/rate.go", "internal/server/rate_test.go", "internal/server/snapshotenv.go", "internal/server/snapshotenv_test.go", "internal/settings/hard.go", "internal/settings/overwrite.go", "internal/settings/soft.go", "internal/tests/concurrent.go", "internal/tests/concurrentkv.go", "internal/tests/error.go", "internal/tests/fakedisk.go", "internal/tests/fakedisk_test.go", "internal/tests/kvtest.go", "internal/tests/noop.go", "internal/transport/chunk.go", "internal/transport/chunk_test.go", "internal/transport/chunkfile.go", "internal/transport/fuzz.go", "internal/transport/job.go", "internal/transport/job_test.go", "internal/transport/metrics.go", "internal/transport/monkey.go", "internal/transport/noop.go", "internal/transport/tcp.go", "internal/transport/tcp_test.go", "internal/transport/transport_test.go", "internal/utils/dio/io.go", "internal/utils/dio/io_test.go", "internal/utils/error.go", "internal/vfs/defaultfs.go", "internal/vfs/error.go", "internal/vfs/memfs.go", "internal/vfs/vfs.go", "logger/capnslogger.go", "logger/logger.go", "monkey.go", "monkeynoop.go", "node.go", "node_test.go", "nodehost.go", "nodehost_test.go", "plugin/chan/chan.go", "plugin/tan/tan.go", "plugin/tee/tee.go", "queue.go", "queue_test.go", "quiesce.go", "quiesce_test.go", "raftio/binversion.go", "raftio/listener.go", "raftio/logdb.go", "raftio/registry.go", "raftio/transport.go", "raftpb/fuzz.go", "raftpb/raft.go", "raftpb/raft_test.go", "raftpb/update.go", "raftpb/update_test.go", "registry.go", "request.go", "request_test.go", "snapshotstate.go", "snapshotstate_test.go", "snapshotter.go", "snapshotter_test.go", "statemachine/concurrent.go", "statemachine/disk.go", "statemachine/extension.go", "statemachine/rsm.go", "tools/checkdisk/main.go", "tools/fsync/main.go", "tools/import.go", "tools/import_test.go", "tools/upgrade310/upgrade.go"]
+tree_hash = "sha256:f8484e09915d326411261c340928893f465fabc16ed5d1cbc954a82afeded9b2"
+added_by = "sloplint-corpus"
+added_on = "2026-12-19"
+reason = "lni/dragonboat go source for syntax and diagnostic coverage"
+notice_present_upstream = true
